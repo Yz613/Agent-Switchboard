@@ -162,8 +162,8 @@ export function QuickConnectView({
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-950">One-Click Connections</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Plug in your actual AI tools with a single click. Connected agents launch directly with
-          your routed task pre-filled, or receive tasks via live HTTPS webhook.
+          Connect a provider once. Web links open the agent and copy the task; HTTPS webhooks send
+          tasks directly. Switchboard routes by the agent’s role, skills, and availability.
         </p>
       </div>
 
@@ -344,9 +344,9 @@ export function QuickConnectView({
               Connect Any Custom Agent or Webhook
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Connect Muse, Instinct, an internal GPT, Slack/Discord/Zapier/n8n webhook, or any web
-              app. Use <code className="font-mono text-slate-700">{'{{prompt}}'}</code> in a URL to
-              auto-fill tasks.
+              Connect any web agent or HTTPS webhook. For web links, include{' '}
+              <code className="font-mono text-slate-700">{'{{prompt}}'}</code> in the URL to
+              prefill the task when that provider supports it. Webhooks receive tasks directly.
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start shrink-0">

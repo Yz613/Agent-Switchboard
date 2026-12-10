@@ -3,7 +3,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,37 +30,88 @@ interface RoutingAlternative {
   tradeoffNote: string;
 }
 
-interface RoutingModelResponse {
-  suggestedTaskTitle: string;
-  primaryAgentId: string;
-  matchScore: number;
-  capabilityScore: number;
-  availabilityScore: number;
-  rationale: string;
-  alternatives: RoutingAlternative[];
-}
-
 const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 const VALID_AVAILABILITY = new Set(['available', 'busy', 'offline']);
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+const STOP_WORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'before', 'by', 'can', 'do', 'for', 'from',
+  'help', 'i', 'in', 'into', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'our', 'please',
+  'should', 'that', 'the', 'this', 'to', 'us', 'we', 'with', 'you', 'your',
+]);
+
+const TERM_GROUPS = [
+  ['research', 'researching', 'investigate', 'investigation', 'analyze', 'analysis', 'competitive', 'market', 'source', 'sourcing', 'fact', 'verify', 'verification'],
+  ['writing', 'write', 'draft', 'copy', 'copywriting', 'editorial', 'polish', 'announcement', 'email', 'narrative', 'storytelling'],
+  ['engineering', 'engineer', 'code', 'coding', 'bug', 'debug', 'api', 'architecture', 'script', 'automation', 'pull', 'request', 'test', 'technical'],
+  ['planning', 'plan', 'planning', 'roadmap', 'strategy', 'prioritize', 'priority', 'sprint', 'project'],
+  ['finance', 'financial', 'budget', 'budgeting', 'cost', 'spend', 'audit', 'vendor', 'pricing', 'compliance'],
+  ['operations', 'operational', 'workflow', 'process', 'sop', 'checklist', 'organize', 'organization'],
+  ['decision', 'decide', 'decision', 'triage', 'risk', 'incident', 'escalation', 'mitigation'],
+  ['data', 'dataset', 'spreadsheet', 'metrics', 'statistics', 'quantitative', 'modeling'],
+];
+
+const TERM_TO_GROUP = new Map<string, string>();
+for (const group of TERM_GROUPS) {
+  const canonical = group[0];
+  for (const term of group) TERM_TO_GROUP.set(term, canonical);
 }
 
-function clampScore(value: unknown, fallback: number): number {
-  const num = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : fallback;
-  return Math.max(0, Math.min(100, num));
+function termsFor(text: string): Set<string> {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  return new Set(
+    words
+      .filter((word) => word.length > 1 && !STOP_WORDS.has(word))
+      .map((word) => TERM_TO_GROUP.get(word) ?? word),
+  );
+}
+
+function routeLocally(prompt: string, priority: string, agents: AgentRoutingInput[]) {
+  const taskTerms = termsFor(prompt);
+  const urgent = priority === 'high' || priority === 'urgent';
+  const eligible = agents.filter((agent) => agent.availability !== 'offline');
+  const candidates = eligible.length > 0 ? eligible : agents;
+  const ranked = candidates.map((agent) => {
+    const capabilityTerms = termsFor(agent.capabilities.join(' '));
+    const profileTerms = termsFor(`${agent.name} ${agent.tagline} ${agent.description}`);
+    const capabilityHits = [...taskTerms].filter((term) => capabilityTerms.has(term));
+    const profileHits = [...taskTerms].filter((term) => profileTerms.has(term));
+    const capabilityScore = taskTerms.size
+      ? Math.round(Math.min(100, (capabilityHits.length / Math.max(2, taskTerms.size * 0.45)) * 100))
+      : 0;
+    const profileScore = taskTerms.size
+      ? Math.round(Math.min(100, (profileHits.length / Math.max(3, taskTerms.size * 0.7)) * 100))
+      : 0;
+    const workload = agent.activeTaskCount / Math.max(1, agent.maxConcurrentTasks);
+    const availabilityScore = agent.availability === 'offline'
+      ? 0
+      : Math.max(5, Math.round((agent.availability === 'busy' ? 72 : 100) - Math.min(70, workload * 55)));
+    const matchScore = Math.round(25 + capabilityScore * (urgent ? 0.42 : 0.45)
+      + profileScore * (urgent ? 0.18 : 0.2) + availabilityScore * (urgent ? 0.15 : 0.1));
+    return { agent, capabilityScore, profileScore, availabilityScore, matchScore, hits: capabilityHits };
+  }).sort((a, b) => b.matchScore - a.matchScore || b.availabilityScore - a.availabilityScore || a.agent.name.localeCompare(b.agent.name));
+
+  const best = ranked[0];
+  const matchedSkills = best.hits.slice(0, 3);
+  const rationale = matchedSkills.length
+    ? `${best.agent.name} matches ${matchedSkills.join(', ')} and has ${best.agent.availability} capacity (${best.agent.activeTaskCount}/${best.agent.maxConcurrentTasks} active tasks).`
+    : `${best.agent.name} is the best available fit based on its role and current workload.`;
+  const alternatives = ranked.slice(1, 3).map((candidate): RoutingAlternative => ({
+    agentId: candidate.agent.id,
+    matchScore: candidate.matchScore,
+    tradeoffNote: candidate.hits.length
+      ? `Also matches ${candidate.hits.slice(0, 2).join(', ')}.`
+      : `${candidate.agent.availability} with ${candidate.agent.activeTaskCount}/${candidate.agent.maxConcurrentTasks} active tasks.`,
+  }));
+
+  return {
+    suggestedTaskTitle: prompt.split(/\s+/).slice(0, 10).join(' ').replace(/[.!?]+$/, '').slice(0, 100),
+    primaryAgentId: best.agent.id,
+    matchScore: Math.min(100, best.matchScore),
+    capabilityScore: Math.round(best.capabilityScore * 0.8 + best.profileScore * 0.2),
+    availabilityScore: best.availabilityScore,
+    rationale,
+    alternatives,
+  };
 }
 
 async function startServer() {
@@ -113,215 +163,11 @@ async function startServer() {
         });
       }
 
-      const ai = getGeminiClient();
-      const agentIds = new Set(sanitizedAgents.map((a) => a.id));
-
-      const rosterContext = sanitizedAgents
-        .map((agent) => {
-          const loadPct = Math.round((agent.activeTaskCount / agent.maxConcurrentTasks) * 100);
-          return [
-            `- ID: ${agent.id}`,
-            `  Name: ${agent.name}`,
-            `  Role: ${agent.tagline}`,
-            `  Description: ${agent.description}`,
-            `  Capabilities: ${agent.capabilities.join(', ')}`,
-            `  Availability Status: ${agent.availability}`,
-            `  Workload: ${agent.activeTaskCount}/${agent.maxConcurrentTasks} active tasks (${loadPct}% capacity)`,
-          ].join('\n');
-        })
-        .join('\n\n');
-
-      const userPrompt = [
-        `Task request: "${rawPrompt}"`,
-        `Priority: ${priority}`,
-        '',
-        'Connected assistant agents:',
-        rosterContext,
-        '',
-        'Select the single best agent to own this task and up to 2 runner-up alternatives (if available).',
-        'Weigh capability alignment first, then availability status and remaining workload capacity.',
-        'Strongly penalize offline agents and heavily penalize agents at or above 100% capacity, especially for high or urgent priority tasks.',
-        'Return only agent IDs that appear verbatim in the list above.',
-      ].join('\n');
-
-      const responseSchema = {
-        type: Type.OBJECT,
-        properties: {
-          suggestedTaskTitle: {
-            type: Type.STRING,
-            description: 'Concise 4 to 10 word task title summarizing the user request.',
-          },
-          primaryAgentId: {
-            type: Type.STRING,
-            description: 'Exact ID of the recommended primary agent from the roster.',
-          },
-          matchScore: {
-            type: Type.INTEGER,
-            description: 'Overall routing fit score from 0 to 100.',
-          },
-          capabilityScore: {
-            type: Type.INTEGER,
-            description: 'Skill and specialization alignment score from 0 to 100.',
-          },
-          availabilityScore: {
-            type: Type.INTEGER,
-            description: 'Availability and remaining workload capacity score from 0 to 100.',
-          },
-          rationale: {
-            type: Type.STRING,
-            description: '1 to 2 crisp sentences explaining why this agent should own the task based on capability and live capacity.',
-          },
-          alternatives: {
-            type: Type.ARRAY,
-            description: 'Up to 2 runner-up agents from the roster (excluding primaryAgentId).',
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                agentId: {
-                  type: Type.STRING,
-                  description: 'Exact ID of the alternative agent from the roster.',
-                },
-                matchScore: {
-                  type: Type.INTEGER,
-                  description: 'Overall fit score from 0 to 100.',
-                },
-                tradeoffNote: {
-                  type: Type.STRING,
-                  description: 'Brief 1-sentence note explaining strengths or capacity trade-off.',
-                },
-              },
-              required: ['agentId', 'matchScore', 'tradeoffNote'],
-            },
-          },
-        },
-        required: [
-          'suggestedTaskTitle',
-          'primaryAgentId',
-          'matchScore',
-          'capabilityScore',
-          'availabilityScore',
-          'rationale',
-          'alternatives',
-        ],
-      };
-
-      const systemInstruction =
-        'You are Switchboard, an executive AI task dispatcher. Recommend the single best-fit assistant agent for a task based on capabilities, specialization, availability status, and remaining task capacity. Be concise, direct, and grounded strictly in the provided roster.';
-
-      const isTransientError = (err: unknown): boolean => {
-        const msg = err instanceof Error ? err.message : String(err);
-        return (
-          msg.includes('503') ||
-          msg.includes('UNAVAILABLE') ||
-          msg.includes('high demand') ||
-          msg.includes('overloaded') ||
-          msg.includes('500') ||
-          msg.includes('INTERNAL')
-        );
-      };
-
-      const routingAttempts: { model: string; useThinkingLow: boolean; delayBeforeMs: number }[] = [
-        { model: 'gemini-4-hydrogen', useThinkingLow: true, delayBeforeMs: 0 },
-        { model: 'gemini-4-hydrogen', useThinkingLow: true, delayBeforeMs: 600 },
-        { model: 'gemini-3.5-flash-lite', useThinkingLow: false, delayBeforeMs: 900 },
-        { model: 'gemini-3.5-flash-lite', useThinkingLow: false, delayBeforeMs: 1400 },
-      ];
-
-      let response = null;
-      let lastError: unknown = null;
-
-      for (const attempt of routingAttempts) {
-        if (attempt.delayBeforeMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, attempt.delayBeforeMs));
-        }
-        try {
-          response = await ai.models.generateContent({
-            model: attempt.model,
-            contents: userPrompt,
-            config: {
-              ...(attempt.useThinkingLow
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              systemInstruction,
-              responseMimeType: 'application/json',
-              responseSchema,
-            },
-          });
-          lastError = null;
-          break;
-        } catch (attemptErr) {
-          lastError = attemptErr;
-          if (!isTransientError(attemptErr)) {
-            throw attemptErr;
-          }
-          console.warn(
-            `Transient error from ${attempt.model}, retrying/failing over...`,
-            attemptErr instanceof Error ? attemptErr.message : attemptErr,
-          );
-        }
-      }
-
-      if (!response) {
-        throw lastError ?? new Error('Routing model temporarily unavailable.');
-      }
-
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        return res.status(502).json({
-          error: 'The routing model returned an empty response. Please try again.',
-        });
-      }
-
-      const parsed = JSON.parse(rawText) as RoutingModelResponse;
-      if (!parsed.primaryAgentId || !agentIds.has(parsed.primaryAgentId)) {
-        return res.status(502).json({
-          error: 'The routing model returned an unrecognized agent ID. Please try again.',
-        });
-      }
-
-      const seenAlts = new Set<string>([parsed.primaryAgentId]);
-      const validAlternatives: RoutingAlternative[] = Array.isArray(parsed.alternatives)
-        ? parsed.alternatives
-            .filter((alt) => alt && typeof alt.agentId === 'string' && agentIds.has(alt.agentId) && !seenAlts.has(alt.agentId))
-            .slice(0, 2)
-            .map((alt) => {
-              seenAlts.add(alt.agentId);
-              return {
-                agentId: alt.agentId,
-                matchScore: clampScore(alt.matchScore, 70),
-                tradeoffNote: String(alt.tradeoffNote ?? '').trim().slice(0, 220),
-              };
-            })
-        : [];
-
-      return res.json({
-        suggestedTaskTitle: String(parsed.suggestedTaskTitle || rawPrompt).trim().slice(0, 160),
-        primaryAgentId: parsed.primaryAgentId,
-        matchScore: clampScore(parsed.matchScore, 85),
-        capabilityScore: clampScore(parsed.capabilityScore, 85),
-        availabilityScore: clampScore(parsed.availabilityScore, 85),
-        rationale: String(parsed.rationale || '').trim().slice(0, 500),
-        alternatives: validAlternatives,
-      });
+      const recommendation = routeLocally(rawPrompt, priority, sanitizedAgents);
+      return res.json(recommendation);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unexpected routing error.';
       console.error('Error in POST /api/route-task:', error);
-
-      if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
-        return res.status(403).json({
-          error: 'Gemini API authentication failed. Please check the API key in Settings > Secrets.',
-        });
-      }
-      if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
-        return res.status(429).json({
-          error: 'Routing quota reached. Please wait a moment and try again.',
-        });
-      }
-      if (message.includes('503') || message.includes('UNAVAILABLE') || message.includes('high demand')) {
-        return res.status(503).json({
-          error: 'The routing AI service is temporarily experiencing high demand. Please click Retry in a few seconds.',
-        });
-      }
       return res.status(500).json({
         error: `Unable to route task right now: ${message}`,
       });
