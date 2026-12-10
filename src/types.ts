@@ -7,6 +7,20 @@ export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskStatus = 'queued' | 'in_progress' | 'completed';
 export type WorkspaceView = 'overview' | 'agents' | 'tasks' | 'history';
 
+export interface MCPToolInfo {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface MCPInspectResult {
+  ok: boolean;
+  serverName: string;
+  serverVersion: string;
+  protocolVersion: string;
+  tools: MCPToolInfo[];
+}
+
 export interface UserProfile {
   uid: string;
   displayName: string;

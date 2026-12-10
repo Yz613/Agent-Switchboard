@@ -390,6 +390,124 @@ export async function dispatchToAgentWebhook(params: {
   };
 }
 
+export async function inspectMcpServer(
+  serverUrl: string,
+  authToken?: string,
+): Promise<{
+  ok: boolean;
+  serverName: string;
+  serverVersion: string;
+  protocolVersion: string;
+  tools: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
+}> {
+  const response = await fetch('/api/mcp/inspect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ serverUrl, authToken: authToken || undefined }),
+  });
+  const data = (await response.json()) as {
+    ok?: boolean;
+    serverName?: string;
+    serverVersion?: string;
+    protocolVersion?: string;
+    tools?: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
+    error?: string;
+  };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Unable to inspect MCP server.');
+  }
+  return {
+    ok: true,
+    serverName: data.serverName || getHostDisplay(serverUrl),
+    serverVersion: data.serverVersion || '',
+    protocolVersion: data.protocolVersion || '2025-03-26',
+    tools: Array.isArray(data.tools) ? data.tools : [],
+  };
+}
+
+export async function callMcpTool(params: {
+  serverUrl: string;
+  toolName: string;
+  toolArgs: Record<string, unknown>;
+  authToken?: string;
+}): Promise<{ ok: boolean; output: string }> {
+  const response = await fetch('/api/mcp/call', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      serverUrl: params.serverUrl,
+      toolName: params.toolName,
+      toolArgs: params.toolArgs,
+      authToken: params.authToken || undefined,
+    }),
+  });
+  const data = (await response.json()) as { ok?: boolean; output?: string; error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || 'MCP tool call failed.');
+  }
+  return {
+    ok: Boolean(data.ok),
+    output: data.output || '',
+  };
+}
+
+export function parseMcpConfigSnippet(
+  raw: string,
+): { name?: string; url: string } | { error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { error: 'Paste an MCP server URL or mcpServers JSON snippet.' };
+  }
+
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    return { url: trimmed };
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed.url === 'string' && parsed.url.trim()) {
+      return {
+        name: typeof parsed.name === 'string' ? parsed.name.trim() : undefined,
+        url: parsed.url.trim(),
+      };
+    }
+
+    const serversMap =
+      (parsed.mcpServers && typeof parsed.mcpServers === 'object'
+        ? (parsed.mcpServers as Record<string, unknown>)
+        : parsed.servers && typeof parsed.servers === 'object'
+          ? (parsed.servers as Record<string, unknown>)
+          : parsed) as Record<string, unknown>;
+
+    for (const [serverKey, entry] of Object.entries(serversMap)) {
+      if (entry && typeof entry === 'object') {
+        const record = entry as Record<string, unknown>;
+        const candidateUrl =
+          typeof record.url === 'string'
+            ? record.url
+            : typeof record.serverUrl === 'string'
+              ? record.serverUrl
+              : typeof record.endpoint === 'string'
+                ? record.endpoint
+                : '';
+        if (candidateUrl.trim()) {
+          return { name: serverKey, url: candidateUrl.trim() };
+        }
+        if (typeof record.command === 'string') {
+          return {
+            error:
+              'Local stdio MCP commands cannot run directly from the cloud—provide a remote HTTPS MCP server URL instead.',
+          };
+        }
+      }
+    }
+
+    return { error: 'No remote MCP server "url" found in that JSON snippet.' };
+  } catch {
+    return { error: 'Enter a valid https:// MCP server URL or valid mcpServers JSON.' };
+  }
+}
+
 export function findMatchingAgentForPreset(
   preset: ConnectorPreset,
   agents: AgentRecord[],
