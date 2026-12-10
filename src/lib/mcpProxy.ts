@@ -1,4 +1,4 @@
-import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
+import { parsePublicHttpsUrl, redactSecrets } from './publicUrl.ts';
 
 export interface McpTool {
   name: string;
