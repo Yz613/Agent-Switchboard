@@ -1,0 +1,290 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated workspace owner profile and starter-roster initialization state.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "minLength": 1
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "minLength": 3
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 0
+        },
+        "starterSeeded": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "starterSeeded",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Agent": {
+      "title": "Agent",
+      "description": "An assistant agent plugged into the user's Switchboard workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 120,
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600,
+          "minLength": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "description": "Bounded list of up to 12 capability strings."
+        },
+        "availability": {
+          "type": "string",
+          "enum": ["available", "busy", "offline"]
+        },
+        "maxConcurrentTasks": {
+          "type": "integer",
+          "description": "Capacity ceiling between 1 and 20 concurrent tasks."
+        },
+        "accentColor": {
+          "type": "string",
+          "enum": ["blue", "emerald", "amber", "violet", "rose", "slate"]
+        },
+        "endpointUrl": {
+          "type": "string",
+          "maxLength": 300,
+          "minLength": 0
+        },
+        "connectionType": {
+          "type": "string",
+          "enum": ["none", "web_launch", "webhook"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "tagline",
+        "description",
+        "capabilities",
+        "availability",
+        "maxConcurrentTasks",
+        "accentColor",
+        "endpointUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "A task routed to and tracked under a specific assistant agent.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160,
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000,
+          "minLength": 0
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "urgent"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "in_progress", "completed"]
+        },
+        "assignedAgentId": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assignedAgentName": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        },
+        "matchScore": {
+          "type": "integer",
+          "description": "Routing fit score between 0 and 100."
+        },
+        "routingRationale": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 0
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "description",
+        "priority",
+        "status",
+        "assignedAgentId",
+        "assignedAgentName",
+        "matchScore",
+        "routingRationale",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoutingLog": {
+      "title": "RoutingLog",
+      "description": "Immutable record of an AI routing recommendation and final assignment decision.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 1000,
+          "minLength": 1
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "urgent"]
+        },
+        "recommendedAgentId": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recommendedAgentName": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        },
+        "assignedAgentId": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assignedAgentName": {
+          "type": "string",
+          "maxLength": 60,
+          "minLength": 1
+        },
+        "matchScore": {
+          "type": "integer",
+          "description": "Routing fit score between 0 and 100."
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 500,
+          "minLength": 0
+        },
+        "wasOverridden": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "prompt",
+        "priority",
+        "recommendedAgentId",
+        "recommendedAgentName",
+        "assignedAgentId",
+        "assignedAgentName",
+        "matchScore",
+        "rationale",
+        "wasOverridden",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-scoped workspace profile document containing private user identity and onboarding state."
+    },
+    "/users/{userId}/agents/{agentId}": {
+      "schema": { "$ref": "#/entities/Agent" },
+      "description": "Assistant agents registered by the workspace owner."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Tasks assigned to agents and tracked across queued, in-progress, and completed states."
+    },
+    "/users/{userId}/routingLogs/{logId}": {
+      "schema": { "$ref": "#/entities/RoutingLog" },
+      "description": "Append-only history of AI routing recommendations and assignments."
+    }
+  }
+}

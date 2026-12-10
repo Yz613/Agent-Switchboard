@@ -1,0 +1,327 @@
+import {
+  AgentAccentColor,
+  AgentConnectionType,
+  AgentFormValues,
+  AgentRecord,
+  TaskPriority,
+} from '../types';
+
+export interface ConnectorPreset {
+  id: string;
+  matchNames: string[];
+  providerLabel: string;
+  supportsPromptParam: boolean;
+  category: 'assistant' | 'workspace' | 'engineering';
+  agent: AgentFormValues;
+}
+
+export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
+  {
+    id: 'grok',
+    matchNames: ['grok', 'grokbot'],
+    providerLabel: 'xAI Grok',
+    supportsPromptParam: true,
+    category: 'assistant',
+    agent: {
+      name: 'Grokbot',
+      tagline: 'Real-time research, technical synthesis, and competitive intelligence',
+      description:
+        'Connected directly to Grok with pre-filled prompt launch. Strong at rapid current-events analysis, technical comparisons, and sharp executive summaries.',
+      capabilities: [
+        'Deep Research',
+        'Market Intelligence',
+        'Technical Synthesis',
+        'Fact Verification',
+        'Executive Briefs',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 5,
+      accentColor: 'slate',
+      endpointUrl: 'https://grok.com/?q={{prompt}}',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'chatgpt',
+    matchNames: ['chatgpt', 'openai', 'gpt'],
+    providerLabel: 'OpenAI ChatGPT',
+    supportsPromptParam: true,
+    category: 'assistant',
+    agent: {
+      name: 'ChatGPT',
+      tagline: 'Generalist problem-solving, structured drafts, and data analysis',
+      description:
+        'Launches directly into ChatGPT with your routed task pre-filled in the prompt bar. Ideal for brainstorming, structured memos, and versatile day-to-day execution.',
+      capabilities: [
+        'General Reasoning',
+        'Data Analysis',
+        'Drafting & Editing',
+        'Brainstorming',
+        'Workflow Planning',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 6,
+      accentColor: 'emerald',
+      endpointUrl: 'https://chatgpt.com/?q={{prompt}}',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'claude',
+    matchNames: ['claude', 'anthropic'],
+    providerLabel: 'Anthropic Claude',
+    supportsPromptParam: true,
+    category: 'assistant',
+    agent: {
+      name: 'Claude',
+      tagline: 'Long-form writing, nuanced editorial review, and architecture design',
+      description:
+        'Opens a new Claude chat pre-populated with your routed task. Excels at clear prose, complex document synthesis, code architecture, and thoughtful tone.',
+      capabilities: [
+        'Long-Form Writing',
+        'Code Architecture',
+        'Editorial Review',
+        'Document Synthesis',
+        'Strategy Memos',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 5,
+      accentColor: 'amber',
+      endpointUrl: 'https://claude.ai/new?q={{prompt}}',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'gemini',
+    matchNames: ['gemini', 'google gemini'],
+    providerLabel: 'Google Gemini',
+    supportsPromptParam: false,
+    category: 'assistant',
+    agent: {
+      name: 'Gemini',
+      tagline: 'Multimodal synthesis, workspace planning, and fast research',
+      description:
+        'Copies your routed brief to the clipboard and opens Gemini in one click. Great for cross-functional planning, research overviews, and structured outlines.',
+      capabilities: [
+        'Multimodal Analysis',
+        'Research Synthesis',
+        'Workspace Planning',
+        'Structured Outlines',
+        'Summarization',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 6,
+      accentColor: 'blue',
+      endpointUrl: 'https://gemini.google.com/app',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'perplexity',
+    matchNames: ['perplexity'],
+    providerLabel: 'Perplexity',
+    supportsPromptParam: true,
+    category: 'assistant',
+    agent: {
+      name: 'Perplexity',
+      tagline: 'Cited web research, vendor comparisons, and fact-checking',
+      description:
+        'Opens Perplexity Search with your routed query pre-filled so you get cited answers immediately. Best for sourcing statistics, vendor pricing, and market scans.',
+      capabilities: [
+        'Cited Research',
+        'Fact-Checking',
+        'Vendor Comparisons',
+        'Competitive Scans',
+        'Source Discovery',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 6,
+      accentColor: 'blue',
+      endpointUrl: 'https://www.perplexity.ai/search?q={{prompt}}',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'copilot',
+    matchNames: ['github copilot', 'copilot'],
+    providerLabel: 'GitHub Copilot',
+    supportsPromptParam: false,
+    category: 'engineering',
+    agent: {
+      name: 'GitHub Copilot',
+      tagline: 'Pull request reviews, bug triage, and implementation specs',
+      description:
+        'Copies the routed engineering brief and launches GitHub Copilot directly. Ideal for debugging steps, PR reviews, test coverage plans, and repo queries.',
+      capabilities: [
+        'Code Review',
+        'Debugging',
+        'Pull Requests',
+        'Test Planning',
+        'Engineering Specs',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 4,
+      accentColor: 'slate',
+      endpointUrl: 'https://github.com/copilot',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'notion',
+    matchNames: ['notion', 'notion ai'],
+    providerLabel: 'Notion AI',
+    supportsPromptParam: false,
+    category: 'workspace',
+    agent: {
+      name: 'Notion AI',
+      tagline: 'Knowledge base docs, meeting notes, and SOP playbooks',
+      description:
+        'Copies your task brief and opens your Notion workspace in one click. Great for turning routed tasks into shared team documentation and operational playbooks.',
+      capabilities: [
+        'Documentation',
+        'Meeting Summaries',
+        'Operations SOPs',
+        'Knowledge Base',
+        'Project Briefs',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 5,
+      accentColor: 'slate',
+      endpointUrl: 'https://www.notion.so',
+      connectionType: 'web_launch',
+    },
+  },
+  {
+    id: 'linear',
+    matchNames: ['linear'],
+    providerLabel: 'Linear',
+    supportsPromptParam: false,
+    category: 'engineering',
+    agent: {
+      name: 'Linear',
+      tagline: 'Issue triage, sprint scoping, and product engineering tracking',
+      description:
+        'Copies the routed issue details and launches Linear directly for rapid bug filing, sprint prioritization, and product roadmap tracking.',
+      capabilities: [
+        'Issue Triage',
+        'Sprint Planning',
+        'Bug Tracking',
+        'Roadmap Scoping',
+        'Release Checklists',
+      ],
+      availability: 'available',
+      maxConcurrentTasks: 5,
+      accentColor: 'violet',
+      endpointUrl: 'https://linear.app',
+      connectionType: 'web_launch',
+    },
+  },
+];
+
+export function resolveConnectionType(
+  agent: Pick<AgentRecord, 'endpointUrl' | 'connectionType'>,
+): AgentConnectionType {
+  if (!agent.endpointUrl || !agent.endpointUrl.trim()) {
+    return 'none';
+  }
+  if (agent.connectionType === 'webhook' || agent.connectionType === 'web_launch') {
+    return agent.connectionType;
+  }
+  return 'web_launch';
+}
+
+export function buildLaunchUrl(endpointUrl: string, prompt?: string): string | null {
+  const raw = endpointUrl.trim();
+  if (!raw) return null;
+
+  try {
+    let resolved = raw;
+    if (resolved.includes('{{prompt}}')) {
+      const cleanPrompt = (prompt || '').trim();
+      if (cleanPrompt) {
+        resolved = resolved.replaceAll('{{prompt}}', encodeURIComponent(cleanPrompt));
+      } else {
+        // Strip empty query param placeholder cleanly when launching without a specific task
+        resolved = resolved.replace(/[?&][^=&]+=\{\{prompt\}\}/g, '').replaceAll('{{prompt}}', '');
+      }
+    }
+    const parsed = new URL(resolved);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function getHostDisplay(endpointUrl: string): string {
+  try {
+    const cleaned = endpointUrl.replaceAll('{{prompt}}', 'task');
+    return new URL(cleaned).hostname.replace(/^www\./, '');
+  } catch {
+    return endpointUrl;
+  }
+}
+
+export async function copyPromptToClipboard(text: string): Promise<boolean> {
+  const clean = text.trim();
+  if (!clean) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(clean);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function dispatchToAgentWebhook(params: {
+  endpointUrl: string;
+  agentName: string;
+  taskTitle?: string;
+  prompt?: string;
+  priority?: TaskPriority;
+  matchScore?: number;
+  isTest?: boolean;
+}): Promise<{ ok: boolean; message: string }> {
+  const response = await fetch('/api/dispatch-webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await response.json()) as { ok?: boolean; message?: string; error?: string };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Webhook delivery failed.');
+  }
+  return {
+    ok: true,
+    message: data.message || `Dispatched to ${params.agentName}.`,
+  };
+}
+
+export function findMatchingAgentForPreset(
+  preset: ConnectorPreset,
+  agents: AgentRecord[],
+): AgentRecord | undefined {
+  return agents.find((agent) => {
+    const lowerName = agent.name.trim().toLowerCase();
+    const lowerId = agent.id.trim().toLowerCase();
+    return (
+      lowerId === preset.id ||
+      preset.matchNames.includes(lowerName) ||
+      preset.matchNames.includes(lowerId)
+    );
+  });
+}
+
+export const QUICK_CONNECTION_STYLES: Record<AgentAccentColor, string> = {
+  blue: 'bg-blue-50 text-blue-700 border-blue-200',
+  emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  amber: 'bg-amber-50 text-amber-700 border-amber-200',
+  violet: 'bg-violet-50 text-violet-700 border-violet-200',
+  rose: 'bg-rose-50 text-rose-700 border-rose-200',
+  slate: 'bg-slate-100 text-slate-700 border-slate-200',
+};

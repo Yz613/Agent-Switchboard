@@ -1,0 +1,94 @@
+import { Timestamp } from 'firebase/firestore';
+
+export type AvailabilityStatus = 'available' | 'busy' | 'offline';
+export type AgentAccentColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate';
+export type AgentConnectionType = 'none' | 'web_launch' | 'webhook';
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
+export type TaskStatus = 'queued' | 'in_progress' | 'completed';
+export type WorkspaceView = 'overview' | 'agents' | 'tasks' | 'history';
+
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  email: string;
+  photoURL: string;
+  starterSeeded: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface AgentRecord {
+  id: string;
+  ownerId: string;
+  name: string;
+  tagline: string;
+  description: string;
+  capabilities: string[];
+  availability: AvailabilityStatus;
+  maxConcurrentTasks: number;
+  accentColor: AgentAccentColor;
+  endpointUrl: string;
+  connectionType?: AgentConnectionType;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface AgentFormValues {
+  name: string;
+  tagline: string;
+  description: string;
+  capabilities: string[];
+  availability: AvailabilityStatus;
+  maxConcurrentTasks: number;
+  accentColor: AgentAccentColor;
+  endpointUrl: string;
+  connectionType: AgentConnectionType;
+}
+
+export interface TaskRecord {
+  id: string;
+  ownerId: string;
+  title: string;
+  description: string;
+  priority: TaskPriority;
+  status: TaskStatus;
+  assignedAgentId: string;
+  assignedAgentName: string;
+  matchScore: number;
+  routingRationale: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface RoutingLogRecord {
+  id: string;
+  ownerId: string;
+  prompt: string;
+  priority: TaskPriority;
+  recommendedAgentId: string;
+  recommendedAgentName: string;
+  assignedAgentId: string;
+  assignedAgentName: string;
+  matchScore: number;
+  rationale: string;
+  wasOverridden: boolean;
+  createdAt?: Timestamp | null;
+}
+
+export interface RoutingAlternative {
+  agentId: string;
+  matchScore: number;
+  tradeoffNote: string;
+}
+
+export interface RoutingRecommendation {
+  prompt: string;
+  priority: TaskPriority;
+  suggestedTaskTitle: string;
+  primaryAgentId: string;
+  matchScore: number;
+  capabilityScore: number;
+  availabilityScore: number;
+  rationale: string;
+  alternatives: RoutingAlternative[];
+}

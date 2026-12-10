@@ -1,0 +1,6 @@
+{
+  "name": "Switchboard",
+  "description": "Unified assistant agent command dashboard for plugging in agents like Grokbot, Muse, and Instinct, routing tasks with AI based on capability and availability, and syncing queues in the cloud.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

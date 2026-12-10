@@ -1,0 +1,340 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function agentExists(userId, agentId) {
+      return isValidId(agentId) && exists(/databases/$(database)/documents/users/$(userId)/agents/$(agentId));
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'starterSeeded',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'starterSeeded',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && data.starterSeeded is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgent(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'name',
+          'tagline',
+          'description',
+          'capabilities',
+          'availability',
+          'maxConcurrentTasks',
+          'accentColor',
+          'endpointUrl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'tagline',
+          'description',
+          'capabilities',
+          'availability',
+          'maxConcurrentTasks',
+          'accentColor',
+          'endpointUrl',
+          'connectionType',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.tagline is string && data.tagline.size() >= 1 && data.tagline.size() <= 120
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 600
+        && data.capabilities is list && data.capabilities.size() >= 1 && data.capabilities.size() <= 12
+        && data.capabilities[0] is string && data.capabilities[0].size() >= 1 && data.capabilities[0].size() <= 40
+        && data.availability in ['available', 'busy', 'offline']
+        && data.maxConcurrentTasks is int && data.maxConcurrentTasks >= 1 && data.maxConcurrentTasks <= 20
+        && data.accentColor in ['blue', 'emerald', 'amber', 'violet', 'rose', 'slate']
+        && data.endpointUrl is string && data.endpointUrl.size() <= 300
+        && (!('connectionType' in data) || data.connectionType in ['none', 'web_launch', 'webhook'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'description',
+          'priority',
+          'status',
+          'assignedAgentId',
+          'assignedAgentName',
+          'matchScore',
+          'routingRationale',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'description',
+          'priority',
+          'status',
+          'assignedAgentId',
+          'assignedAgentName',
+          'matchScore',
+          'routingRationale',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.description is string && data.description.size() <= 1000
+        && data.priority in ['low', 'medium', 'high', 'urgent']
+        && data.status in ['queued', 'in_progress', 'completed']
+        && isValidId(data.assignedAgentId)
+        && data.assignedAgentName is string && data.assignedAgentName.size() >= 1 && data.assignedAgentName.size() <= 60
+        && data.matchScore is int && data.matchScore >= 0 && data.matchScore <= 100
+        && data.routingRationale is string && data.routingRationale.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoutingLog(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'prompt',
+          'priority',
+          'recommendedAgentId',
+          'recommendedAgentName',
+          'assignedAgentId',
+          'assignedAgentName',
+          'matchScore',
+          'rationale',
+          'wasOverridden',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'prompt',
+          'priority',
+          'recommendedAgentId',
+          'recommendedAgentName',
+          'assignedAgentId',
+          'assignedAgentName',
+          'matchScore',
+          'rationale',
+          'wasOverridden',
+          'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 1000
+        && data.priority in ['low', 'medium', 'high', 'urgent']
+        && isValidId(data.recommendedAgentId)
+        && data.recommendedAgentName is string && data.recommendedAgentName.size() >= 1 && data.recommendedAgentName.size() <= 60
+        && isValidId(data.assignedAgentId)
+        && data.assignedAgentName is string && data.assignedAgentName.size() >= 1 && data.assignedAgentName.size() <= 60
+        && data.matchScore is int && data.matchScore >= 0 && data.matchScore <= 100
+        && data.rationale is string && data.rationale.size() <= 500
+        && data.wasOverridden is bool
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profile (PII isolated strictly to verified owner)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update profile metadata or mark starter seeded
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'starterSeeded', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['starterSeeded', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // 2. Assistant Agents Subcollection
+      match /agents/{agentId} {
+        allow get: if isOwner(userId) && isValidId(agentId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(agentId)
+          && isValidAgent(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(agentId)
+          && isValidAgent(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Quick availability toggle
+            incoming().diff(existing()).affectedKeys().hasOnly(['availability', 'updatedAt'])
+            // Action: Quick one-click connection endpoint update
+            || incoming().diff(existing()).affectedKeys().hasOnly(['endpointUrl', 'connectionType', 'updatedAt'])
+            // Action: Full agent profile edit
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'tagline',
+              'description',
+              'capabilities',
+              'availability',
+              'maxConcurrentTasks',
+              'accentColor',
+              'endpointUrl',
+              'connectionType',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwner(userId)
+          && isValidId(agentId)
+          && existing().ownerId == request.auth.uid
+          && parentUserExists(userId);
+      }
+
+      // 3. Tasks Subcollection
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming())
+          && incoming().status in ['queued', 'in_progress']
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && agentExists(userId, incoming().assignedAgentId);
+
+        allow update: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming())
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'completed'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Status transition (queued -> in_progress or -> completed, in_progress -> completed)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && (
+                (existing().status == 'queued' && incoming().status in ['in_progress', 'completed'])
+                || (existing().status == 'in_progress' && incoming().status in ['queued', 'completed'])
+              )
+            )
+            // Action: Reassign task to another existing agent
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['assignedAgentId', 'assignedAgentName', 'updatedAt'])
+              && agentExists(userId, incoming().assignedAgentId)
+            )
+            // Action: Update task priority
+            || incoming().diff(existing()).affectedKeys().hasOnly(['priority', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId)
+          && isValidId(taskId)
+          && existing().ownerId == request.auth.uid
+          && parentUserExists(userId);
+      }
+
+      // 4. Routing Logs Subcollection (Append-Only Audit Trail)
+      match /routingLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(logId)
+          && isValidRoutingLog(incoming())
+          && incoming().createdAt == request.time
+          && parentUserExists(userId)
+          && agentExists(userId, incoming().assignedAgentId);
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId)
+          && isValidId(logId)
+          && existing().ownerId == request.auth.uid
+          && parentUserExists(userId);
+      }
+    }
+  }
+}
