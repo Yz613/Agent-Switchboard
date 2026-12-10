@@ -35,7 +35,7 @@ export function QuickConnectView({
   const [customName, setCustomName] = useState('');
   const [customTagline, setCustomTagline] = useState('');
   const [customUrl, setCustomUrl] = useState('');
-  const [customMode, setCustomMode] = useState<'web_launch' | 'webhook'>('web_launch');
+  const [customMode, setCustomMode] = useState<'web_launch' | 'webhook' | 'mcp'>('web_launch');
   const [customSaving, setCustomSaving] = useState(false);
   const [testingCustom, setTestingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState<{
@@ -45,7 +45,7 @@ export function QuickConnectView({
 
   const [linkingAgentId, setLinkingAgentId] = useState<string | null>(null);
   const [inlineUrls, setInlineUrls] = useState<Record<string, string>>({});
-  const [inlineModes, setInlineModes] = useState<Record<string, 'web_launch' | 'webhook'>>({});
+  const [inlineModes, setInlineModes] = useState<Record<string, 'web_launch' | 'webhook' | 'mcp'>>({});
 
   const unlinkedAgents = agents.filter((a) => resolveConnectionType(a) === 'none');
 
@@ -97,8 +97,8 @@ export function QuickConnectView({
     }
     try {
       const parsed = new URL(url.replaceAll('{{prompt}}', 'test'));
-      if (customMode === 'webhook' && parsed.protocol !== 'https:') {
-        setCustomFeedback({ type: 'error', text: 'Webhooks must use https://.' });
+      if ((customMode === 'webhook' || customMode === 'mcp') && parsed.protocol !== 'https:') {
+        setCustomFeedback({ type: 'error', text: 'Webhooks and MCP servers must use https://.' });
         return;
       }
       if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
@@ -117,13 +117,18 @@ export function QuickConnectView({
         customTagline.trim() ||
         (customMode === 'webhook'
           ? 'Connected via live HTTPS webhook dispatch'
-          : `Connected web agent on ${getHostDisplay(url)}`);
+          : customMode === 'mcp'
+            ? 'MCP executor. Switchboard calls it and shows the result here.'
+            : `Launch link on ${getHostDisplay(url)}. The result stays in that app.`);
 
       await onCreateCustomAgent({
         name,
         tagline,
         description: `${name} is connected directly to Switchboard (${tagline}).`,
-        capabilities: [name, customMode === 'webhook' ? 'Webhook Automation' : 'Web Assistant'],
+        capabilities: [
+          name.slice(0, 40),
+          customMode === 'webhook' ? 'Webhook Automation' : customMode === 'mcp' ? 'MCP Executor' : 'Web Assistant',
+        ],
         availability: 'available',
         maxConcurrentTasks: 5,
         accentColor: 'blue',
@@ -162,8 +167,8 @@ export function QuickConnectView({
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-950">One-Click Connections</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Connect a provider once. Web links open the agent and copy the task; HTTPS webhooks send
-          tasks directly. Switchboard routes by the agent’s role, skills, and availability.
+          Connect a provider once. MCP executors run here and return a result. Launch links open
+          another app only when you ask. Webhooks post the task and do not count as running it.
         </p>
       </div>
 
@@ -300,12 +305,13 @@ export function QuickConnectView({
                     onChange={(e) =>
                       setInlineModes((prev) => ({
                         ...prev,
-                        [agent.id]: e.target.value as 'web_launch' | 'webhook',
+                        [agent.id]: e.target.value as 'web_launch' | 'webhook' | 'mcp',
                       }))
                     }
                     className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
                   >
-                    <option value="web_launch">Web Launch URL</option>
+                    <option value="web_launch">Launch link</option>
+                    <option value="mcp">MCP executor</option>
                     <option value="webhook">HTTPS Webhook</option>
                   </select>
                   <input
@@ -344,9 +350,9 @@ export function QuickConnectView({
               Connect Any Custom Agent or Webhook
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Connect any web agent or HTTPS webhook. For web links, include{' '}
-              <code className="font-mono text-slate-700">{'{{prompt}}'}</code> in the URL to
-              prefill the task when that provider supports it. Webhooks receive tasks directly.
+              Add a launch link, an MCP server, or an HTTPS webhook. Launch links can include{' '}
+              <code className="font-mono text-slate-700">{'{{prompt}}'}</code> so the task is
+              prefilled. Only MCP executors return a result to this page.
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start shrink-0">
@@ -371,6 +377,17 @@ export function QuickConnectView({
               }`}
             >
               Live Webhook
+            </button>
+            <button
+              type="button"
+              onClick={() => setCustomMode('mcp')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                customMode === 'mcp'
+                  ? 'bg-white text-slate-950 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              MCP Server
             </button>
           </div>
         </div>
@@ -407,7 +424,7 @@ export function QuickConnectView({
             </div>
             <div>
               <label htmlFor="quick-custom-url" className="block text-xs font-semibold text-slate-700">
-                {customMode === 'webhook' ? 'HTTPS Webhook URL' : 'Agent Web URL'}
+                {customMode === 'webhook' ? 'HTTPS Webhook URL' : customMode === 'mcp' ? 'MCP Server URL' : 'Agent Web URL'}
               </label>
               <input
                 id="quick-custom-url"
@@ -418,7 +435,9 @@ export function QuickConnectView({
                 placeholder={
                   customMode === 'webhook'
                     ? 'https://hooks.zapier.com/...'
-                    : 'https://chatgpt.com/g/g-custom-id'
+                    : customMode === 'mcp'
+                      ? 'https://mcp.example.com/mcp'
+                      : 'https://chatgpt.com/g/g-custom-id'
                 }
                 className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
               />

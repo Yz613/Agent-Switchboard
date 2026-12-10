@@ -153,15 +153,19 @@ export function AgentModal({
     if (cleanUrl) {
       try {
         const parsed = new URL(cleanUrl.replaceAll('{{prompt}}', 'test'));
-        if (form.connectionType === 'webhook' && parsed.protocol !== 'https:') {
-          setError('Webhook endpoints must start with https://.');
+        if ((form.connectionType === 'webhook' || form.connectionType === 'mcp') && parsed.protocol !== 'https:') {
+          setError('Webhook and MCP endpoints must start with https://.');
           return;
         }
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
           setError('Agent URL must start with https:// or http://.');
           return;
         }
-        resolvedType = form.connectionType === 'webhook' ? 'webhook' : 'web_launch';
+        resolvedType = form.connectionType === 'webhook'
+          ? 'webhook'
+          : form.connectionType === 'mcp'
+            ? 'mcp'
+            : 'web_launch';
       } catch {
         setError('Enter a valid URL (e.g., https://grok.com/?q={{prompt}}) or leave it blank.');
         return;
@@ -315,28 +319,26 @@ export function AgentModal({
                 Direct connection
               </label>
               <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => setForm((prev) => ({ ...prev, connectionType: 'web_launch' }))}
-                  className={`px-2 py-1 text-xs font-medium rounded cursor-pointer ${
-                    form.connectionType !== 'webhook'
-                      ? 'bg-white text-slate-950 shadow-2xs'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  Web Launch URL
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm((prev) => ({ ...prev, connectionType: 'webhook' }))}
-                  className={`px-2 py-1 text-xs font-medium rounded cursor-pointer ${
-                    form.connectionType === 'webhook'
-                      ? 'bg-white text-slate-950 shadow-2xs'
-                      : 'text-slate-600'
-                  }`}
-                >
-                  HTTPS Webhook
-                </button>
+                {(
+                  [
+                    ['web_launch', 'Launch link'],
+                    ['mcp', 'MCP'],
+                    ['webhook', 'Webhook'],
+                  ] as const
+                ).map(([type, label]) => (
+                  <button
+                    key={type}
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, connectionType: type }))}
+                    className={`px-2 py-1 text-xs font-medium rounded cursor-pointer ${
+                      (form.connectionType === 'none' ? 'web_launch' : form.connectionType) === type
+                        ? 'bg-white text-slate-950 shadow-2xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -353,15 +355,17 @@ export function AgentModal({
                     connectionType:
                       e.target.value.trim() === ''
                         ? 'none'
-                        : prev.connectionType === 'webhook'
-                          ? 'webhook'
+                        : prev.connectionType === 'webhook' || prev.connectionType === 'mcp'
+                          ? prev.connectionType
                           : 'web_launch',
                   }))
                 }
                 placeholder={
                   form.connectionType === 'webhook'
                     ? 'https://hooks.zapier.com/hooks/catch/...'
-                    : 'https://grok.com/?q={{prompt}}'
+                    : form.connectionType === 'mcp'
+                      ? 'https://mcp.example.com/mcp'
+                      : 'https://grok.com/?q={{prompt}}'
                 }
                 className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
               />
@@ -379,8 +383,10 @@ export function AgentModal({
             </div>
             <p className="text-[11px] text-slate-500">
               {form.connectionType === 'webhook'
-                ? 'Switchboard sends a live JSON payload whenever you dispatch a task.'
-                : 'Include {{prompt}} in the URL to pass routed tasks automatically on launch.'}
+                ? 'A webhook is not auto-run. Switchboard only posts to it when you send the task.'
+                : form.connectionType === 'mcp'
+                  ? 'Switchboard calls this server and shows the result here. Launch links are never treated as running.'
+                  : 'Include {{prompt}} so the task is prefilled. The result does not return to Switchboard.'}
             </p>
           </div>
 

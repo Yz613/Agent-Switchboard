@@ -109,7 +109,7 @@ service cloud.firestore {
         && data.maxConcurrentTasks is int && data.maxConcurrentTasks >= 1 && data.maxConcurrentTasks <= 20
         && data.accentColor in ['blue', 'emerald', 'amber', 'violet', 'rose', 'slate']
         && data.endpointUrl is string && data.endpointUrl.size() <= 300
-        && (!('connectionType' in data) || data.connectionType in ['none', 'web_launch', 'webhook'])
+        && (!('connectionType' in data) || data.connectionType in ['none', 'web_launch', 'webhook', 'mcp'])
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

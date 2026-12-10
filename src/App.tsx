@@ -15,6 +15,7 @@ import { AgentModal } from './components/AgentModal';
 import { QuickConnectView } from './components/QuickConnectView';
 import { RoutingHistoryView } from './components/RoutingHistoryView';
 import { SignInScreen } from './components/SignInScreen';
+import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
 import {
   ConnectorPreset,
@@ -42,6 +43,7 @@ import {
   updateAgentConnection,
   updateTaskStatus,
 } from './lib/firestoreService';
+import { usePromptRuns } from './hooks/usePromptRuns';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
 import {
   AgentConnectionType,
@@ -114,6 +116,29 @@ export default function App() {
   }, []);
 
   const uid = user?.uid ?? null;
+
+  const runs = usePromptRuns(
+    uid,
+    uid
+      ? {
+          rosterIds: new Set(agents.map((agent) => agent.id)),
+          onAssign: (subtask, priority) =>
+            assignRoutedTask({
+              uid,
+              title: subtask.title,
+              description: subtask.instruction,
+              priority,
+              recommendedAgentId: subtask.agentId,
+              recommendedAgentName: subtask.agentName,
+              assignedAgentId: subtask.agentId,
+              assignedAgentName: subtask.agentName,
+              matchScore: subtask.score,
+              rationale: subtask.rationale,
+            }),
+          onStatus: (taskId, status) => updateTaskStatus(uid, taskId, status),
+        }
+      : null,
+  );
 
   useEffect(() => {
     if (!authReady || !user) return;
@@ -266,7 +291,7 @@ export default function App() {
     setSeeding(true);
     try {
       await seedStarterRoster(uid);
-      showToast('Starter roster loaded: Grokbot, Muse, Instinct, Forge, and Ledger.');
+      showToast('Starter roster loaded, including Muse, Grokbot, Fo, Himalayas, and RSS News.');
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : 'Failed to load starter agents.');
     } finally {
@@ -338,22 +363,6 @@ export default function App() {
   ) => {
     if (!uid) return;
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
-  };
-
-  const handleAssignTask = async (params: {
-    title: string;
-    description: string;
-    priority: TaskPriority;
-    recommendedAgentId: string;
-    recommendedAgentName: string;
-    assignedAgentId: string;
-    assignedAgentName: string;
-    matchScore: number;
-    rationale: string;
-  }) => {
-    if (!uid) return;
-    await assignRoutedTask({ uid, ...params });
-    showToast(`Assigned "${params.title}" to ${params.assignedAgentName}.`);
   };
 
   const handleDirectAssignTask = async (params: {
@@ -551,17 +560,30 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-2xl px-5 py-7 sm:px-10 sm:py-8">
               <TaskCommandBar
                 agents={agents}
-                activeTaskCountByAgent={activeTaskCountByAgent}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}
                 onDraftPriorityChange={setDraftPriority}
-                onAssign={handleAssignTask}
-                onSelectAgent={openAgentDetail}
-                onOpenConnectAgent={() => setSection('connections')}
-                onNotify={showToast}
+                onStart={runs.start}
               />
             </div>
+
+            <PromptBoard
+              batches={runs.batches}
+              now={runs.now}
+              tokenEpoch={runs.tokenEpoch}
+              onApprove={runs.approve}
+              onReconfirm={runs.reconfirm}
+              onOpenLaunch={runs.openLaunch}
+              onRetry={runs.retry}
+              onContinue={runs.continueWithoutDependency}
+              onDiscover={(batchId, subtaskId) => void runs.discover(batchId, subtaskId)}
+              onCheckNow={(batchId, subtaskId) => void runs.checkNow(batchId, subtaskId)}
+              onInterval={runs.setMonitorInterval}
+              onDismiss={runs.dismissBatch}
+              onSaveToken={runs.saveToken}
+              onRemoveToken={runs.removeToken}
+            />
 
             {/* 2. One-Click Connect Bar right on the Dashboard */}
             {quickPresets.length > 0 && (
@@ -662,8 +684,8 @@ export default function App() {
                     Connect your first assistant agent
                   </h3>
                   <p className="mt-1.5 text-sm text-slate-600 max-w-md mx-auto">
-                    Click any tool in the 1-click bar above, load the starter fleet (Grokbot, Muse,
-                    Instinct, Forge, Ledger), or plug in a custom agent.
+                    Click a tool in the 1-click bar, load the starter roster, or add an MCP
+                    executor. Launch links stay an explicit open action.
                   </p>
                   <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                     <button
@@ -757,7 +779,9 @@ export default function App() {
                               <span className="text-[11px] font-mono text-slate-400 truncate max-w-[110px]">
                                 {connType === 'webhook'
                                   ? 'Webhook'
-                                  : getHostDisplay(agent.endpointUrl)}
+                                  : connType === 'mcp'
+                                    ? 'MCP'
+                                    : getHostDisplay(agent.endpointUrl)}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 shrink-0">

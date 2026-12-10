@@ -98,7 +98,7 @@
         },
         "connectionType": {
           "type": "string",
-          "enum": ["none", "web_launch", "webhook"]
+          "enum": ["none", "web_launch", "webhook", "mcp"]
         },
         "createdAt": {
           "type": "string",

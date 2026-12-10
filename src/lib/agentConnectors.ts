@@ -5,6 +5,7 @@ import {
   AgentRecord,
   TaskPriority,
 } from '../types';
+import { ROUTING_GUIDANCE } from './routingGuidance';
 
 export interface ConnectorPreset {
   id: string;
@@ -17,6 +18,96 @@ export interface ConnectorPreset {
 
 export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
   {
+    id: 'fo',
+    matchNames: ['fo', 'fo by wajo', 'wajo'],
+    providerLabel: 'Fo by Wajo',
+    supportsPromptParam: false,
+    category: 'assistant',
+    agent: {
+      name: 'Fo',
+      tagline: 'Buys, books, calls, and emails — approval before any spend.',
+      description: ROUTING_GUIDANCE.fo,
+      capabilities: ['Purchases', 'Bookings', 'Phone Calls', 'Email Errands'],
+      availability: 'available',
+      maxConcurrentTasks: 3,
+      accentColor: 'rose',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      connectionType: 'mcp',
+    },
+  },
+  {
+    id: 'himalayas',
+    matchNames: ['himalayas'],
+    providerLabel: 'Himalayas',
+    supportsPromptParam: false,
+    category: 'assistant',
+    agent: {
+      name: 'Himalayas',
+      tagline: 'Remote job search. Does not apply or contact employers.',
+      description: ROUTING_GUIDANCE.jobs,
+      capabilities: ['Job Search', 'Remote Roles', 'Listing Rank'],
+      availability: 'available',
+      maxConcurrentTasks: 4,
+      accentColor: 'emerald',
+      endpointUrl: 'https://mcp.himalayas.app/mcp',
+      connectionType: 'mcp',
+    },
+  },
+  {
+    id: 'rss-news',
+    matchNames: ['rss news', 'rss feed', 'rss'],
+    providerLabel: 'RSS Feed MCP',
+    supportsPromptParam: false,
+    category: 'assistant',
+    agent: {
+      name: 'RSS News',
+      tagline: 'News and RSS search, one-off or as a Switchboard monitor.',
+      description: ROUTING_GUIDANCE.news,
+      capabilities: ['News Search', 'RSS Feeds', 'News Summary'],
+      availability: 'available',
+      maxConcurrentTasks: 4,
+      accentColor: 'amber',
+      endpointUrl: 'https://rssfeedmcp.dev/mcp',
+      connectionType: 'mcp',
+    },
+  },
+  {
+    id: 'zinc',
+    matchNames: ['zinc'],
+    providerLabel: 'Zinc',
+    supportsPromptParam: false,
+    category: 'assistant',
+    agent: {
+      name: 'Zinc',
+      tagline: 'Backup buyer for a product URL, address, and price cap.',
+      description: ROUTING_GUIDANCE.purchase,
+      capabilities: ['Amazon Orders', 'Price Cap', 'Order Tracking'],
+      availability: 'available',
+      maxConcurrentTasks: 2,
+      accentColor: 'slate',
+      endpointUrl: 'https://mcp.zinc.com/mcp',
+      connectionType: 'mcp',
+    },
+  },
+  {
+    id: 'muse',
+    matchNames: ['muse'],
+    providerLabel: 'Muse',
+    supportsPromptParam: true,
+    category: 'assistant',
+    agent: {
+      name: 'Muse',
+      tagline: 'Writing and advice. Opens in Muse; the result stays there.',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing', 'Research Summaries', 'Advice'],
+      availability: 'available',
+      maxConcurrentTasks: 4,
+      accentColor: 'violet',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      connectionType: 'web_launch',
+    },
+  },
+  {
     id: 'grok',
     matchNames: ['grok', 'grokbot'],
     providerLabel: 'xAI Grok',
@@ -24,16 +115,9 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
     category: 'assistant',
     agent: {
       name: 'Grokbot',
-      tagline: 'Real-time research, technical synthesis, and competitive intelligence',
-      description:
-        'Connected directly to Grok with pre-filled prompt launch. Strong at rapid current-events analysis, technical comparisons, and sharp executive summaries.',
-      capabilities: [
-        'Deep Research',
-        'Market Intelligence',
-        'Technical Synthesis',
-        'Fact Verification',
-        'Executive Briefs',
-      ],
+      tagline: 'Fast answers and a second opinion. Opens grok.com; nothing returns here.',
+      description: ROUTING_GUIDANCE.grokbot,
+      capabilities: ['Fast Answers', 'Brainstorming', 'Second Opinion'],
       availability: 'available',
       maxConcurrentTasks: 5,
       accentColor: 'slate',
@@ -224,7 +308,11 @@ export function resolveConnectionType(
   if (!agent.endpointUrl || !agent.endpointUrl.trim()) {
     return 'none';
   }
-  if (agent.connectionType === 'webhook' || agent.connectionType === 'web_launch') {
+  if (
+    agent.connectionType === 'webhook' ||
+    agent.connectionType === 'web_launch' ||
+    agent.connectionType === 'mcp'
+  ) {
     return agent.connectionType;
   }
   return 'web_launch';

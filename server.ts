@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -172,6 +173,30 @@ async function startServer() {
         error: `Unable to route task right now: ${message}`,
       });
     }
+  });
+
+  app.post('/api/mcp/discover', async (req, res) => {
+    const body = (req.body ?? {}) as { endpointUrl?: string; token?: string };
+    const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl : '';
+    const token = typeof body.token === 'string' ? body.token : undefined;
+    const discovered = await discoverMcpTools({ endpointUrl, token });
+    return res.status(discovered.ok ? 200 : 502).json(discovered);
+  });
+
+  app.post('/api/mcp/call', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      endpointUrl?: string;
+      token?: string;
+      toolName?: string;
+      arguments?: Record<string, unknown>;
+    };
+    const called = await callMcpTool({
+      endpointUrl: typeof body.endpointUrl === 'string' ? body.endpointUrl : '',
+      token: typeof body.token === 'string' ? body.token : undefined,
+      toolName: typeof body.toolName === 'string' ? body.toolName : '',
+      arguments: body.arguments && typeof body.arguments === 'object' ? body.arguments : {},
+    });
+    return res.status(called.ok ? 200 : 502).json(called);
   });
 
   app.post('/api/dispatch-webhook', async (req, res) => {

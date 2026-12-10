@@ -1,4 +1,5 @@
 import { AgentAccentColor, AgentFormValues, AvailabilityStatus } from '../types';
+import { ROUTING_GUIDANCE } from './routingGuidance';
 
 export interface StarterAgentTemplate extends AgentFormValues {
   slugId: string;
@@ -8,15 +9,12 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
   {
     slugId: 'grokbot',
     name: 'Grokbot',
-    tagline: 'Real-time research, technical synthesis, and competitive intelligence',
-    description:
-      'Excels at gathering fast context, dissecting complex technical documentation, comparing market trends, and producing concise executive briefings with verified reasoning.',
+    tagline: 'Fast answers and a second opinion. Opens grok.com; nothing returns here.',
+    description: ROUTING_GUIDANCE.grokbot,
     capabilities: [
-      'Deep Research',
-      'Market Intelligence',
-      'Technical Synthesis',
-      'Fact Verification',
-      'Executive Briefs',
+      'Fast Answers',
+      'Brainstorming',
+      'Second Opinion',
     ],
     availability: 'available',
     maxConcurrentTasks: 5,
@@ -27,21 +25,50 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
   {
     slugId: 'muse',
     name: 'Muse',
-    tagline: 'Creative direction, product storytelling, and editorial copywriting',
-    description:
-      'Specializes in narrative framing, launch announcements, brand messaging, campaign concepts, and polishing rough notes into compelling written artifacts.',
-    capabilities: [
-      'Copywriting',
-      'Brand Strategy',
-      'Creative Ideation',
-      'Launch Messaging',
-      'Editorial Polish',
-    ],
+    tagline: 'Writing and advice. Opens in Muse; the result stays there.',
+    description: ROUTING_GUIDANCE.muse,
+    capabilities: ['Drafting', 'Writing', 'Research Summaries', 'Advice'],
     availability: 'available',
     maxConcurrentTasks: 4,
     accentColor: 'violet',
-    endpointUrl: '',
-    connectionType: 'none',
+    endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+    connectionType: 'web_launch',
+  },
+  {
+    slugId: 'fo',
+    name: 'Fo',
+    tagline: 'Buys, books, calls, and emails — approval before any spend.',
+    description: ROUTING_GUIDANCE.fo,
+    capabilities: ['Purchases', 'Bookings', 'Phone Calls', 'Email Errands'],
+    availability: 'available',
+    maxConcurrentTasks: 3,
+    accentColor: 'rose',
+    endpointUrl: 'https://mcp.api.wajo.ai/fo',
+    connectionType: 'mcp',
+  },
+  {
+    slugId: 'himalayas',
+    name: 'Himalayas',
+    tagline: 'Remote job search. Does not apply or contact employers.',
+    description: ROUTING_GUIDANCE.jobs,
+    capabilities: ['Job Search', 'Remote Roles', 'Listing Rank'],
+    availability: 'available',
+    maxConcurrentTasks: 4,
+    accentColor: 'emerald',
+    endpointUrl: 'https://mcp.himalayas.app/mcp',
+    connectionType: 'mcp',
+  },
+  {
+    slugId: 'rss-news',
+    name: 'RSS News',
+    tagline: 'News and RSS search, one-off or as a Switchboard monitor.',
+    description: ROUTING_GUIDANCE.news,
+    capabilities: ['News Search', 'RSS Feeds', 'News Summary'],
+    availability: 'available',
+    maxConcurrentTasks: 4,
+    accentColor: 'amber',
+    endpointUrl: 'https://rssfeedmcp.dev/mcp',
+    connectionType: 'mcp',
   },
   {
     slugId: 'instinct',
@@ -104,13 +131,13 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
 
 export const EXAMPLE_ROUTING_PROMPTS: { label: string; prompt: string; priority: 'medium' | 'high' | 'urgent' }[] = [
   {
-    label: 'Competitive landscape brief',
-    prompt: 'Analyze the top three enterprise workflow automation competitors and summarize pricing and positioning gaps before Thursday.',
+    label: 'Job, news, and an order',
+    prompt: 'Find me a new job, monitor news about X, and order Y on Amazon',
     priority: 'high',
   },
   {
-    label: 'Launch narrative & email',
-    prompt: 'Draft a crisp product launch announcement and customer email highlighting our new real-time workspace sync.',
+    label: 'Draft a cover letter',
+    prompt: 'Draft me a cover letter for a staff product role.',
     priority: 'medium',
   },
   {
@@ -200,7 +227,9 @@ export function sanitizeAgentForm(values: AgentFormValues): AgentFormValues {
       ? 'none'
       : values.connectionType === 'webhook'
         ? 'webhook'
-        : 'web_launch';
+        : values.connectionType === 'mcp'
+          ? 'mcp'
+          : 'web_launch';
 
   return {
     name: values.name.trim().slice(0, 60),

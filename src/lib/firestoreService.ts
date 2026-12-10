@@ -232,7 +232,7 @@ export async function updateAgentConnection(
   uid: string,
   agentId: string,
   endpointUrl: string,
-  connectionType: 'none' | 'web_launch' | 'webhook',
+  connectionType: 'none' | 'web_launch' | 'webhook' | 'mcp',
 ): Promise<void> {
   const path = `users/${uid}/agents/${agentId}`;
   const cleanUrl = endpointUrl.trim().slice(0, 300);
