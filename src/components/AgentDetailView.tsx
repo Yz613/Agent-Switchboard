@@ -21,6 +21,8 @@ import {
 } from '../lib/agentConnectors';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
+import { CapacityBar } from './ui/CapacityBar';
+import { SegmentedControl } from './ui/SegmentedControl';
 import {
   AgentConnectionType,
   AgentRecord,
@@ -281,18 +283,14 @@ export function AgentDetailView({
                   {utilization}%
                 </span>
               </div>
-              <div className="mt-1.5 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className={`h-full rounded-full ${
-                    utilization >= 100
-                      ? 'bg-red-600'
-                      : utilization >= 75
-                        ? 'bg-amber-500'
-                        : 'bg-slate-900'
-                  }`}
-                  style={{ width: `${utilization}%` }}
-                />
-              </div>
+              <CapacityBar
+                label={`${agent.name} capacity`}
+                running={activeTasks.length}
+                max={agent.maxConcurrentTasks}
+                size="md"
+                tone="slate"
+                className="mt-1.5"
+              />
             </div>
 
             <select
@@ -538,29 +536,19 @@ export function AgentDetailView({
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-            {(
+          <SegmentedControl
+            ariaLabel={`Filter tasks for ${agent.name}`}
+            variant="surface"
+            value={tab}
+            onChange={setTab}
+            options={
               [
                 { id: 'active', label: 'Running & Queued', count: activeTasks.length },
                 { id: 'completed', label: 'Completed', count: completedTasks.length },
                 { id: 'all', label: 'All', count: agentTasks.length },
               ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                  tab === item.id
-                    ? 'bg-white text-slate-950 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {item.label}{' '}
-                <span className="font-mono tabular-nums text-slate-400 ml-1">{item.count}</span>
-              </button>
-            ))}
-          </div>
+            }
+          />
         </div>
 
         {/* Direct Quick Assign Bar */}

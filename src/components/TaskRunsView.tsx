@@ -21,6 +21,8 @@ import {
 } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
 import { AgentRecord, ProviderStatusMap, TaskRecord, TaskRunRecord, TaskStatus } from '../types';
+import { DisclosureButton } from './ui/DisclosureButton';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 type TaskFilter = 'all' | 'running' | 'queued' | 'completed' | 'failed';
 
@@ -161,8 +163,12 @@ export function TaskRunsView({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-3">
-        {(
+      <SegmentedControl
+        ariaLabel="Filter tasks by status"
+        variant="pills"
+        value={filter}
+        onChange={setFilter}
+        options={
           [
             { id: 'all', label: 'All', count: counts.all },
             { id: 'running', label: 'Running', count: counts.running },
@@ -170,28 +176,8 @@ export function TaskRunsView({
             { id: 'completed', label: 'Completed', count: counts.completed },
             { id: 'failed', label: 'Failed', count: counts.failed },
           ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setFilter(tab.id)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
-              filter === tab.id
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-950 hover:bg-slate-100'
-            }`}
-          >
-            <span>{tab.label}</span>
-            <span
-              className={`px-1.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums ${
-                filter === tab.id ? 'bg-white/20 text-white' : 'bg-slate-200/70 text-slate-700'
-              }`}
-            >
-              {tab.count}
-            </span>
-          </button>
-        ))}
-      </div>
+        }
+      />
 
       {filteredTasks.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center">
@@ -207,6 +193,7 @@ export function TaskRunsView({
             const agent = agentMap.get(task.assignedAgentId);
             const run = runsByTaskId[task.id];
             const isExpanded = expandedTaskId === task.id;
+            const detailsId = `task-details-${task.id}`;
             const isRunning = run?.status === 'running' || startingTaskId === task.id;
             const isFailed = run?.status === 'failed';
             const isLaunched = run?.status === 'launched' && task.status !== 'completed';
@@ -235,13 +222,14 @@ export function TaskRunsView({
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
+                        <DisclosureButton
+                          expanded={isExpanded}
+                          controlsId={detailsId}
+                          onToggle={() => setExpandedTaskId(isExpanded ? null : task.id)}
                           className="text-sm sm:text-base font-semibold text-slate-950 hover:text-blue-700 text-left truncate cursor-pointer"
                         >
                           {task.title}
-                        </button>
+                        </DisclosureButton>
 
                         {isRunning ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
@@ -341,19 +329,27 @@ export function TaskRunsView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
-                      aria-label={isExpanded ? 'Collapse details' : 'Expand details'}
+                    <DisclosureButton
+                      expanded={isExpanded}
+                      controlsId={detailsId}
+                      onToggle={() => setExpandedTaskId(isExpanded ? null : task.id)}
+                      aria-label="Task details"
                       className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
                     >
-                      {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                    </button>
+                      {isExpanded ? (
+                        <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </DisclosureButton>
                   </div>
                 </div>
 
                 {isExpanded && (
-                  <div className="border-t border-slate-100 bg-slate-50/70 p-4 sm:p-5 space-y-4">
+                  <div
+                    id={detailsId}
+                    className="border-t border-slate-100 bg-slate-50/70 p-4 sm:p-5 space-y-4"
+                  >
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                       <div className="space-y-2">
                         <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">

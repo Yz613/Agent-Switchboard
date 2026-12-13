@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { Check, Plus, Send, Trash2, X } from 'lucide-react';
 import {
   ONE_CLICK_CONNECTORS,
@@ -13,6 +13,7 @@ import {
   AgentRecord,
   AvailabilityStatus,
 } from '../types';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 interface AgentModalProps {
   isOpen: boolean;
@@ -45,6 +46,7 @@ export function AgentModal({
   onSave,
   onDelete,
 }: AgentModalProps) {
+  const monogramLabelId = useId();
   const [form, setForm] = useState<AgentFormValues>(DEFAULT_VALUES);
   const [capabilityInput, setCapabilityInput] = useState('');
   const [saving, setSaving] = useState(false);
@@ -318,28 +320,19 @@ export function AgentModal({
               <label htmlFor="agent-url" className="text-xs font-semibold text-slate-700">
                 Direct connection
               </label>
-              <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
-                {(
+              <SegmentedControl
+                ariaLabel="Direct connection type"
+                variant="compact"
+                value={form.connectionType === 'none' ? 'web_launch' : form.connectionType}
+                onChange={(type) => setForm((prev) => ({ ...prev, connectionType: type }))}
+                options={
                   [
-                    ['web_launch', 'Launch link'],
-                    ['mcp', 'MCP'],
-                    ['webhook', 'Webhook'],
+                    { id: 'web_launch', label: 'Launch link' },
+                    { id: 'mcp', label: 'MCP' },
+                    { id: 'webhook', label: 'Webhook' },
                   ] as const
-                ).map(([type, label]) => (
-                  <button
-                    key={type}
-                    type="button"
-                    onClick={() => setForm((prev) => ({ ...prev, connectionType: type }))}
-                    className={`px-2 py-1 text-xs font-medium rounded cursor-pointer ${
-                      (form.connectionType === 'none' ? 'web_launch' : form.connectionType) === type
-                        ? 'bg-white text-slate-950 shadow-2xs'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+                }
+              />
             </div>
 
             <div className="flex items-center gap-2">
@@ -497,8 +490,14 @@ export function AgentModal({
             </div>
 
             <div>
-              <span className="block text-xs font-semibold text-slate-700">Monogram tone</span>
-              <div className="mt-2 flex items-center gap-2">
+              <span id={monogramLabelId} className="block text-xs font-semibold text-slate-700">
+                Monogram tone
+              </span>
+              <div
+                role="group"
+                aria-labelledby={monogramLabelId}
+                className="mt-2 flex items-center gap-2"
+              >
                 {COLOR_OPTIONS.map((color) => {
                   const swatch = ACCENT_SWATCHES[color];
                   const selected = form.accentColor === color;
@@ -506,6 +505,7 @@ export function AgentModal({
                     <button
                       key={color}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => setForm((prev) => ({ ...prev, accentColor: color }))}
                       aria-label={`Select ${swatch.label} tone`}
                       className={`w-7 h-7 rounded-lg border text-xs font-bold flex items-center justify-center transition-all cursor-pointer ${swatch.monogramBg} ${swatch.monogramText} ${
