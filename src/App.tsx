@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
 import { SignInScreen } from './components/SignInScreen';
+import { clearAllMcpTokens } from './lib/mcpTokens';
 import type { CloudflareUser } from './lib/workspaceStore';
 
 const AuthenticatedApp = lazy(() =>
@@ -18,11 +19,16 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : { user: null }))
       .then((data: { user?: CloudflareUser | null }) => {
         if (cancelled) return;
-        setUser(data.user ?? null);
+        const nextUser = data.user ?? null;
+        if (!nextUser) {
+          clearAllMcpTokens();
+        }
+        setUser(nextUser);
         setAuthReady(true);
       })
       .catch(() => {
         if (cancelled) return;
+        clearAllMcpTokens();
         setUser(null);
         setAuthReady(true);
       });
@@ -54,15 +60,18 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    clearAllMcpTokens();
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
     setUser(null);
   };
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-white flex items-center justify-center">
-        <div className="text-sm text-slate-500">Loading Switchboard...</div>
-      </div>
+      <main id="main-content" className="min-h-screen bg-white flex items-center justify-center">
+        <div role="status" className="text-sm text-slate-500">
+          Loading Switchboard...
+        </div>
+      </main>
     );
   }
 
@@ -73,9 +82,11 @@ export default function App() {
   return (
     <Suspense
       fallback={
-        <div className="min-h-screen bg-white flex items-center justify-center">
-          <div className="text-sm text-slate-500">Loading Switchboard...</div>
-        </div>
+        <main id="main-content" className="min-h-screen bg-white flex items-center justify-center">
+          <div role="status" className="text-sm text-slate-500">
+            Loading Switchboard...
+          </div>
+        </main>
       }
     >
       <AuthenticatedApp key={user.uid} user={user} onSignOut={handleSignOut} />
