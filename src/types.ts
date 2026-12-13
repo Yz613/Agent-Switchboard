@@ -51,7 +51,7 @@ export interface AgentRecord {
   endpointUrl: string;
   connectionType?: AgentConnectionType;
   verifiedMcpTools?: MCPToolInfo[];
-  mcpInspectedAt?: Timestamp | null;
+  mcpInspectedAt?: Timestamp | string | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

@@ -22,6 +22,9 @@ import {
 } from '../lib/agentConnectors';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
+import { InlineFeedback } from './InlineFeedback';
+import { CapacityBar } from './ui/CapacityBar';
+import { SegmentedControl } from './ui/SegmentedControl';
 import {
   AgentConnectionType,
   AgentRecord,
@@ -33,6 +36,7 @@ import {
 } from '../types';
 
 interface AgentDetailViewProps {
+  uid: string;
   agent: AgentRecord;
   allAgents: AgentRecord[];
   tasks: TaskRecord[];
@@ -60,18 +64,21 @@ interface AgentDetailViewProps {
 
 type DetailTab = 'active' | 'completed' | 'all';
 
+const TASK_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 function formatTaskTime(task: TaskRecord): string {
   const date = task.createdAt?.toDate();
   if (!date) return 'Just now';
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(date);
+  return TASK_TIME_FORMATTER.format(date);
 }
 
 export function AgentDetailView({
+  uid,
   agent,
   allAgents,
   tasks,
@@ -106,7 +113,7 @@ export function AgentDetailView({
   const [dispatchingTaskId, setDispatchingTaskId] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
-  const [tokenSaved, setTokenSaved] = useState(false);
+  const [tokenEpoch, setTokenEpoch] = useState(0);
   const [localDiscovered, setLocalDiscovered] = useState<{ agentId: string; tools: MCPToolInfo[] } | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
@@ -118,7 +125,14 @@ export function AgentDetailView({
         ? agent.verifiedMcpTools
         : [];
   const inspectedAtLabel = useMemo(() => {
-    const date = agent.mcpInspectedAt?.toDate?.();
+    const raw = agent.mcpInspectedAt;
+    const parsed =
+      raw && typeof raw === 'object' && 'toDate' in raw && typeof raw.toDate === 'function'
+        ? raw.toDate()
+        : typeof raw === 'string'
+          ? new Date(raw)
+          : null;
+    const date = parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
     if (!date) return localDiscovered?.agentId === agent.id ? 'Verified just now' : null;
     return `Verified ${new Intl.DateTimeFormat('en-US', {
       month: 'short',
@@ -129,6 +143,8 @@ export function AgentDetailView({
   }, [agent.mcpInspectedAt, agent.id, localDiscovered]);
 
   const connectionType = resolveConnectionType(agent);
+  const tokenKey = mcpTokenKey(agent.name, agent.endpointUrl, uid);
+  const hasSavedToken = tokenEpoch >= 0 && hasMcpToken(tokenKey);
   const baseLaunchUrl = connectionType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
   const swatch = ACCENT_SWATCHES[agent.accentColor] || ACCENT_SWATCHES.blue;
   const statusMeta = AVAILABILITY_META[agent.availability];
@@ -298,18 +314,14 @@ export function AgentDetailView({
                   {utilization}%
                 </span>
               </div>
-              <div className="mt-1.5 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className={`h-full rounded-full ${
-                    utilization >= 100
-                      ? 'bg-red-600'
-                      : utilization >= 75
-                        ? 'bg-amber-500'
-                        : 'bg-slate-900'
-                  }`}
-                  style={{ width: `${utilization}%` }}
-                />
-              </div>
+              <CapacityBar
+                label={`${agent.name} capacity`}
+                running={activeTasks.length}
+                max={agent.maxConcurrentTasks}
+                size="md"
+                tone="slate"
+                className="mt-1.5"
+              />
             </div>
 
             <select
@@ -318,7 +330,7 @@ export function AgentDetailView({
               onChange={(e) =>
                 void onChangeAvailability(agent.id, e.target.value as AvailabilityStatus)
               }
-              className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+              className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:border-blue-600 cursor-pointer"
             >
               <option value="available">Available</option>
               <option value="busy">Busy</option>
@@ -416,7 +428,7 @@ export function AgentDetailView({
                   aria-label="Connection type"
                   value={linkType}
                   onChange={(e) => setLinkType(e.target.value as 'web_launch' | 'webhook' | 'mcp')}
-                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                 >
                   <option value="web_launch">Launch link</option>
                   <option value="mcp">MCP executor</option>
@@ -433,7 +445,7 @@ export function AgentDetailView({
                         ? 'https://mcp.example.com/mcp'
                         : 'https://grok.com/?q={{prompt}}'
                   }
-                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
                 />
                 <button
                   type="button"
@@ -462,9 +474,9 @@ export function AgentDetailView({
               onSubmit={(event) => {
                 event.preventDefault();
                 if (!tokenDraft.trim()) return;
-                saveMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), tokenDraft);
+                saveMcpToken(tokenKey, tokenDraft);
                 setTokenDraft('');
-                setTokenSaved(true);
+                setTokenEpoch((value) => value + 1);
                 onNotify(`Token saved for ${agent.name}. It will not be shown again.`);
               }}
             >
@@ -475,7 +487,7 @@ export function AgentDetailView({
                   autoComplete="off"
                   value={tokenDraft}
                   onChange={(event) => setTokenDraft(event.target.value)}
-                  placeholder={hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)) || tokenSaved ? 'Replace the saved token' : 'Paste the token here'}
+                  placeholder={hasSavedToken ? 'Replace the saved token' : 'Paste the token here'}
                   className="mt-1 w-full h-9 px-3 text-sm font-normal border border-slate-300 rounded-lg"
                 />
               </label>
@@ -489,7 +501,7 @@ export function AgentDetailView({
                   onClick={() => {
                     setDiscovering(true);
                     setDiscoverError(null);
-                    const token = readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)) || undefined;
+                    const token = readMcpToken(tokenKey) || undefined;
                     void inspectMcpServer(agent.endpointUrl, token)
                       .then(async (result) => {
                         setLocalDiscovered({ agentId: agent.id, tools: result.tools });
@@ -511,12 +523,12 @@ export function AgentDetailView({
                 >
                   {discovering ? 'Discovering...' : 'Discover tools'}
                 </button>
-                {(tokenSaved || hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl))) && (
+                {hasSavedToken && (
                   <button
                     type="button"
                     onClick={() => {
-                      clearMcpToken(mcpTokenKey(agent.name, agent.endpointUrl));
-                      setTokenSaved(false);
+                      clearMcpToken(tokenKey);
+                      setTokenEpoch((value) => value + 1);
                       onNotify(`Removed the saved token for ${agent.name}.`);
                     }}
                     className="h-9 px-3 text-xs font-semibold text-slate-600 cursor-pointer"
@@ -526,11 +538,16 @@ export function AgentDetailView({
                 )}
               </div>
               <p className="sm:col-span-2 text-[11px] text-slate-500">
-                {(tokenSaved || hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)))
+                {hasSavedToken
                   ? 'A token is saved for this browser session. It is used for discovery and calls only, and it is never shown again.'
                   : 'Leave this blank if the server does not need a token. Switchboard never displays a saved token.'}
               </p>
-              {discoverError && <p className="sm:col-span-2 text-xs text-red-700">{discoverError}</p>}
+              <InlineFeedback
+                variant="error"
+                layout="text"
+                message={discoverError}
+                className="sm:col-span-2"
+              />
               {inspectedAtLabel && (
                 <p className="sm:col-span-2 text-[11px] font-medium text-emerald-700">
                   {inspectedAtLabel} · {verifiedTools.length} {verifiedTools.length === 1 ? 'tool' : 'tools'} saved for routing
@@ -563,29 +580,19 @@ export function AgentDetailView({
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-            {(
+          <SegmentedControl
+            ariaLabel={`Filter tasks for ${agent.name}`}
+            variant="surface"
+            value={tab}
+            onChange={setTab}
+            options={
               [
                 { id: 'active', label: 'Running & Queued', count: activeTasks.length },
                 { id: 'completed', label: 'Completed', count: completedTasks.length },
                 { id: 'all', label: 'All', count: agentTasks.length },
               ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                  tab === item.id
-                    ? 'bg-white text-slate-950 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {item.label}{' '}
-                <span className="font-mono tabular-nums text-slate-400 ml-1">{item.count}</span>
-              </button>
-            ))}
-          </div>
+            }
+          />
         </div>
 
         {/* Direct Quick Assign Bar */}
@@ -600,14 +607,14 @@ export function AgentDetailView({
             maxLength={1000}
             placeholder={`Assign a task directly to ${agent.name}...`}
             aria-label={`Assign a task directly to ${agent.name}`}
-            className="flex-1 h-9 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+            className="flex-1 h-9 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
           />
           <div className="flex items-center gap-2 shrink-0">
             <select
               aria-label="Direct task priority"
               value={newTaskPriority}
               onChange={(e) => setNewTaskPriority(e.target.value as TaskPriority)}
-              className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+              className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus:border-blue-600 cursor-pointer"
             >
               <option value="low">Low</option>
               <option value="medium">Normal</option>
@@ -792,7 +799,7 @@ export function AgentDetailView({
                                 setBusyTaskId(null);
                               }
                             }}
-                            className="h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                            className="h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                           >
                             {allAgents.map((opt) => (
                               <option key={opt.id} value={opt.id}>

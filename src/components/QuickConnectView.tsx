@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, ExternalLink, Link2, Plus, Send, Zap } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import {
   ConnectorPreset,
   ONE_CLICK_CONNECTORS,
@@ -11,6 +12,7 @@ import {
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 interface QuickConnectViewProps {
   agents: AgentRecord[];
@@ -308,7 +310,7 @@ export function QuickConnectView({
                         [agent.id]: e.target.value as 'web_launch' | 'webhook' | 'mcp',
                       }))
                     }
-                    className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                    className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                   >
                     <option value="web_launch">Launch link</option>
                     <option value="mcp">MCP executor</option>
@@ -325,7 +327,7 @@ export function QuickConnectView({
                         ? 'https://hooks.example.com/agent'
                         : 'https://your-agent.app/?q={{prompt}}'
                     }
-                    className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                    className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
                   />
                   <button
                     type="button"
@@ -355,41 +357,20 @@ export function QuickConnectView({
               prefilled. Only MCP executors return a result to this page.
             </p>
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start shrink-0">
-            <button
-              type="button"
-              onClick={() => setCustomMode('web_launch')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                customMode === 'web_launch'
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Web App URL
-            </button>
-            <button
-              type="button"
-              onClick={() => setCustomMode('webhook')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                customMode === 'webhook'
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Live Webhook
-            </button>
-            <button
-              type="button"
-              onClick={() => setCustomMode('mcp')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                customMode === 'mcp'
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              MCP Server
-            </button>
-          </div>
+          <SegmentedControl
+            ariaLabel="Custom connection mode"
+            variant="surface"
+            className="shrink-0"
+            value={customMode}
+            onChange={setCustomMode}
+            options={
+              [
+                { id: 'web_launch', label: 'Web App URL' },
+                { id: 'webhook', label: 'Live Webhook' },
+                { id: 'mcp', label: 'MCP Server' },
+              ] as const
+            }
+          />
         </div>
 
         <form onSubmit={handleCustomSubmit} className="mt-5 space-y-4">
@@ -405,7 +386,7 @@ export function QuickConnectView({
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
                 placeholder="e.g., Muse, Instinct, Ops Bot"
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
             <div>
@@ -419,7 +400,7 @@ export function QuickConnectView({
                 value={customTagline}
                 onChange={(e) => setCustomTagline(e.target.value)}
                 placeholder="e.g., Creative copy & launch campaigns"
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
             <div>
@@ -439,24 +420,22 @@ export function QuickConnectView({
                       ? 'https://mcp.example.com/mcp'
                       : 'https://chatgpt.com/g/g-custom-id'
                 }
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
           </div>
 
-          {customFeedback && (
-            <div
-              role="status"
-              className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
-                customFeedback.type === 'success'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-red-200 bg-red-50 text-red-800'
-              }`}
-            >
-              {customFeedback.type === 'success' && <Check className="w-3.5 h-3.5 shrink-0" />}
-              <span>{customFeedback.text}</span>
-            </div>
-          )}
+          <InlineFeedback
+            variant="error"
+            layout="banner"
+            message={customFeedback?.type === 'error' ? customFeedback.text : null}
+          />
+          <InlineFeedback
+            variant="status"
+            layout="banner"
+            message={customFeedback?.type === 'success' ? customFeedback.text : null}
+            icon={<Check className="w-3.5 h-3.5 shrink-0" />}
+          />
 
           <div className="flex flex-wrap items-center justify-end gap-2.5">
             {customMode === 'webhook' && (
