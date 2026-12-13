@@ -62,6 +62,8 @@ interface TaskRunRecord {
   logs: { at: string; message: string }[];
 }
 
+type TaskRunSummary = Omit<TaskRunRecord, 'output' | 'prompt' | 'logs'>;
+
 interface QueuedRunJob {
   taskId: string;
   agent: {
@@ -129,6 +131,51 @@ const activeControllers = new Map<string, AbortController>();
 const runningCountByAgent = new Map<string, number>();
 const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
 const sseClients = new Set<Response>();
+
+function isActiveRunStatus(status: RunExecutionStatus): boolean {
+  return status === 'running' || status === 'queued';
+}
+
+function getStartedAtMs(run: TaskRunRecord): number {
+  const ts = new Date(run.startedAt).getTime();
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+function upsertTaskRun(run: TaskRunRecord): void {
+  taskRuns.set(run.taskId, run);
+  if (taskRuns.size <= MAX_TASK_RUNS) return;
+
+  const terminalRuns = [...taskRuns.values()]
+    .filter((entry) => !isActiveRunStatus(entry.status))
+    .sort((a, b) => getStartedAtMs(a) - getStartedAtMs(b));
+
+  for (const candidate of terminalRuns) {
+    if (taskRuns.size <= MAX_TASK_RUNS) break;
+    taskRuns.delete(candidate.taskId);
+  }
+}
+
+function toTaskRunSummary(run: TaskRunRecord): TaskRunSummary {
+  const summary: TaskRunSummary = {
+    taskId: run.taskId,
+    agentId: run.agentId,
+    agentName: run.agentName,
+    taskTitle: run.taskTitle,
+    priority: run.priority,
+    connectionType: run.connectionType,
+    endpointUrl: run.endpointUrl,
+    status: run.status,
+    mode: run.mode,
+    startedAt: run.startedAt,
+  };
+  if (run.completedAt !== undefined) summary.completedAt = run.completedAt;
+  if (run.durationMs !== undefined) summary.durationMs = run.durationMs;
+  if (run.error !== undefined) summary.error = run.error;
+  if (run.pipelineId !== undefined) summary.pipelineId = run.pipelineId;
+  if (run.pipelineStep !== undefined) summary.pipelineStep = run.pipelineStep;
+  if (run.pipelineTotal !== undefined) summary.pipelineTotal = run.pipelineTotal;
+  return summary;
+}
 
 function getConfiguredProviders() {
   return {
@@ -220,7 +267,7 @@ function loadPersistedRuns() {
             run.status = 'failed';
             run.error = 'Server restarted before run completed.';
           }
-          taskRuns.set(run.taskId, run);
+          upsertTaskRun(run);
         }
       }
       pruneTaskRuns();
@@ -282,8 +329,7 @@ function updateRun(run: TaskRunRecord, logMessage?: string) {
   if (logMessage) {
     run.logs.push({ at: new Date().toISOString(), message: logMessage });
   }
-  taskRuns.set(run.taskId, run);
-  pruneTaskRuns();
+  upsertTaskRun(run);
   persistRuns();
   broadcastRunEvent('run_update', { run });
 }
@@ -825,8 +871,7 @@ function enqueueTaskRun(
     ],
   };
 
-  taskRuns.set(job.taskId, run);
-  pruneTaskRuns();
+  upsertTaskRun(run);
   persistRuns();
   broadcastRunEvent('run_update', { run });
 
@@ -1025,7 +1070,7 @@ function createApp() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const runs = getSortedRuns().map(toRunSummary);
+    const runs = getSortedRuns().map(toTaskRunSummary);
     const providers = getConfiguredProviders();
     res.write(
       `event: snapshot\ndata: ${JSON.stringify({
@@ -1052,7 +1097,7 @@ function createApp() {
   });
 
   app.get('/api/runs', (_req, res) => {
-    const runs = getSortedRuns().map(toRunSummary);
+    const runs = getSortedRuns().map(toTaskRunSummary);
     const providers = getConfiguredProviders();
     res.json({
       runs,
@@ -1252,8 +1297,7 @@ function createApp() {
             pipelineTotal: steps.length,
             logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${steps.length} started on ${agent.name}.` }],
           };
-          taskRuns.set(step.taskId, run);
-          pruneTaskRuns();
+          upsertTaskRun(run);
           persistRuns();
           broadcastRunEvent('run_update', { run });
 
@@ -1350,12 +1394,15 @@ export {
   compareRunsByStartedAtDesc,
   configureRunPersistence,
   createApp,
+  createApp as createApiApp,
   flushPersistedRuns,
   loadPersistedRuns,
   persistRuns,
   pruneTaskRuns,
   taskRuns,
   toRunSummary,
+  toTaskRunSummary,
   updateRun,
+  upsertTaskRun,
 };
-export type { RunExecutionStatus, RunnerMode, TaskRunRecord };
+export type { RunExecutionStatus, RunnerMode, TaskRunRecord, TaskRunSummary };

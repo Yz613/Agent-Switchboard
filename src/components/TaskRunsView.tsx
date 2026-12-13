@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -17,7 +17,7 @@ import {
 import {
   buildLaunchUrl,
   copyPromptToClipboard,
-  fetchTaskRun,
+  fetchTaskRunDetail,
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
@@ -32,6 +32,7 @@ interface TaskRunsViewProps {
   agents: AgentRecord[];
   runsByTaskId: Record<string, TaskRunRecord>;
   providers: ProviderStatusMap;
+  onHydrateRun?: (run: TaskRunRecord) => void;
   onRunLoaded?: (run: TaskRunRecord) => void;
   onRunTask: (task: TaskRecord, agent: AgentRecord, launchedInBrowser?: boolean) => Promise<void>;
   onCancelRun: (taskId: string) => Promise<void>;
@@ -55,6 +56,7 @@ export function TaskRunsView({
   agents,
   runsByTaskId,
   providers,
+  onHydrateRun,
   onRunLoaded,
   onRunTask,
   onCancelRun,
@@ -72,6 +74,12 @@ export function TaskRunsView({
   const [loadingRunByTaskId, setLoadingRunByTaskId] = useState<Record<string, boolean>>({});
   const [runLoadErrorByTaskId, setRunLoadErrorByTaskId] = useState<Record<string, string>>({});
   const [fetchedRunKeyByTaskId, setFetchedRunKeyByTaskId] = useState<Record<string, string>>({});
+  const expandedTaskIdRef = useRef<string | null>(null);
+  const detailRequestIdRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    expandedTaskIdRef.current = expandedTaskId;
+  }, [expandedTaskId]);
 
   const activeProviderNames = useMemo(
     () =>
@@ -123,29 +131,31 @@ export function TaskRunsView({
     const base = runsByTaskId[taskId];
     const loaded = loadedRunsByTaskId[taskId];
     if (!base) return loaded;
-    if (
-      base.output === undefined &&
-      loaded &&
-      loaded.startedAt === base.startedAt &&
-      loaded.output !== undefined
-    ) {
-      return { ...base, output: loaded.output };
+    if (loaded && loaded.startedAt === base.startedAt) {
+      return {
+        ...base,
+        ...(base.prompt === undefined && loaded.prompt !== undefined ? { prompt: loaded.prompt } : {}),
+        ...(base.output === undefined && loaded.output !== undefined ? { output: loaded.output } : {}),
+        ...(base.logs === undefined && loaded.logs !== undefined ? { logs: loaded.logs } : {}),
+      };
     }
     return base;
   };
 
   const handleToggleExpand = (taskId: string) => {
-    if (expandedTaskId === taskId) {
+    if (expandedTaskIdRef.current === taskId) {
+      expandedTaskIdRef.current = null;
       setExpandedTaskId(null);
       return;
     }
+    expandedTaskIdRef.current = taskId;
     setExpandedTaskId(taskId);
 
     const run = getMergedRun(taskId);
     if (
       !run ||
       run.output !== undefined ||
-      run.error ||
+      run.logs !== undefined ||
       run.status === 'running' ||
       run.status === 'queued' ||
       loadingRunByTaskId[taskId]
@@ -158,6 +168,9 @@ export function TaskRunsView({
       return;
     }
 
+    const requestId = (detailRequestIdRef.current[taskId] ?? 0) + 1;
+    detailRequestIdRef.current[taskId] = requestId;
+
     setLoadingRunByTaskId((prev) => ({ ...prev, [taskId]: true }));
     setRunLoadErrorByTaskId((prev) => {
       if (!(taskId in prev)) return prev;
@@ -166,8 +179,11 @@ export function TaskRunsView({
       return next;
     });
 
-    void fetchTaskRun(taskId)
+    void fetchTaskRunDetail(taskId)
       .then((fullRun) => {
+        if (expandedTaskIdRef.current !== taskId || detailRequestIdRef.current[taskId] !== requestId) {
+          return;
+        }
         if (!fullRun) {
           setRunLoadErrorByTaskId((prev) => ({
             ...prev,
@@ -178,9 +194,13 @@ export function TaskRunsView({
         }
         setFetchedRunKeyByTaskId((prev) => ({ ...prev, [taskId]: fetchKey }));
         setLoadedRunsByTaskId((prev) => ({ ...prev, [taskId]: fullRun }));
+        onHydrateRun?.(fullRun);
         onRunLoaded?.(fullRun);
       })
       .catch((err) => {
+        if (expandedTaskIdRef.current !== taskId || detailRequestIdRef.current[taskId] !== requestId) {
+          return;
+        }
         setRunLoadErrorByTaskId((prev) => ({
           ...prev,
           [taskId]:
@@ -190,7 +210,9 @@ export function TaskRunsView({
         }));
       })
       .finally(() => {
-        setLoadingRunByTaskId((prev) => ({ ...prev, [taskId]: false }));
+        if (detailRequestIdRef.current[taskId] === requestId) {
+          setLoadingRunByTaskId((prev) => ({ ...prev, [taskId]: false }));
+        }
       });
   };
 

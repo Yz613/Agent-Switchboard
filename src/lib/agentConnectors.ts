@@ -831,7 +831,7 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
   };
 }
 
-export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+export async function fetchTaskRunDetail(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
   if (response.status === 404) {
     return null;
@@ -842,6 +842,8 @@ export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null
   }
   return data.run ?? null;
 }
+
+export const fetchTaskRun = fetchTaskRunDetail;
 
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {

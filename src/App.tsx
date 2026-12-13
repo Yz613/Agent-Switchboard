@@ -294,12 +294,25 @@ export default function App() {
           const nextMap: Record<string, TaskRunRecord> = {};
           for (const run of runs) {
             const existing = prev[run.taskId];
-            nextMap[run.taskId] =
-              run.output === undefined &&
-              existing?.output !== undefined &&
-              existing.startedAt === run.startedAt
-                ? { ...run, output: existing.output }
-                : run;
+            const isUnchanged =
+              existing &&
+              existing.status === run.status &&
+              existing.startedAt === run.startedAt &&
+              existing.completedAt === run.completedAt;
+            nextMap[run.taskId] = isUnchanged
+              ? {
+                  ...run,
+                  ...(run.prompt === undefined && existing.prompt !== undefined
+                    ? { prompt: existing.prompt }
+                    : {}),
+                  ...(run.output === undefined && existing.output !== undefined
+                    ? { output: existing.output }
+                    : {}),
+                  ...(run.logs === undefined && existing.logs !== undefined
+                    ? { logs: existing.logs }
+                    : {}),
+                }
+              : run;
           }
           return nextMap;
         });
@@ -833,9 +846,21 @@ export default function App() {
               agents={agents}
               runsByTaskId={runsByTaskId}
               providers={providers}
-              onRunLoaded={(run) =>
-                setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }))
-              }
+              onHydrateRun={(run) => {
+                setRunsByTaskId((prev) => {
+                  const current = prev[run.taskId];
+                  if (
+                    current &&
+                    current.startedAt === run.startedAt &&
+                    current.logs &&
+                    run.logs &&
+                    current.logs.length > run.logs.length
+                  ) {
+                    return prev;
+                  }
+                  return { ...prev, [run.taskId]: run };
+                });
+              }}
               onRunTask={handleRunTask}
               onCancelRun={handleCancelRun}
               onChainToAgent={handleChainToAgent}
