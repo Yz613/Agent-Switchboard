@@ -1,5 +1,4 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
   CheckCircle2,
   ChevronRight,
@@ -42,6 +41,7 @@ import {
   subscribeToRunStream,
 } from '../lib/agentConnectors';
 import {
+  CloudflareUser,
   assignRoutedTask,
   createAgent,
   deleteAgent,
@@ -57,7 +57,7 @@ import {
   updateAgentAvailability,
   updateAgentConnection,
   updateTaskStatus,
-} from '../lib/firestoreService';
+} from '../lib/workspaceStore';
 import { usePromptRuns } from '../hooks/usePromptRuns';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
 import {
@@ -77,7 +77,7 @@ type TopSection = 'dashboard' | 'runs' | 'connections' | 'history';
 type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 
 interface AuthenticatedAppProps {
-  user: User;
+  user: CloudflareUser;
   onSignOut: () => Promise<void>;
 }
 
