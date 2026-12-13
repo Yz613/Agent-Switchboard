@@ -178,7 +178,7 @@ export default function App() {
     uid,
     uid
       ? {
-          rosterIds: new Set(agents.map((agent) => agent.id)),
+          rosterIds,
           onAssign: async (subtask, priority) => {
             await waitForProfileReady();
             return assignRoutedTask({

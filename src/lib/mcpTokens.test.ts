@@ -6,6 +6,7 @@ import {
   hasMcpToken,
   mcpTokenKey,
   readMcpToken,
+  resetMcpTokenCache,
   saveMcpToken,
 } from './mcpTokens';
 
@@ -154,5 +155,64 @@ test('does not throw when sessionStorage is restricted', () => {
     assert.equal(readMcpToken(key), null);
     assert.doesNotThrow(() => clearMcpToken(key));
     assert.doesNotThrow(() => clearAllMcpTokens());
+  });
+});
+
+test('hydrates lazily once per user storage key and serves subsequent reads from memory', () => {
+  const map = new Map<string, string>();
+  let getItemCalls = 0;
+  let setItemCalls = 0;
+  let removeItemCalls = 0;
+  const key = mcpTokenKey('Fo', 'https://mcp.api.wajo.ai/fo', 'uid-user-a');
+  const storageKey = 'switchboard.mcpTokens.v1.uid-user-a';
+  map.set(storageKey, JSON.stringify({ 'fo|https://mcp.api.wajo.ai/fo': 'initial-secret' }));
+
+  const instrumentedStorage: Storage = {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(k: string) {
+      getItemCalls += 1;
+      return map.has(k) ? map.get(k)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(k: string) {
+      removeItemCalls += 1;
+      map.delete(k);
+    },
+    setItem(k: string, value: string) {
+      setItemCalls += 1;
+      map.set(k, String(value));
+    },
+  };
+
+  withMockSessionStorage(instrumentedStorage, () => {
+    resetMcpTokenCache();
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(readMcpToken(key), 'initial-secret');
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(getItemCalls, 1);
+
+    saveMcpToken(key, '  updated-secret  ');
+    assert.equal(readMcpToken(key), 'updated-secret');
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(getItemCalls, 1);
+    assert.equal(setItemCalls, 1);
+    assert.equal(
+      JSON.parse(map.get(storageKey) || '{}')['fo|https://mcp.api.wajo.ai/fo'],
+      'updated-secret',
+    );
+
+    clearMcpToken(key);
+    assert.equal(hasMcpToken(key), false);
+    assert.equal(readMcpToken(key), null);
+    assert.equal(getItemCalls, 1);
+    assert.equal(removeItemCalls, 1);
+    assert.equal(map.has(storageKey), false);
   });
 });
