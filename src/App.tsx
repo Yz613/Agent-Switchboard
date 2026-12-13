@@ -14,6 +14,8 @@ import { AgentModal } from './components/AgentModal';
 import { SignInScreen } from './components/SignInScreen';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+import { CapacityBar } from './components/ui/CapacityBar';
+import { SegmentedControl } from './components/ui/SegmentedControl';
 
 const AgentDetailView = lazy(() =>
   import('./components/AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
@@ -663,6 +665,7 @@ export default function App() {
                 <button
                   key={nav.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     setSelectedAgentId(null);
                     setSection(nav.id);
@@ -840,8 +843,12 @@ export default function App() {
                 </div>
 
                 {agents.length > 0 && (
-                  <div className="flex items-center gap-1 p-1 bg-slate-200/60 rounded-lg self-start overflow-x-auto max-w-full">
-                    {(
+                  <SegmentedControl
+                    ariaLabel="Filter agents by status"
+                    variant="muted"
+                    value={boardFilter}
+                    onChange={setBoardFilter}
+                    options={
                       [
                         { id: 'all', label: 'All' },
                         { id: 'running', label: 'Active work' },
@@ -849,21 +856,8 @@ export default function App() {
                         { id: 'busy', label: 'Busy' },
                         { id: 'offline', label: 'Offline' },
                       ] as const
-                    ).map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setBoardFilter(f.id)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          boardFilter === f.id
-                            ? 'bg-white text-slate-950 shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    ))}
-                  </div>
+                    }
+                  />
                 )}
               </div>
 
@@ -934,12 +928,6 @@ export default function App() {
                     const connType = resolveConnectionType(agent);
                     const launchUrl =
                       connType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
-                    const utilization = Math.min(
-                      100,
-                      Math.round(
-                        (runningList.length / Math.max(1, agent.maxConcurrentTasks)) * 100,
-                      ),
-                    );
 
                     return (
                       <article
@@ -999,20 +987,14 @@ export default function App() {
                           </div>
 
                           {/* Thin capacity bar */}
-                          <div className="mt-3 h-1 w-full bg-slate-100 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${
-                                utilization >= 100
-                                  ? 'bg-red-600'
-                                  : utilization >= 75
-                                    ? 'bg-amber-500'
-                                    : runningList.length > 0
-                                      ? 'bg-blue-600'
-                                      : 'bg-slate-200'
-                              }`}
-                              style={{ width: `${Math.max(runningList.length > 0 ? 12 : 0, utilization)}%` }}
-                            />
-                          </div>
+                          <CapacityBar
+                            label={`${agent.name} capacity`}
+                            running={runningList.length}
+                            max={agent.maxConcurrentTasks}
+                            size="sm"
+                            tone="blue"
+                            className="mt-3"
+                          />
 
                           {/* Tasks Currently Running on This Agent */}
                           <div className="mt-4">

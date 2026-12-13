@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/switchboardRouter.test.ts"
+    "test": "tsx --test src/lib/switchboardRouter.test.ts src/components/ui/primitives.test.tsx"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

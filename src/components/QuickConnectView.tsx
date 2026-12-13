@@ -11,6 +11,7 @@ import {
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 interface QuickConnectViewProps {
   agents: AgentRecord[];
@@ -355,41 +356,20 @@ export function QuickConnectView({
               prefilled. Only MCP executors return a result to this page.
             </p>
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start shrink-0">
-            <button
-              type="button"
-              onClick={() => setCustomMode('web_launch')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                customMode === 'web_launch'
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Web App URL
-            </button>
-            <button
-              type="button"
-              onClick={() => setCustomMode('webhook')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                customMode === 'webhook'
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Live Webhook
-            </button>
-            <button
-              type="button"
-              onClick={() => setCustomMode('mcp')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                customMode === 'mcp'
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              MCP Server
-            </button>
-          </div>
+          <SegmentedControl
+            ariaLabel="Custom connection mode"
+            variant="surface"
+            className="shrink-0"
+            value={customMode}
+            onChange={setCustomMode}
+            options={
+              [
+                { id: 'web_launch', label: 'Web App URL' },
+                { id: 'webhook', label: 'Live Webhook' },
+                { id: 'mcp', label: 'MCP Server' },
+              ] as const
+            }
+          />
         </div>
 
         <form onSubmit={handleCustomSubmit} className="mt-5 space-y-4">
