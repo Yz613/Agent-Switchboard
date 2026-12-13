@@ -201,7 +201,7 @@ export function rosterForRouting(
 
 export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskPriority = 'medium'): RoutePlan {
   const cleaned = prompt.replace(/\s+/g, ' ').trim();
-  const clauses = splitClauses(cleaned);
+  const clauses = splitClauses(prompt);
   const cap = extractCap(cleaned);
   const address = extractAddress(cleaned);
   const deadline = extractDeadline(cleaned);
@@ -416,73 +416,272 @@ function inferDomains(text: string): Domain[] {
   return domains.length > 0 ? domains : ['general'];
 }
 
+type ClauseJoiner = 'start' | 'break' | 'then' | 'comma_and' | 'comma' | 'and';
+
 interface Clause {
   text: string;
   dependsOnPrevious: boolean;
+  joinedBy: ClauseJoiner;
+  separator: string;
 }
+
+const VERB_LEAD =
+  '(?:^|\\b(?:please|pls|kindly|can you|could you|would you|will you|help me(?: to)?|(?:i\\s+)?need to|(?:i\\s+)?want to|(?:i\'d\\s+|would\\s+)?like to|remember to|make sure to|go ahead and|also|just|quickly|then|and)\\s+)';
+
+const ORDER_VERB_RE = new RegExp(
+  `${VERB_LEAD}order\\s+(?!(?:of|to|by)\\b)\\S`,
+  'i',
+);
+const ORDER_OBJECT_RE = /\border\s+(?:me|us|a|an|some|\d+)\s+\S/i;
+const PLACE_ORDER_RE = /\bplace\s+(?:an?\s+|the\s+)?order\b/i;
+const CHECKOUT_VERB_RE = new RegExp(
+  `${VERB_LEAD}check\\s?out\\s+(?:my|the|this|our)\\s+(?:cart|bag|basket|order|items?)\\b`,
+  'i',
+);
+const COMPLETE_CHECKOUT_RE = /\b(?:complete|finish|proceed\s+to|go\s+to|submit)\s+(?:the\s+)?checkout\b/i;
+
+const BOOK_NON_VERB_OBJECT =
+  '(?:summary|summaries|review|reviews|report|reports|club|clubs|title|titles|author|authors|chapter|chapters|list|lists|recommendation|recommendations|notes|excerpt|series|cover|store|shop|shelf|shelves|mark|marks|about|on|by|is|was)';
+const BOOK_VERB_RE = new RegExp(
+  `${VERB_LEAD}book\\s+(?!${BOOK_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+
+const CALL_NON_VERB_OBJECT =
+  '(?:stack|site|graph|tree|chain|out|for|off|it|this|that|center|centre|volume|metrics?|logs?)';
+const CALL_VERB_RE = new RegExp(
+  `${VERB_LEAD}call\\s+(?!${CALL_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const GIVE_CALL_RE = /\bgive\s+(?:the\s+)?[a-z]+\s+a\s+(?:phone\s+)?call\b/i;
+const MAKE_PHONE_CALL_RE = /\b(?:make|place)\s+a\s+phone\s+call\b/i;
+const PHONE_VERB_RE = new RegExp(
+  `${VERB_LEAD}phone\\s+(?!(?:number|numbers|screen|book|field|input|call\\s+log)\\b)\\S`,
+  'i',
+);
+
+const TEXT_NON_VERB_OBJECT =
+  '(?:file|files|editor|search|field|fields|box|input|area|parsing|processing|format|formatting|extraction|classification|generation|wrap|color|size|align|content|block|node|string|value|data|only|mode|column|encoding|snippet|corpus|document|from|in|to\\s+(?:speech|html|json))';
+const TEXT_VERB_RE = new RegExp(
+  `${VERB_LEAD}text\\s+(?!${TEXT_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const SEND_TEXT_RE = /\bsend\s+(?:(?:[a-z]+\s+)?a\s+)?text(?:\s+message)?\b/i;
+
+const EMAIL_NON_VERB_OBJECT =
+  '(?:address|addresses|template|templates|validation|validator|format|parser|header|headers|bounce|bounces|deliverability|client|server|domain|field|input|confirmation|confirmations)';
+const EMAIL_VERB_RE = new RegExp(
+  `${VERB_LEAD}email\\s+(?!${EMAIL_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const SEND_EMAIL_RE = /\bsend\s+(?:(?:[a-z]+\s+)?an?\s+)?email\b/i;
+
+const MESSAGE_NON_VERB_OBJECT =
+  '(?:queue|queues|broker|bus|format|schema|payload|header|body|type|id|log|logs)';
+const MESSAGE_VERB_RE = new RegExp(
+  `${VERB_LEAD}message\\s+(?!${MESSAGE_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const SEND_MESSAGE_RE = /\bsend\s+(?:(?:[a-z]+\s+)?a\s+)?message\b/i;
+
+const CONTACT_NON_VERB_OBJECT =
+  '(?:form|page|info|information|list|details|card|email|number|us\\s+page)';
+const CONTACT_VERB_RE = new RegExp(
+  `${VERB_LEAD}contact\\s+(?!${CONTACT_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const REACH_OUT_RE = /\breach\s+out\s+to\b/i;
+
+const LEADING_PREFIX =
+  '^(?:(?:please|pls|kindly|can you|could you|would you|will you|help me(?: to)?|also|just|quickly)\\s+)?';
+
+const LEADING_TASK_VERB_PATTERNS: RegExp[] = [
+  new RegExp(
+    `${LEADING_PREFIX}(?:find|monitor|buy|purchase|reorder|draft|write|rewrite|search|summarize|get|check|track|watch|send)\\b`,
+    'i',
+  ),
+  new RegExp(`${LEADING_PREFIX}order\\s+(?!(?:of|to|by)\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}place\\s+(?:an?\\s+|the\\s+)?order\\b`, 'i'),
+  new RegExp(`${LEADING_PREFIX}check\\s?out\\s+(?:my|the|this|our)\\s+(?:cart|bag|basket|order|items?)\\b`, 'i'),
+  new RegExp(`${LEADING_PREFIX}(?:complete|finish|proceed\\s+to|go\\s+to|submit)\\s+(?:the\\s+)?checkout\\b`, 'i'),
+  new RegExp(`${LEADING_PREFIX}book\\s+(?!${BOOK_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}call\\s+(?!${CALL_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}phone\\s+(?!(?:number|numbers|screen|book|field|input|call\\s+log)\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}text\\s+(?!${TEXT_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}email\\s+(?!${EMAIL_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}message\\s+(?!${MESSAGE_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}contact\\s+(?!${CONTACT_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}reach\\s+out\\s+to\\b`, 'i'),
+];
 
 function splitClauses(prompt: string): Clause[] {
   const chunks = prompt
     .split(/\n+|;\s*/)
-    .flatMap((line) => splitLine(line))
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .flatMap((line, lineIndex) => {
+      const lineClauses = splitLine(line);
+      if (lineIndex > 0 && lineClauses.length > 0) {
+        lineClauses[0].joinedBy = 'break';
+        lineClauses[0].separator = '';
+      }
+      return lineClauses;
+    })
     .filter((clause) => clause.text.length > 0);
 
   const merged: Clause[] = [];
   for (const clause of chunks) {
-    const words = clause.text.split(/\s+/);
     const previous = merged[merged.length - 1];
-    if (previous && words.length <= 2 && !clause.dependsOnPrevious && !hasTaskVerb(clause.text)) {
-      previous.text = `${previous.text} and ${clause.text}`;
+    if (
+      previous &&
+      !clause.dependsOnPrevious &&
+      clause.joinedBy === 'and' &&
+      detectKind(previous.text) === 'general' &&
+      detectKind(clause.text) === 'general'
+    ) {
+      previous.text = `${previous.text}${clause.separator || ' and '}${clause.text}`;
       continue;
     }
     merged.push({ ...clause });
   }
-  if (merged.length >= 2 && merged[0].text.split(/\s+/).length <= 2 && !hasTaskVerb(merged[0].text)) {
-    merged[1] = { ...merged[1], text: `${merged[0].text} and ${merged[1].text}` };
+  if (
+    merged.length >= 2 &&
+    merged[0].text.split(/\s+/).length <= 2 &&
+    !hasTaskVerb(merged[0].text) &&
+    !merged[1].dependsOnPrevious &&
+    merged[1].joinedBy !== 'break'
+  ) {
+    merged[1] = {
+      ...merged[1],
+      text: `${merged[0].text}${merged[1].separator || ', '}${merged[1].text}`,
+      joinedBy: merged[0].joinedBy,
+      separator: merged[0].separator,
+    };
     merged.shift();
   }
   return merged;
 }
 
 function splitLine(line: string): Clause[] {
-  const bits = line.split(/(\s*,\s*and\s+|\s*,\s+|\s+\band\b\s+|\s+\bthen\b\s+)/i).map((bit) => bit.trim()).filter(Boolean);
+  const delimiterRe = /(\s*(?:,\s*)?(?:\band\s+)?\bthen\b\s+|\s*,\s*\band\b\s+|\s*,\s+|\s+\band\b\s+)/i;
+  const parts = line.split(delimiterRe);
   const clauses: Clause[] = [];
-  let depends = false;
-  for (const bit of bits) {
-    if (/^(?:,\s*and|,|\band\b|\bthen\b)$/i.test(bit.replace(/\s+/g, ' ').trim()) || /^,\s*and$/i.test(bit) || bit === ',' || /^and$/i.test(bit) || /^then$/i.test(bit)) {
-      depends = /^then$/i.test(bit);
+  let pendingDelimiter: string | null = null;
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (i % 2 === 1) {
+      pendingDelimiter = part;
       continue;
     }
-    if (/^,\s*and\b/i.test(bit) || /^(?:,|and|then)\b/i.test(bit)) {
-      depends = /\bthen\b/i.test(bit);
-    }
-    const text = bit.replace(/^(?:,\s*and\s+|,\s+|and\s+|then\s+)/i, '').trim();
+    const text = part.replace(/\s+/g, ' ').trim();
     if (!text) continue;
-    clauses.push({ text, dependsOnPrevious: depends && clauses.length >= 0 });
-    depends = false;
+
+    if (clauses.length === 0) {
+      clauses.push({ text, dependsOnPrevious: false, joinedBy: 'start', separator: '' });
+      pendingDelimiter = null;
+      continue;
+    }
+
+    const { joinedBy, separator, isThen } = classifyDelimiter(pendingDelimiter);
+    pendingDelimiter = null;
+
+    if (isThen) {
+      clauses.push({ text, dependsOnPrevious: true, joinedBy: 'then', separator });
+      continue;
+    }
+
+    if (startsWithTaskVerb(text)) {
+      clauses.push({ text, dependsOnPrevious: false, joinedBy, separator });
+      continue;
+    }
+
+    clauses[clauses.length - 1].text = `${clauses[clauses.length - 1].text}${separator}${text}`;
   }
-  if (clauses.length > 0) clauses[0].dependsOnPrevious = false;
+
   return clauses;
 }
 
+function classifyDelimiter(raw: string | null): { joinedBy: ClauseJoiner; separator: string; isThen: boolean } {
+  const normalized = (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (/\bthen\b/.test(normalized)) {
+    return { joinedBy: 'then', separator: ' then ', isThen: true };
+  }
+  if (/^,\s*and$/.test(normalized)) {
+    return { joinedBy: 'comma_and', separator: ', and ', isThen: false };
+  }
+  if (normalized === ',') {
+    return { joinedBy: 'comma', separator: ', ', isThen: false };
+  }
+  return { joinedBy: 'and', separator: ' and ', isThen: false };
+}
+
+function startsWithTaskVerb(text: string): boolean {
+  const trimmed = text.trim();
+  return LEADING_TASK_VERB_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 function hasTaskVerb(text: string): boolean {
-  return /\b(find|monitor|order|buy|draft|write|search|book|call|email|summarize|get|check|track|watch|purchase|send)\b/i.test(text);
+  return (
+    /\b(find|monitor|buy|purchase|reorder|draft|write|rewrite|search|summarize|get|check|track|watch|send)\b/i.test(text) ||
+    isPurchaseIntent(text) ||
+    isMessageIntent(text)
+  );
+}
+
+function isPurchaseIntent(text: string): boolean {
+  return (
+    /\b(buy|purchase|reorder)\b/i.test(text) ||
+    /\b(?:on|from)\s+amazon\b/i.test(text) ||
+    ORDER_VERB_RE.test(text) ||
+    ORDER_OBJECT_RE.test(text) ||
+    PLACE_ORDER_RE.test(text) ||
+    CHECKOUT_VERB_RE.test(text) ||
+    COMPLETE_CHECKOUT_RE.test(text)
+  );
+}
+
+function isDirectMessageIntent(text: string): boolean {
+  return (
+    TEXT_VERB_RE.test(text) ||
+    SEND_TEXT_RE.test(text) ||
+    EMAIL_VERB_RE.test(text) ||
+    SEND_EMAIL_RE.test(text) ||
+    MESSAGE_VERB_RE.test(text) ||
+    SEND_MESSAGE_RE.test(text)
+  );
+}
+
+function isContactIntent(text: string): boolean {
+  return (
+    BOOK_VERB_RE.test(text) ||
+    CALL_VERB_RE.test(text) ||
+    GIVE_CALL_RE.test(text) ||
+    MAKE_PHONE_CALL_RE.test(text) ||
+    PHONE_VERB_RE.test(text) ||
+    CONTACT_VERB_RE.test(text) ||
+    REACH_OUT_RE.test(text)
+  );
+}
+
+function isMessageIntent(text: string): boolean {
+  return isDirectMessageIntent(text) || isContactIntent(text);
 }
 
 function detectKind(text: string): SubtaskKind {
   const lower = text.toLowerCase();
-  if (/\b(order|buy|purchase|checkout)\b/.test(lower) || /\bon amazon\b/.test(lower)) return 'purchase';
+  if (isPurchaseIntent(lower)) return 'purchase';
   if (/\b(jobs?|hiring|career|resume|job board)\b/.test(lower)) return 'jobs';
   if (/\b(news|headlines|rss)\b/.test(lower)) return 'news';
   if (/\b(draft|write|cover letter|rewrite)\b/.test(lower)) return 'writing';
-  if (/\b(call|phone|text|email|message|contact|book)\b/.test(lower)) return 'message';
+  if (isMessageIntent(lower)) return 'message';
   return 'general';
 }
 
 function approvalFor(kind: SubtaskKind, text: string): ApprovalReason | null {
   if (kind === 'purchase') return 'spend';
   if (kind !== 'message') return null;
-  if (/\b(email|text|message)\b/i.test(text)) return 'message';
+  if (isDirectMessageIntent(text)) return 'message';
   return 'contact';
 }
 

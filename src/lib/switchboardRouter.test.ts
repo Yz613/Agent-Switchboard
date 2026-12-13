@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STARTER_AGENTS } from './starterAgents';
+import { EXAMPLE_ROUTING_PROMPTS, STARTER_AGENTS } from './starterAgents';
 import { discoverMcpTools } from './mcpProxy';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
@@ -285,4 +285,134 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('routes all built-in example prompts without false approvals or bogus splits', () => {
+  const agents = catalogAgents();
+  const byLabel = Object.fromEntries(EXAMPLE_ROUTING_PROMPTS.map((entry) => [entry.label, entry]));
+
+  const multi = buildPlan(byLabel['Job, news, and an order'].prompt, agents, 'high');
+  assert.equal(multi.subtasks.length, 3);
+  assert.deepEqual(multi.subtasks.map((subtask) => subtask.kind), ['jobs', 'news', 'purchase']);
+  assert.equal(multi.needsConfirm, true);
+
+  const letter = buildPlan(byLabel['Draft a cover letter'].prompt, agents, 'medium');
+  assert.equal(letter.subtasks.length, 1);
+  assert.equal(letter.subtasks[0].kind, 'writing');
+  assert.equal(letter.needsConfirm, false);
+
+  const outage = buildPlan(byLabel['Escalate checkout outage'].prompt, agents, 'urgent');
+  assert.equal(outage.subtasks.length, 1);
+  assert.equal(outage.subtasks[0].kind, 'general');
+  assert.equal(outage.subtasks[0].requiresApproval, false);
+  assert.equal(outage.subtasks[0].approvalReason, null);
+  assert.equal(outage.needsConfirm, false);
+  assert.equal(outage.subtasks[0].instruction, byLabel['Escalate checkout outage'].prompt);
+
+  const audit = buildPlan(byLabel['Q4 vendor spend audit'].prompt, agents, 'medium');
+  assert.equal(audit.subtasks.length, 1);
+  assert.equal(audit.subtasks[0].kind, 'general');
+  assert.equal(audit.subtasks[0].requiresApproval, false);
+  assert.equal(audit.needsConfirm, false);
+  assert.equal(audit.subtasks[0].instruction, byLabel['Q4 vendor spend audit'].prompt);
+});
+
+test('does not trigger spend or contact approvals for non-transactional keyword collisions', () => {
+  const agents = catalogAgents();
+  const nonTransactionalPrompts = [
+    'Sort these metrics in ascending order',
+    'In order to reduce latency, explain connection pooling',
+    'Investigate checkout webhook failures and latency spikes',
+    'Give me a book summary of Designing Data-Intensive Applications',
+    'Debug why the API call to Stripe returned 500',
+    'Inspect the call stack for the parser crash',
+    'Convert this markdown document to plain text',
+    'Review the login error message for clarity',
+  ];
+
+  for (const prompt of nonTransactionalPrompts) {
+    const plan = buildPlan(prompt, agents);
+    assert.equal(plan.subtasks.length, 1, `Expected 1 subtask for: ${prompt}`);
+    assert.notEqual(plan.subtasks[0].kind, 'purchase', `Unexpected purchase kind for: ${prompt}`);
+    assert.notEqual(plan.subtasks[0].kind, 'message', `Unexpected message kind for: ${prompt}`);
+    assert.equal(plan.subtasks[0].requiresApproval, false, `Unexpected approval for: ${prompt}`);
+    assert.equal(plan.needsConfirm, false, `Unexpected confirm gate for: ${prompt}`);
+  }
+});
+
+test('still triggers purchase and message approvals for genuine transactional verbs', () => {
+  const agents = catalogAgents();
+
+  const bookOrder = buildPlan('Order a book on Amazon', agents);
+  assert.equal(bookOrder.subtasks.length, 1);
+  assert.equal(bookOrder.subtasks[0].kind, 'purchase');
+  assert.equal(bookOrder.subtasks[0].approvalReason, 'spend');
+  assert.equal(bookOrder.needsConfirm, true);
+
+  const travel = buildPlan('Book a flight and call the hotel', agents);
+  assert.equal(travel.subtasks.length, 2);
+  assert.deepEqual(travel.subtasks.map((subtask) => subtask.kind), ['message', 'message']);
+  assert.deepEqual(travel.subtasks.map((subtask) => subtask.approvalReason), ['contact', 'contact']);
+  assert.equal(travel.needsConfirm, true);
+
+  const textMsg = buildPlan('Text Alex that I am running 10 minutes late', agents);
+  assert.equal(textMsg.subtasks.length, 1);
+  assert.equal(textMsg.subtasks[0].kind, 'message');
+  assert.equal(textMsg.subtasks[0].approvalReason, 'message');
+  assert.equal(textMsg.needsConfirm, true);
+
+  const cartCheckout = buildPlan('Checkout my cart on Target', agents);
+  assert.equal(cartCheckout.subtasks.length, 1);
+  assert.equal(cartCheckout.subtasks[0].kind, 'purchase');
+  assert.equal(cartCheckout.subtasks[0].approvalReason, 'spend');
+  assert.equal(cartCheckout.needsConfirm, true);
+});
+
+test('keeps comma-separated item lists and adjacent general and-clauses unified with original punctuation', () => {
+  const agents = catalogAgents();
+
+  const cloudList = buildPlan('Compare AWS, GCP, and Azure pricing', agents);
+  assert.equal(cloudList.subtasks.length, 1);
+  assert.equal(cloudList.subtasks[0].instruction, 'Compare AWS, GCP, and Azure pricing');
+  assert.equal(cloudList.subtasks[0].kind, 'general');
+
+  const fruitOrder = buildPlan('Order apples, oranges, and bananas on Amazon', agents);
+  assert.equal(fruitOrder.subtasks.length, 1);
+  assert.equal(fruitOrder.subtasks[0].instruction, 'Order apples, oranges, and bananas on Amazon');
+  assert.equal(fruitOrder.subtasks[0].kind, 'purchase');
+  assert.equal(fruitOrder.needsConfirm, true);
+
+  const formatList = buildPlan('Compare markdown, HTML, and text files', agents);
+  assert.equal(formatList.subtasks.length, 1);
+  assert.equal(formatList.subtasks[0].instruction, 'Compare markdown, HTML, and text files');
+  assert.equal(formatList.subtasks[0].kind, 'general');
+  assert.equal(formatList.needsConfirm, false);
+
+  const generalAnd = buildPlan('Check server logs and check error rates', agents);
+  assert.equal(generalAnd.subtasks.length, 1);
+  assert.equal(generalAnd.subtasks[0].instruction, 'Check server logs and check error rates');
+  assert.equal(generalAnd.subtasks[0].kind, 'general');
+});
+
+test('keeps multi-line, semicolon-delimited, and then-chained general tasks separate', () => {
+  const agents = catalogAgents();
+
+  const multiLine = buildPlan('Vendor audit\nSecurity review', agents);
+  assert.equal(multiLine.subtasks.length, 2);
+  assert.deepEqual(multiLine.subtasks.map((subtask) => subtask.instruction), ['Vendor audit', 'Security review']);
+  assert.deepEqual(multiLine.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+
+  const semicolons = buildPlan('Compare vendor pricing; review security posture', agents);
+  assert.equal(semicolons.subtasks.length, 2);
+  assert.deepEqual(semicolons.subtasks.map((subtask) => subtask.instruction), [
+    'Compare vendor pricing',
+    'review security posture',
+  ]);
+  assert.deepEqual(semicolons.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+
+  const thenChained = buildPlan('Audit Q4 SaaS renewals then review security posture', agents);
+  assert.equal(thenChained.subtasks.length, 2);
+  assert.deepEqual(thenChained.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+  assert.equal(thenChained.subtasks[0].dependsOnPrevious, false);
+  assert.equal(thenChained.subtasks[1].dependsOnPrevious, true);
 });
