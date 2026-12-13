@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STARTER_AGENTS } from './starterAgents';
-import { discoverMcpTools } from './mcpProxy';
-import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
+import { callMcpTool, discoverMcpTools } from './mcpProxy';
+import { isNonPublicIp, parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
   applyMonitorItems,
   attemptSpendApproval,
@@ -285,4 +285,109 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('parsePublicHttpsUrl blocks IPv6 private/mapped ranges, non-public IPv4, and trailing-dot FQDNs', () => {
+  const blockedUrls = [
+    'https://[::ffff:127.0.0.1]/mcp',
+    'https://[::ffff:7f00:1]/mcp',
+    'https://[::ffff:169.254.169.254]/mcp',
+    'https://[::]/mcp',
+    'https://[::1]/mcp',
+    'https://[fc00::1]/mcp',
+    'https://[fd12:3456:789a::1]/mcp',
+    'https://[fe80::1]/mcp',
+    'https://[ff02::1]/mcp',
+    'https://localhost./mcp',
+    'https://localhost../mcp',
+    'https://sub.localhost./mcp',
+    'https://service.internal./mcp',
+    'https://printer.local./mcp',
+    'https://0.0.0.1/mcp',
+    'https://10.0.0.1/mcp',
+    'https://100.64.0.1/mcp',
+    'https://127.0.0.1/mcp',
+    'https://169.254.169.254/mcp',
+    'https://172.16.0.1/mcp',
+    'https://192.168.1.1/mcp',
+    'https://224.0.0.1/mcp',
+    'https://240.0.0.1/mcp',
+  ];
+
+  for (const url of blockedUrls) {
+    const res = parsePublicHttpsUrl(url);
+    assert.equal(res.ok, false, `expected ${url} to be blocked`);
+    if (!res.ok) {
+      assert.match(res.error, /Private network and localhost/);
+    }
+  }
+
+  assert.equal(isNonPublicIp('::ffff:127.0.0.1'), true);
+  assert.equal(isNonPublicIp('::ffff:7f00:1'), true);
+  assert.equal(isNonPublicIp('fe80::1%eth0'), true);
+  assert.equal(isNonPublicIp('93.184.216.34'), false);
+  assert.equal(isNonPublicIp('2606:2800:220:1:248:1893:25c8:1946'), false);
+  assert.equal(isNonPublicIp('::ffff:93.184.216.34'), false);
+
+  const allowedUrls = [
+    'https://mcp.example.com/mcp',
+    'https://93.184.216.34/mcp',
+    'https://[2606:2800:220:1:248:1893:25c8:1946]/mcp',
+    'https://[::ffff:93.184.216.34]/mcp',
+  ];
+  for (const url of allowedUrls) {
+    const res = parsePublicHttpsUrl(url);
+    assert.equal(res.ok, true, `expected ${url} to be allowed`);
+  }
+});
+
+test('discoverMcpTools and callMcpTool reject hostnames resolving to private or mixed-stack IPs', async () => {
+  const privateCases = [
+    [{ address: '127.0.0.1', family: 4 }],
+    [{ address: '169.254.169.254', family: 4 }],
+    [{ address: '::1', family: 6 }],
+    [{ address: '::ffff:127.0.0.1', family: 6 }],
+    [{ address: 'fc00::1', family: 6 }],
+    [{ address: 'fe80::1', family: 6 }],
+    [
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.5', family: 4 },
+    ],
+    [
+      { address: '93.184.216.34', family: 4 },
+      { address: 'fd00::1', family: 6 },
+    ],
+  ];
+
+  for (const addresses of privateCases) {
+    let fetchCalled = false;
+    const mockFetch = (async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const discovered = await discoverMcpTools({
+      endpointUrl: 'https://rebind.example.com/mcp',
+      lookupImpl: async () => addresses,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(discovered.ok, false, `expected discovery to reject ${JSON.stringify(addresses)}`);
+    if (!discovered.ok) {
+      assert.match(discovered.error, /Private network and localhost/);
+    }
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called when DNS resolves to private IP');
+
+    const called = await callMcpTool({
+      endpointUrl: 'https://rebind.example.com/mcp',
+      toolName: 'search_news',
+      arguments: {},
+      lookupImpl: async () => addresses,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(called.ok, false, `expected callMcpTool to reject ${JSON.stringify(addresses)}`);
+    if (!called.ok) {
+      assert.match(called.error, /Private network and localhost/);
+    }
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called for callMcpTool on private DNS');
+  }
 });
