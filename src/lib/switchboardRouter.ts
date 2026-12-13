@@ -17,6 +17,8 @@ export interface RouterAgent {
   connectionType: AgentConnectionType;
   endpointUrl: string;
   availability: 'available' | 'busy' | 'offline';
+  activeTaskCount?: number;
+  maxConcurrentTasks?: number;
   domains: Domain[];
   authRequired: boolean;
   preference: Partial<Record<SubtaskKind, number>>;
@@ -184,6 +186,8 @@ export function rosterForRouting(
     connectionType?: AgentConnectionType;
     endpointUrl: string;
     availability: 'available' | 'busy' | 'offline';
+    activeTaskCount?: number;
+    maxConcurrentTasks?: number;
   }>,
 ): RouterAgent[] {
   const used = new Set<string>();
@@ -228,11 +232,14 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
       isMonitor,
       cap: kind === 'purchase' ? cap : null,
       assignment,
-      alternatives: scored.slice(1, 3).map((entry) => ({
-        agentName: entry.agent.name,
-        connectionType: entry.agent.connectionType,
-        score: entry.score,
-      })),
+      alternatives: scored
+        .filter((entry) => entry.agent.availability !== 'offline' && entry.agent.id !== assignment.agentId)
+        .slice(0, 2)
+        .map((entry) => ({
+          agentName: entry.agent.name,
+          connectionType: entry.agent.connectionType,
+          score: entry.score,
+        })),
     } satisfies PlannedSubtask;
   });
 
@@ -381,6 +388,8 @@ function enrichAgent(
     connectionType?: AgentConnectionType;
     endpointUrl: string;
     availability: 'available' | 'busy' | 'offline';
+    activeTaskCount?: number;
+    maxConcurrentTasks?: number;
   },
   catalog: RouterAgent | undefined,
 ): RouterAgent {
@@ -398,6 +407,8 @@ function enrichAgent(
     connectionType,
     endpointUrl,
     availability: agent.availability,
+    activeTaskCount: agent.activeTaskCount,
+    maxConcurrentTasks: agent.maxConcurrentTasks,
     domains: catalog?.domains || inferDomains(`${agent.name} ${agent.description} ${agent.capabilities.join(' ')}`),
     authRequired: catalog?.authRequired || false,
     preference: catalog?.preference || {},
@@ -726,7 +737,15 @@ interface ScoredAgent {
   agent: RouterAgent;
   score: number;
   domainHit: boolean;
+  loadRatio: number;
+  activeTaskCount: number;
 }
+
+const AVAILABILITY_RANK: Record<RouterAgent['availability'], number> = {
+  available: 0,
+  busy: 1,
+  offline: 2,
+};
 
 function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent[]): ScoredAgent[] {
   const domain = KIND_DOMAIN[kind];
@@ -734,39 +753,49 @@ function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent
   return agents
     .map((agent) => {
       const domainHit = agent.domains.includes(domain) || (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
+      const activeTaskCount = Math.max(0, agent.activeTaskCount ?? 0);
+      const capacity = Math.max(1, agent.maxConcurrentTasks ?? 1);
+      const loadRatio = activeTaskCount / capacity;
+
       let score = domainHit ? 60 : 0;
       if (domainHit && agent.connectionType === 'mcp') score += 30;
       if (domainHit && toolKind && agent.connectionType !== 'mcp') score -= 35;
       if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch') score += 15;
       score += agent.preference[kind] ?? 0;
       if (agent.availability === 'offline') score -= 10;
+      if (agent.availability === 'busy') score -= 12;
+      if (loadRatio > 0) score -= Math.round(loadRatio * 10);
+      if (activeTaskCount >= capacity) score -= 15;
       if (instruction && agent.description.toLowerCase().includes(kind === 'purchase' ? 'order' : kind)) score += 2;
-      return { agent, score, domainHit };
+      return { agent, score, domainHit, loadRatio, activeTaskCount };
     })
-    .sort((a, b) => b.score - a.score || a.agent.name.localeCompare(b.agent.name));
+    .sort((a, b) =>
+      b.score - a.score
+      || AVAILABILITY_RANK[a.agent.availability] - AVAILABILITY_RANK[b.agent.availability]
+      || a.loadRatio - b.loadRatio
+      || a.activeTaskCount - b.activeTaskCount
+      || a.agent.name.localeCompare(b.agent.name),
+    );
 }
 
 function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent[]): AgentChoice {
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
-  const bestMcp = scored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp' && entry.agent.availability !== 'offline');
-  const bestLaunch = scored.find((entry) => entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl && entry.agent.availability !== 'offline');
-  const best = scored[0];
+  const onlineScored = scored.filter((entry) => entry.agent.availability !== 'offline');
+  const bestMcp = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp');
+  const bestLaunch = onlineScored.find((entry) => entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl);
+  const bestOnline = onlineScored[0];
 
   if (toolKind && bestMcp) {
     return toChoice(bestMcp, 'mcp', instruction);
   }
-  if (!toolKind && best && best.domainHit && best.agent.connectionType === 'web_launch') {
-    return toChoice(best, 'launch', instruction);
+  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'web_launch' && bestOnline.agent.endpointUrl) {
+    return toChoice(bestOnline, 'launch', instruction);
   }
-  if (!toolKind && best && best.domainHit && best.agent.connectionType === 'mcp') {
-    return toChoice(best, 'mcp', instruction);
+  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'mcp') {
+    return toChoice(bestOnline, 'mcp', instruction);
   }
   if (!toolKind && bestLaunch) {
-    return toChoice(
-      scored.find((entry) => entry.agent.id === bestLaunch.agent.id) || { agent: bestLaunch.agent, score: 0, domainHit: false },
-      'launch',
-      instruction,
-    );
+    return toChoice(bestLaunch, 'launch', instruction);
   }
 
   const launch = bestLaunch;

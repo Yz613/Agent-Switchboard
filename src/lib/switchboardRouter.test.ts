@@ -416,3 +416,174 @@ test('keeps multi-line, semicolon-delimited, and then-chained general tasks sepa
   assert.equal(thenChained.subtasks[0].dependsOnPrevious, false);
   assert.equal(thenChained.subtasks[1].dependsOnPrevious, true);
 });
+
+test('skips offline agents for writing and general tasks and excludes offline and selected agents from alternatives', () => {
+  const writingRoster = catalogAgents().map((agent) =>
+    agent.name === 'Muse' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const writingPlan = buildPlan('Draft me a cover letter for a staff product role.', writingRoster);
+  assert.equal(writingPlan.subtasks[0].assignment.agentName, 'Grokbot');
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'launch');
+  assert.equal(writingPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Muse'), false);
+  assert.equal(writingPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Grokbot'), false);
+
+  const generalRoster = catalogAgents().map((agent) =>
+    agent.name === 'Grokbot' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const generalPlan = buildPlan('Compare cloud database pricing tradeoffs', generalRoster);
+  assert.equal(generalPlan.subtasks[0].assignment.agentName, 'Muse');
+  assert.equal(generalPlan.subtasks[0].assignment.mode, 'launch');
+  assert.equal(generalPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Grokbot'), false);
+  assert.equal(generalPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Muse'), false);
+});
+
+test('falls back to unassigned with empty agentId when all agents are offline', () => {
+  const allOffline = catalogAgents().map((agent) => ({ ...agent, availability: 'offline' as const }));
+
+  const writingPlan = buildPlan('Draft me a cover letter', allOffline);
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'unassigned');
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(writingPlan.subtasks[0].assignment.launchUrl, null);
+  assert.deepEqual(writingPlan.subtasks[0].alternatives, []);
+
+  const jobsPlan = buildPlan('Find me a new job', allOffline);
+  assert.equal(jobsPlan.subtasks[0].assignment.mode, 'unassigned');
+  assert.equal(jobsPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(jobsPlan.subtasks[0].assignment.launchUrl, null);
+  assert.deepEqual(jobsPlan.subtasks[0].alternatives, []);
+});
+
+test('penalizes busy agents and breaks score ties by availability and lower load before agent name', () => {
+  const busyVsAvailable = [
+    {
+      id: 'writer-alpha',
+      name: 'Alpha Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://alpha.example/?q={{prompt}}',
+      availability: 'busy' as const,
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['alpha writer'],
+    },
+    {
+      id: 'writer-zeta',
+      name: 'Zeta Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://zeta.example/?q={{prompt}}',
+      availability: 'available' as const,
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['zeta writer'],
+    },
+  ];
+  const busyPlan = buildPlan('Draft a product launch memo', busyVsAvailable);
+  assert.equal(busyPlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.ok(busyPlan.subtasks[0].assignment.score > busyPlan.subtasks[0].alternatives[0].score);
+
+  // Exact score tie: Alpha has +12 preference offset against its -12 busy penalty,
+  // tying Zeta's available score; tie-breaker must prefer available Zeta over Alpha.
+  const availabilityTie = [
+    { ...busyVsAvailable[0], preference: { writing: 22 } },
+    busyVsAvailable[1],
+  ];
+  const availabilityTiePlan = buildPlan('Draft a product launch memo', availabilityTie);
+  assert.equal(availabilityTiePlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.equal(
+    availabilityTiePlan.subtasks[0].assignment.score,
+    availabilityTiePlan.subtasks[0].alternatives[0].score,
+  );
+
+  // Exact score tie between two available agents with different load ratios (1/100 rounds to 0 penalty):
+  // tie-breaker must prefer lower load Zeta over alphabetically earlier Alpha.
+  const loadTie = [
+    { ...busyVsAvailable[0], availability: 'available' as const, activeTaskCount: 1, maxConcurrentTasks: 100 },
+    { ...busyVsAvailable[1], availability: 'available' as const, activeTaskCount: 0, maxConcurrentTasks: 100 },
+  ];
+  const loadTiePlan = buildPlan('Draft a product launch memo', loadTie);
+  assert.equal(loadTiePlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.equal(
+    loadTiePlan.subtasks[0].assignment.score,
+    loadTiePlan.subtasks[0].alternatives[0].score,
+  );
+});
+
+test('penalizes saturated agents via rosterForRouting and safely clamps zero or missing maxConcurrentTasks', () => {
+  const roster = rosterForRouting([
+    {
+      id: 'fo-saturated',
+      name: 'Fo',
+      description: ROUTING_GUIDANCE.fo,
+      capabilities: ['Purchases'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      availability: 'available',
+      activeTaskCount: 2,
+      maxConcurrentTasks: 2,
+    },
+    {
+      id: 'zinc-free',
+      name: 'Zinc',
+      description: ROUTING_GUIDANCE.purchase,
+      capabilities: ['Amazon Orders'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.zinc.com/mcp',
+      availability: 'available',
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+    },
+  ]);
+  const foEntry = roster.find((agent) => agent.id === 'fo-saturated');
+  assert.equal(foEntry?.activeTaskCount, 2);
+  assert.equal(foEntry?.maxConcurrentTasks, 2);
+
+  const plan = buildPlan('Order Y on Amazon', roster);
+  assert.equal(plan.subtasks[0].assignment.agentId, 'zinc-free');
+  assert.equal(plan.subtasks[0].assignment.mode, 'mcp');
+
+  // Edge case: maxConcurrentTasks = 0 and missing activeTaskCount must not produce NaN or false saturation.
+  const zeroCapacityRoster = [
+    {
+      id: 'zero-cap',
+      name: 'Zero Cap Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://zero.example/?q={{prompt}}',
+      availability: 'available' as const,
+      maxConcurrentTasks: 0,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['zero cap writer'],
+    },
+    {
+      id: 'overloaded',
+      name: 'Overloaded Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://overloaded.example/?q={{prompt}}',
+      availability: 'available' as const,
+      activeTaskCount: 2,
+      maxConcurrentTasks: 0,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['overloaded writer'],
+    },
+  ];
+  const zeroCapPlan = buildPlan('Draft a summary', zeroCapacityRoster);
+  assert.equal(zeroCapPlan.subtasks[0].assignment.agentId, 'zero-cap');
+  assert.equal(Number.isFinite(zeroCapPlan.subtasks[0].assignment.score), true);
+  assert.ok(zeroCapPlan.subtasks[0].assignment.score > zeroCapPlan.subtasks[0].alternatives[0].score);
+});

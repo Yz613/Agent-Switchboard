@@ -6,6 +6,7 @@ import type { AgentRecord, TaskPriority } from '../types';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
+  activeTaskCountByAgent?: Record<string, number>;
   draftPrompt: string;
   draftPriority: TaskPriority;
   onDraftPromptChange: (value: string) => void;
@@ -15,6 +16,7 @@ interface TaskCommandBarProps {
 
 export function TaskCommandBar({
   agents,
+  activeTaskCountByAgent,
   draftPrompt,
   draftPriority,
   onDraftPromptChange,
@@ -32,8 +34,10 @@ export function TaskCommandBar({
       connectionType: agent.connectionType,
       endpointUrl: agent.endpointUrl,
       availability: agent.availability,
+      maxConcurrentTasks: agent.maxConcurrentTasks,
+      activeTaskCount: activeTaskCountByAgent?.[agent.id] ?? 0,
     }))),
-    [agents],
+    [agents, activeTaskCountByAgent],
   );
 
   const routePrompt = (prompt: string, priority: TaskPriority) => {
