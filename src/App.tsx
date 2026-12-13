@@ -872,6 +872,12 @@ export default function App() {
                 onDraftPromptChange={setDraftPrompt}
                 onDraftPriorityChange={setDraftPriority}
                 onStart={runs.start}
+                onQuickConnectPreset={handleQuickConnectPreset}
+                quickConnectingId={quickConnectingId}
+                onOpenConnections={() => {
+                  setSelectedAgentId(null);
+                  setSection('connections');
+                }}
               />
             </div>
 
