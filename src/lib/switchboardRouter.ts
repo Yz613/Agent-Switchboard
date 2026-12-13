@@ -1,4 +1,9 @@
-import { ONE_CLICK_CONNECTORS, buildLaunchUrl } from './agentConnectors';
+import {
+  ONE_CLICK_CONNECTORS,
+  buildLaunchUrl,
+  recommendPresetsForSubtask,
+  type PresetRecommendation,
+} from './agentConnectors';
 import {
   meetsCapabilityFit,
   scoreAgentsByCapability,
@@ -54,7 +59,7 @@ export interface AgentChoice {
   authRequired: boolean;
   score: number;
   rationale: string;
-  mode: 'mcp' | 'webhook' | 'local' | 'launch' | 'unassigned';
+  mode: 'mcp' | 'webhook' | 'local' | 'launch' | 'unassigned' | 'capability_gap';
   launchUrl: string | null;
   matchedCapabilities?: string[];
   recommendedConnectors?: ConnectorRecommendation[];
@@ -81,6 +86,7 @@ export interface PlannedSubtask {
   cap: number | null;
   assignment: AgentChoice;
   alternatives: Array<Pick<AgentChoice, 'agentName' | 'connectionType' | 'score'>>;
+  recommendations: PresetRecommendation[];
 }
 
 export interface RoutePlan {
@@ -218,13 +224,14 @@ export function rosterForRouting(
   }>,
   activeTaskCountByAgent?: Record<string, number>,
 ): RouterAgent[] {
-  const roster: RouterAgent[] = [];
-  for (const agent of agents) {
+  return agents.map((agent) => {
     const catalog = CATALOG.find((entry) => entry.matchNames.includes(agent.name.trim().toLowerCase()));
-    const activeTaskCount = agent.activeTaskCount ?? activeTaskCountByAgent?.[agent.id] ?? 0;
-    roster.push(enrichAgent({ ...agent, activeTaskCount }, catalog));
-  }
-  return roster;
+    const activeTaskCount = agent.activeTaskCount ?? activeTaskCountByAgent?.[agent.id];
+    return enrichAgent(
+      activeTaskCount === undefined ? agent : { ...agent, activeTaskCount },
+      catalog,
+    );
+  });
 }
 
 export function buildPlan(
@@ -234,7 +241,7 @@ export function buildPlan(
   options: BuildPlanOptions = {},
 ): RoutePlan {
   const cleaned = prompt.replace(/\s+/g, ' ').trim();
-  const clauses = splitClauses(cleaned);
+  const clauses = splitClauses(prompt);
   const cap = extractCap(cleaned);
   const address = extractAddress(cleaned);
   const deadline = extractDeadline(cleaned);
@@ -250,6 +257,10 @@ export function buildPlan(
     const inputs = inputsFor(kind, { topic, item, location, deadline, cap, address, instruction: clause.text });
     const scored = scoreAgents(kind, clause.text, agents, priority, overrideHints);
     const assignment = chooseAgent(kind, clause.text, scored, agents);
+    const recommendations =
+      assignment.mode === 'capability_gap'
+        ? recommendPresetsForSubtask(kind, clause.text, agents)
+        : [];
     return {
       title: toTitle(clause.text),
       instruction: clause.text,
@@ -263,24 +274,35 @@ export function buildPlan(
       cap: kind === 'purchase' ? cap : null,
       assignment,
       alternatives: scored
-        .filter((entry) => entry.agent.id !== assignment.agentId)
+        .filter((entry) => entry.agent.availability !== 'offline' && entry.agent.id !== assignment.agentId)
         .slice(0, 2)
         .map((entry) => ({
           agentName: entry.agent.name,
           connectionType: entry.agent.connectionType,
           score: entry.score,
         })),
+      recommendations,
     } satisfies PlannedSubtask;
   });
 
+  const subtasks = drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents, priority, overrideHints)];
+
   const confirmReasons: string[] = [];
-  if (drafted.some((subtask) => subtask.approvalReason === 'spend')) {
+  const gapCount = subtasks.filter((subtask) => subtask.assignment.mode === 'capability_gap').length;
+  if (gapCount > 0) {
+    confirmReasons.push(
+      gapCount === 1
+        ? '1 subtask has a capability gap. Connect a recommended agent below or run covered subtasks only.'
+        : `${gapCount} subtasks have capability gaps. Connect a recommended agent below or run covered subtasks only.`,
+    );
+  }
+  if (subtasks.some((subtask) => subtask.approvalReason === 'spend')) {
     confirmReasons.push('A subtask spends money and will pause for the item, total, and address.');
   }
-  if (drafted.some((subtask) => subtask.approvalReason === 'message' || subtask.approvalReason === 'contact')) {
+  if (subtasks.some((subtask) => subtask.approvalReason === 'message' || subtask.approvalReason === 'contact')) {
     confirmReasons.push('A subtask contacts someone and will pause before it sends anything.');
   }
-  if (drafted.some((subtask) => subtask.isMonitor)) {
+  if (subtasks.some((subtask) => subtask.isMonitor)) {
     confirmReasons.push('A subtask starts a recurring monitor.');
   }
 
@@ -289,7 +311,7 @@ export function buildPlan(
     priority,
     needsConfirm: confirmReasons.length > 0,
     confirmReasons,
-    subtasks: drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents, priority, overrideHints)],
+    subtasks,
   };
 }
 
@@ -334,16 +356,29 @@ export function diffFeed(seenIds: string[], items: FeedItem[]): {
   return { fresh, seenIds: next.slice(-500), newCount: fresh.length };
 }
 
+export function sanitizeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function extractFeedItems(text: string): FeedItem[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
   const parsed = parseJsonItems(trimmed);
-  if (parsed.length > 0) return parsed;
+  if (parsed !== null) return parsed;
 
   const lines = trimmed.split(/\n+/).map((line) => line.replace(/^[-*\d.)\s]+/, '').trim()).filter(Boolean);
   const items: FeedItem[] = [];
   for (const line of lines) {
-    const url = line.match(/https:\/\/[^\s<>"')\]]+/)?.[0]?.replace(/[.,]+$/, '');
+    const rawUrl = line.match(/https:\/\/[^\s<>"')\]]+/)?.[0]?.replace(/[.,]+$/, '');
+    const url = sanitizeHttpsUrl(rawUrl);
     const title = line.replace(/https:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
     const previous = items[items.length - 1];
     if (!title && url && previous && !previous.url) {
@@ -439,8 +474,8 @@ function enrichAgent(
     connectionType,
     endpointUrl,
     availability: agent.availability,
-    activeTaskCount: agent.activeTaskCount ?? 0,
-    maxConcurrentTasks: agent.maxConcurrentTasks ?? 4,
+    activeTaskCount: agent.activeTaskCount,
+    maxConcurrentTasks: agent.maxConcurrentTasks,
     domains: catalog?.domains || inferDomains(`${agent.name} ${agent.tagline || ''} ${agent.description} ${agent.capabilities.join(' ')}`),
     authRequired: catalog?.authRequired || false,
     preference: catalog?.preference || {},
@@ -459,80 +494,272 @@ function inferDomains(text: string): Domain[] {
   return domains.length > 0 ? domains : ['general'];
 }
 
+type ClauseJoiner = 'start' | 'break' | 'then' | 'comma_and' | 'comma' | 'and';
+
 interface Clause {
   text: string;
   dependsOnPrevious: boolean;
+  joinedBy: ClauseJoiner;
+  separator: string;
 }
+
+const VERB_LEAD =
+  '(?:^|\\b(?:please|pls|kindly|can you|could you|would you|will you|help me(?: to)?|(?:i\\s+)?need to|(?:i\\s+)?want to|(?:i\'d\\s+|would\\s+)?like to|remember to|make sure to|go ahead and|also|just|quickly|then|and)\\s+)';
+
+const ORDER_VERB_RE = new RegExp(
+  `${VERB_LEAD}order\\s+(?!(?:of|to|by)\\b)\\S`,
+  'i',
+);
+const ORDER_OBJECT_RE = /\border\s+(?:me|us|a|an|some|\d+)\s+\S/i;
+const PLACE_ORDER_RE = /\bplace\s+(?:an?\s+|the\s+)?order\b/i;
+const CHECKOUT_VERB_RE = new RegExp(
+  `${VERB_LEAD}check\\s?out\\s+(?:my|the|this|our)\\s+(?:cart|bag|basket|order|items?)\\b`,
+  'i',
+);
+const COMPLETE_CHECKOUT_RE = /\b(?:complete|finish|proceed\s+to|go\s+to|submit)\s+(?:the\s+)?checkout\b/i;
+
+const BOOK_NON_VERB_OBJECT =
+  '(?:summary|summaries|review|reviews|report|reports|club|clubs|title|titles|author|authors|chapter|chapters|list|lists|recommendation|recommendations|notes|excerpt|series|cover|store|shop|shelf|shelves|mark|marks|about|on|by|is|was)';
+const BOOK_VERB_RE = new RegExp(
+  `${VERB_LEAD}book\\s+(?!${BOOK_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+
+const CALL_NON_VERB_OBJECT =
+  '(?:stack|site|graph|tree|chain|out|for|off|it|this|that|center|centre|volume|metrics?|logs?)';
+const CALL_VERB_RE = new RegExp(
+  `${VERB_LEAD}call\\s+(?!${CALL_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const GIVE_CALL_RE = /\bgive\s+(?:the\s+)?[a-z]+\s+a\s+(?:phone\s+)?call\b/i;
+const MAKE_PHONE_CALL_RE = /\b(?:make|place)\s+a\s+phone\s+call\b/i;
+const PHONE_VERB_RE = new RegExp(
+  `${VERB_LEAD}phone\\s+(?!(?:number|numbers|screen|book|field|input|call\\s+log)\\b)\\S`,
+  'i',
+);
+
+const TEXT_NON_VERB_OBJECT =
+  '(?:file|files|editor|search|field|fields|box|input|area|parsing|processing|format|formatting|extraction|classification|generation|wrap|color|size|align|content|block|node|string|value|data|only|mode|column|encoding|snippet|corpus|document|from|in|to\\s+(?:speech|html|json))';
+const TEXT_VERB_RE = new RegExp(
+  `${VERB_LEAD}text\\s+(?!${TEXT_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const SEND_TEXT_RE = /\bsend\s+(?:(?:[a-z]+\s+)?a\s+)?text(?:\s+message)?\b/i;
+
+const EMAIL_NON_VERB_OBJECT =
+  '(?:address|addresses|template|templates|validation|validator|format|parser|header|headers|bounce|bounces|deliverability|client|server|domain|field|input|confirmation|confirmations)';
+const EMAIL_VERB_RE = new RegExp(
+  `${VERB_LEAD}email\\s+(?!${EMAIL_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const SEND_EMAIL_RE = /\bsend\s+(?:(?:[a-z]+\s+)?an?\s+)?email\b/i;
+
+const MESSAGE_NON_VERB_OBJECT =
+  '(?:queue|queues|broker|bus|format|schema|payload|header|body|type|id|log|logs)';
+const MESSAGE_VERB_RE = new RegExp(
+  `${VERB_LEAD}message\\s+(?!${MESSAGE_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const SEND_MESSAGE_RE = /\bsend\s+(?:(?:[a-z]+\s+)?a\s+)?message\b/i;
+
+const CONTACT_NON_VERB_OBJECT =
+  '(?:form|page|info|information|list|details|card|email|number|us\\s+page)';
+const CONTACT_VERB_RE = new RegExp(
+  `${VERB_LEAD}contact\\s+(?!${CONTACT_NON_VERB_OBJECT}\\b)\\S`,
+  'i',
+);
+const REACH_OUT_RE = /\breach\s+out\s+to\b/i;
+
+const LEADING_PREFIX =
+  '^(?:(?:please|pls|kindly|can you|could you|would you|will you|help me(?: to)?|also|just|quickly)\\s+)?';
+
+const LEADING_TASK_VERB_PATTERNS: RegExp[] = [
+  new RegExp(
+    `${LEADING_PREFIX}(?:find|monitor|buy|purchase|reorder|draft|write|rewrite|search|summarize|get|check|track|watch|send)\\b`,
+    'i',
+  ),
+  new RegExp(`${LEADING_PREFIX}order\\s+(?!(?:of|to|by)\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}place\\s+(?:an?\\s+|the\\s+)?order\\b`, 'i'),
+  new RegExp(`${LEADING_PREFIX}check\\s?out\\s+(?:my|the|this|our)\\s+(?:cart|bag|basket|order|items?)\\b`, 'i'),
+  new RegExp(`${LEADING_PREFIX}(?:complete|finish|proceed\\s+to|go\\s+to|submit)\\s+(?:the\\s+)?checkout\\b`, 'i'),
+  new RegExp(`${LEADING_PREFIX}book\\s+(?!${BOOK_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}call\\s+(?!${CALL_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}phone\\s+(?!(?:number|numbers|screen|book|field|input|call\\s+log)\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}text\\s+(?!${TEXT_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}email\\s+(?!${EMAIL_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}message\\s+(?!${MESSAGE_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}contact\\s+(?!${CONTACT_NON_VERB_OBJECT}\\b)\\S`, 'i'),
+  new RegExp(`${LEADING_PREFIX}reach\\s+out\\s+to\\b`, 'i'),
+];
 
 function splitClauses(prompt: string): Clause[] {
   const chunks = prompt
     .split(/\n+|;\s*/)
-    .flatMap((line) => splitLine(line))
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .flatMap((line, lineIndex) => {
+      const lineClauses = splitLine(line);
+      if (lineIndex > 0 && lineClauses.length > 0) {
+        lineClauses[0].joinedBy = 'break';
+        lineClauses[0].separator = '';
+      }
+      return lineClauses;
+    })
     .filter((clause) => clause.text.length > 0);
 
   const merged: Clause[] = [];
   for (const clause of chunks) {
-    const words = clause.text.split(/\s+/);
     const previous = merged[merged.length - 1];
-    if (previous && words.length <= 2 && !clause.dependsOnPrevious && !hasTaskVerb(clause.text)) {
-      previous.text = `${previous.text} and ${clause.text}`;
+    if (
+      previous &&
+      !clause.dependsOnPrevious &&
+      clause.joinedBy === 'and' &&
+      detectKind(previous.text) === 'general' &&
+      detectKind(clause.text) === 'general'
+    ) {
+      previous.text = `${previous.text}${clause.separator || ' and '}${clause.text}`;
       continue;
     }
     merged.push({ ...clause });
   }
-  if (merged.length >= 2 && merged[0].text.split(/\s+/).length <= 2 && !hasTaskVerb(merged[0].text)) {
-    merged[1] = { ...merged[1], text: `${merged[0].text} and ${merged[1].text}` };
+  if (
+    merged.length >= 2 &&
+    merged[0].text.split(/\s+/).length <= 2 &&
+    !hasTaskVerb(merged[0].text) &&
+    !merged[1].dependsOnPrevious &&
+    merged[1].joinedBy !== 'break'
+  ) {
+    merged[1] = {
+      ...merged[1],
+      text: `${merged[0].text}${merged[1].separator || ', '}${merged[1].text}`,
+      joinedBy: merged[0].joinedBy,
+      separator: merged[0].separator,
+    };
     merged.shift();
   }
   return merged;
 }
 
 function splitLine(line: string): Clause[] {
-  const bits = line.split(/(\s*,\s*and\s+|\s*,\s+|\s+\band\b\s+|\s+\bthen\b\s+)/i).map((bit) => bit.trim()).filter(Boolean);
+  const delimiterRe = /(\s*(?:,\s*)?(?:\band\s+)?\bthen\b\s+|\s*,\s*\band\b\s+|\s*,\s+|\s+\band\b\s+)/i;
+  const parts = line.split(delimiterRe);
   const clauses: Clause[] = [];
-  let depends = false;
-  for (const bit of bits) {
-    if (/^(?:,\s*and|,|\band\b|\bthen\b)$/i.test(bit.replace(/\s+/g, ' ').trim()) || /^,\s*and$/i.test(bit) || bit === ',' || /^and$/i.test(bit) || /^then$/i.test(bit)) {
-      depends = /^then$/i.test(bit);
+  let pendingDelimiter: string | null = null;
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (i % 2 === 1) {
+      pendingDelimiter = part;
       continue;
     }
-    if (/^,\s*and\b/i.test(bit) || /^(?:,|and|then)\b/i.test(bit)) {
-      depends = /\bthen\b/i.test(bit);
-    }
-    const text = bit.replace(/^(?:,\s*and\s+|,\s+|and\s+|then\s+)/i, '').trim();
+    const text = part.replace(/\s+/g, ' ').trim();
     if (!text) continue;
-    clauses.push({ text, dependsOnPrevious: depends && clauses.length >= 0 });
-    depends = false;
+
+    if (clauses.length === 0) {
+      clauses.push({ text, dependsOnPrevious: false, joinedBy: 'start', separator: '' });
+      pendingDelimiter = null;
+      continue;
+    }
+
+    const { joinedBy, separator, isThen } = classifyDelimiter(pendingDelimiter);
+    pendingDelimiter = null;
+
+    if (isThen) {
+      clauses.push({ text, dependsOnPrevious: true, joinedBy: 'then', separator });
+      continue;
+    }
+
+    if (startsWithTaskVerb(text)) {
+      clauses.push({ text, dependsOnPrevious: false, joinedBy, separator });
+      continue;
+    }
+
+    clauses[clauses.length - 1].text = `${clauses[clauses.length - 1].text}${separator}${text}`;
   }
-  if (clauses.length > 0) clauses[0].dependsOnPrevious = false;
+
   return clauses;
 }
 
+function classifyDelimiter(raw: string | null): { joinedBy: ClauseJoiner; separator: string; isThen: boolean } {
+  const normalized = (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (/\bthen\b/.test(normalized)) {
+    return { joinedBy: 'then', separator: ' then ', isThen: true };
+  }
+  if (/^,\s*and$/.test(normalized)) {
+    return { joinedBy: 'comma_and', separator: ', and ', isThen: false };
+  }
+  if (normalized === ',') {
+    return { joinedBy: 'comma', separator: ', ', isThen: false };
+  }
+  return { joinedBy: 'and', separator: ' and ', isThen: false };
+}
+
+function startsWithTaskVerb(text: string): boolean {
+  const trimmed = text.trim();
+  return LEADING_TASK_VERB_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 function hasTaskVerb(text: string): boolean {
-  return /\b(find|monitor|order|buy|draft|write|search|book|call|email|summarize|get|check|track|watch|purchase|send)\b/i.test(text);
+  return (
+    /\b(find|monitor|buy|purchase|reorder|draft|write|rewrite|search|summarize|get|check|track|watch|send)\b/i.test(text) ||
+    isPurchaseIntent(text) ||
+    isMessageIntent(text)
+  );
+}
+
+function isPurchaseIntent(text: string): boolean {
+  return (
+    /\b(buy|purchase|reorder)\b/i.test(text) ||
+    /\b(?:on|from)\s+amazon\b/i.test(text) ||
+    ORDER_VERB_RE.test(text) ||
+    ORDER_OBJECT_RE.test(text) ||
+    PLACE_ORDER_RE.test(text) ||
+    CHECKOUT_VERB_RE.test(text) ||
+    COMPLETE_CHECKOUT_RE.test(text)
+  );
+}
+
+function isDirectMessageIntent(text: string): boolean {
+  return (
+    TEXT_VERB_RE.test(text) ||
+    SEND_TEXT_RE.test(text) ||
+    EMAIL_VERB_RE.test(text) ||
+    SEND_EMAIL_RE.test(text) ||
+    MESSAGE_VERB_RE.test(text) ||
+    SEND_MESSAGE_RE.test(text)
+  );
+}
+
+function isContactIntent(text: string): boolean {
+  return (
+    BOOK_VERB_RE.test(text) ||
+    CALL_VERB_RE.test(text) ||
+    GIVE_CALL_RE.test(text) ||
+    MAKE_PHONE_CALL_RE.test(text) ||
+    PHONE_VERB_RE.test(text) ||
+    CONTACT_VERB_RE.test(text) ||
+    REACH_OUT_RE.test(text)
+  );
+}
+
+function isMessageIntent(text: string): boolean {
+  return isDirectMessageIntent(text) || isContactIntent(text);
 }
 
 function detectKind(text: string): SubtaskKind {
   const lower = text.toLowerCase();
-  const isShoppingCheckout =
-    /\b(?:proceed to|complete|finish)\s+checkout\b/.test(lower) ||
-    /\bcheckout\s+(?:my\s+|the\s+)?(?:cart|basket|order|items?)\b/.test(lower);
-  const isOrderPurchase = /\border\b/.test(lower) && !/\bin order to\b/.test(lower);
-  if (/\b(buy|purchase)\b/.test(lower) || isOrderPurchase || isShoppingCheckout || /\bon amazon\b/.test(lower)) {
-    return 'purchase';
-  }
+  if (isPurchaseIntent(lower)) return 'purchase';
   if (/\b(jobs?|hiring|career|resume|job board)\b/.test(lower)) return 'jobs';
   if (/\b(news|headlines|rss)\b/.test(lower)) return 'news';
   if (/\b(draft|write|cover letter|rewrite)\b/.test(lower)) return 'writing';
-  const hasCallVerb = /\bcall\b/.test(lower) && !/\b(?:on-call|api call|tool call|function call|priority call)\b/.test(lower);
-  if (hasCallVerb || /\b(phone|text|email|message|contact|book)\b/.test(lower)) return 'message';
+  if (isMessageIntent(lower)) return 'message';
   return 'general';
 }
 
 function approvalFor(kind: SubtaskKind, text: string): ApprovalReason | null {
   if (kind === 'purchase') return 'spend';
   if (kind !== 'message') return null;
-  if (/\b(email|text|message)\b/i.test(text)) return 'message';
+  if (isDirectMessageIntent(text)) return 'message';
   return 'contact';
 }
 
@@ -579,7 +806,24 @@ interface ScoredAgent {
   rawScore: number;
   domainHit: boolean;
   capability: CapabilityScoreResult<RouterAgent>;
+  loadRatio: number;
+  activeTaskCount: number;
 }
+
+const AVAILABILITY_RANK: Record<RouterAgent['availability'], number> = {
+  available: 0,
+  busy: 1,
+  offline: 2,
+};
+
+const KIND_LABELS: Record<SubtaskKind, string> = {
+  jobs: 'Jobs',
+  news: 'News',
+  purchase: 'Purchases',
+  message: 'Messages & Errands',
+  writing: 'Writing',
+  general: 'General & Research',
+};
 
 function scoreAgents(
   kind: SubtaskKind,
@@ -595,20 +839,31 @@ function scoreAgents(
   return capabilityRanked
     .map((capability) => {
       const { agent } = capability;
-      const domainHit = agent.domains.includes(domain);
+      const domainHit =
+        agent.domains.includes(domain) ||
+        (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
+      const activeTaskCount = Math.max(0, agent.activeTaskCount ?? 0);
+      const capacity = Math.max(1, agent.maxConcurrentTasks ?? 4);
+      const loadRatio = activeTaskCount / capacity;
+      const saturated = activeTaskCount >= capacity;
       const hasFit = meetsCapabilityFit(capability) || (toolKind && domainHit);
       const preferenceTieBreaker = hasFit
-        ? toolKind && agent.connectionType === 'mcp'
+        ? toolKind && agent.connectionType === 'mcp' && !saturated
           ? (agent.preference[kind] ?? 0)
-          : Math.min(6, Math.round((agent.preference[kind] ?? 0) * 0.25))
+          : Math.min(6, (agent.preference[kind] ?? 0) * (2.8 / 12))
         : 0;
       const mcpTieBreaker = toolKind && hasFit && agent.connectionType === 'mcp' ? 4 : 0;
-      const rawScore = capability.rawScore + preferenceTieBreaker + mcpTieBreaker;
-      const score = Math.min(100, Math.round(rawScore));
-      return { agent, score, rawScore, domainHit, capability };
+      const saturationPenalty = saturated ? 15 : 0;
+      const rawScore = capability.rawScore + preferenceTieBreaker + mcpTieBreaker - saturationPenalty;
+      const score = Math.max(0, Math.min(100, Math.round(rawScore)));
+      return { agent, score, rawScore, domainHit, capability, loadRatio, activeTaskCount };
     })
     .sort(
       (a, b) =>
+        Math.round(b.rawScore) - Math.round(a.rawScore) ||
+        AVAILABILITY_RANK[a.agent.availability] - AVAILABILITY_RANK[b.agent.availability] ||
+        a.loadRatio - b.loadRatio ||
+        a.activeTaskCount - b.activeTaskCount ||
         b.rawScore - a.rawScore ||
         b.capability.exactCapabilityHits.length - a.capability.exactCapabilityHits.length ||
         b.capability.availabilityScore - a.capability.availabilityScore ||
@@ -692,34 +947,71 @@ function chooseAgent(
       return toChoice(bestWebhook, 'webhook', instruction);
     }
 
-    const launch = eligible.find((entry) => entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl);
+    const bestLaunch = eligible.find(
+      (entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && Boolean(entry.agent.endpointUrl.trim()),
+    );
     const recommendedConnectors = recommendConnectors(instruction, allAgents);
-    const recommendationSuffix = recommendedConnectors.length
-      ? ` Matching connectors: ${recommendedConnectors.map((item) => item.name).join(', ')}.`
-      : '';
+    if (bestLaunch) {
+      const recommendationSuffix = recommendedConnectors.length
+        ? ` Matching connectors: ${recommendedConnectors.map((item) => item.name).join(', ')}.`
+        : '';
+      return {
+        agentId: bestLaunch.agent.id,
+        agentName: bestLaunch.agent.name,
+        connectionType: bestLaunch.agent.connectionType,
+        endpointUrl: bestLaunch.agent.endpointUrl,
+        authRequired: false,
+        score: bestLaunch.score,
+        rationale: `No MCP executor can run this. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.${recommendationSuffix}`,
+        mode: 'unassigned',
+        launchUrl: buildLaunchUrl(bestLaunch.agent.endpointUrl, instruction),
+        matchedCapabilities: [],
+        recommendedConnectors,
+      };
+    }
+
     return {
-      agentId: launch?.agent.id || '',
-      agentName: launch?.agent.name || 'No executor',
-      connectionType: launch?.agent.connectionType || 'none',
-      endpointUrl: launch?.agent.endpointUrl || '',
+      agentId: '',
+      agentName: 'No connected agent',
+      connectionType: 'none',
+      endpointUrl: '',
       authRequired: false,
-      score: launch?.score ?? 0,
-      rationale: launch
-        ? `No MCP executor can run this. ${launch.agent.name} is the closest launch link. Switchboard will not open it unless you choose to.${recommendationSuffix}`
-        : `No MCP executor can run this, and there is no launch link to offer.${recommendationSuffix}`,
-      mode: 'unassigned',
-      launchUrl: launch ? buildLaunchUrl(launch.agent.endpointUrl, instruction) : null,
+      score: 0,
+      rationale: `No connected MCP executor covers ${KIND_LABELS[kind]}.`,
+      mode: 'capability_gap',
+      launchUrl: null,
       matchedCapabilities: [],
       recommendedConnectors,
     };
   }
 
-  const bestFit = eligible.find((entry) => meetsCapabilityFit(entry.capability));
+  const bestFit = eligible.find((entry) =>
+    kind === 'writing'
+      ? entry.domainHit && meetsCapabilityFit(entry.capability)
+      : meetsCapabilityFit(entry.capability),
+  );
   if (bestFit) {
     return toChoice(bestFit, executionModeFor(bestFit.agent), instruction);
   }
 
   const recommendedConnectors = recommendConnectors(instruction, allAgents);
+  const hasDomainCoverage = eligible.some((entry) => entry.domainHit);
+  if (!hasDomainCoverage) {
+    return {
+      agentId: '',
+      agentName: 'No connected agent',
+      connectionType: 'none',
+      endpointUrl: '',
+      authRequired: false,
+      score: 0,
+      rationale: `No connected agent covers ${KIND_LABELS[kind]}.`,
+      mode: 'capability_gap',
+      launchUrl: null,
+      matchedCapabilities: [],
+      recommendedConnectors,
+    };
+  }
+
   const rationale = recommendedConnectors.length
     ? `Capability gap: no connected agent matches the capabilities needed for this task. Consider connecting ${recommendedConnectors.map((item) => item.name).join(', ')} from One-Click Connectors.`
     : 'Capability gap: no connected agent matches the capabilities needed for this task. Connect a specialist agent or add matching capabilities to an existing agent.';
@@ -791,6 +1083,7 @@ function fallbackSubtask(
 ): PlannedSubtask {
   const kind = detectKind(prompt);
   const scored = scoreAgents(kind, prompt, agents, priority, overrideHints);
+  const assignment = chooseAgent(kind, prompt, scored, agents);
   return {
     title: toTitle(prompt || 'New request'),
     instruction: prompt,
@@ -802,8 +1095,12 @@ function fallbackSubtask(
     approvalReason: approvalFor(kind, prompt),
     isMonitor: false,
     cap: null,
-    assignment: chooseAgent(kind, prompt, scored, agents),
+    assignment,
     alternatives: [],
+    recommendations:
+      assignment.mode === 'capability_gap'
+        ? recommendPresetsForSubtask(kind, prompt, agents)
+        : [],
   };
 }
 
@@ -850,25 +1147,32 @@ function toTitle(text: string): string {
   return titled.slice(0, 80);
 }
 
-function parseJsonItems(text: string): FeedItem[] {
+function parseJsonItems(text: string): FeedItem[] | null {
   const start = text.indexOf('[');
   const end = text.lastIndexOf(']');
-  if (start === -1 || end <= start) return [];
+  if (start === -1 || end <= start) return null;
+  const isWholeJsonArray = start === 0 && end === text.length - 1;
   try {
     const parsed = JSON.parse(text.slice(start, end + 1)) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return dedupeItems(parsed.map((entry) => {
+    if (!Array.isArray(parsed)) return null;
+    const items = dedupeItems(parsed.map((entry) => {
       if (typeof entry === 'string') return { id: stableId(entry), title: entry };
       if (!entry || typeof entry !== 'object') return null;
       const record = entry as { id?: unknown; title?: unknown; name?: unknown; url?: unknown; link?: unknown };
-      const url = typeof record.url === 'string' ? record.url : typeof record.link === 'string' ? record.link : undefined;
-      const title = typeof record.title === 'string' ? record.title : typeof record.name === 'string' ? record.name : url || '';
+      const url = sanitizeHttpsUrl(record.url) ?? sanitizeHttpsUrl(record.link);
+      const title =
+        (typeof record.title === 'string' && record.title.trim()) ||
+        (typeof record.name === 'string' && record.name.trim()) ||
+        url ||
+        '';
       if (!title) return null;
-      const id = typeof record.id === 'string' ? record.id : url || stableId(title);
+      const id = (typeof record.id === 'string' && record.id.trim()) || url || stableId(title);
       return { id, title, url };
     }).filter((item): item is FeedItem => Boolean(item)));
+    if (items.length > 0 || isWholeJsonArray) return items;
+    return null;
   } catch {
-    return [];
+    return null;
   }
 }
 

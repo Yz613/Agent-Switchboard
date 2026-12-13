@@ -54,7 +54,7 @@ export const STOP_WORDS = new Set([
 ]);
 
 export const TERM_GROUPS: readonly (readonly string[])[] = [
-  ['research', 'researching', 'investigate', 'investigation', 'analyze', 'analysis', 'competitive', 'competitor', 'market', 'source', 'sourcing', 'fact', 'verify', 'verification', 'cited', 'citations'],
+  ['research', 'researching', 'investigate', 'investigation', 'analyze', 'analysis', 'compare', 'comparison', 'tradeoff', 'tradeoffs', 'competitive', 'competitor', 'market', 'source', 'sourcing', 'fact', 'verify', 'verification', 'cited', 'citations'],
   ['writing', 'write', 'draft', 'drafting', 'copy', 'copywriting', 'editorial', 'polish', 'announcement', 'narrative', 'storytelling', 'prose', 'memo', 'memos', 'rewrite'],
   ['engineering', 'engineer', 'code', 'coding', 'bug', 'bugs', 'debug', 'debugging', 'api', 'architecture', 'script', 'scripts', 'automation', 'pull', 'request', 'requests', 'pr', 'test', 'tests', 'testing', 'technical', 'spec', 'specs', 'repo'],
   ['planning', 'plan', 'roadmap', 'strategy', 'prioritize', 'priority', 'sprint', 'project', 'scoping', 'release'],

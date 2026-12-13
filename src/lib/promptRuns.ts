@@ -2,6 +2,7 @@ import type { TaskPriority } from '../types';
 import {
   decideSpendApproval,
   diffFeed,
+  sanitizeHttpsUrl,
   type AgentChoice,
   type ApprovalReason,
   type ConnectorRecommendation,
@@ -118,7 +119,7 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
   if (subtask.status === 'running' || subtask.status === 'monitoring' || subtask.status === 'done') {
     return subtask;
   }
-  if (subtask.status === 'blocked' && subtask.blockKind === 'error') {
+  if (subtask.status === 'blocked' && (subtask.blockKind === 'error' || subtask.blockKind === 'no_executor')) {
     return subtask;
   }
   const deps = all.filter((other) => subtask.dependsOn.includes(other.id));
@@ -152,13 +153,13 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
       lastStep: 'Waiting for you to open it.',
     };
   }
-  if (subtask.mode === 'unassigned') {
+  if (subtask.mode === 'unassigned' || subtask.mode === 'capability_gap') {
     return {
       ...subtask,
       status: 'blocked',
       blockKind: 'no_executor',
       blockedReason: subtask.rationale,
-      unblockAction: subtask.launchUrl ? 'Open it for me' : 'Connect a matching agent',
+      unblockAction: subtask.launchUrl ? 'Open it for me' : 'Connect an agent',
       lastStep: 'Nothing is running.',
     };
   }
@@ -199,6 +200,55 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
     blockedReason: null,
     unblockAction: null,
     lastStep: queuedStep,
+  };
+}
+
+export function filterPlanToCoveredSubtasks(plan: RoutePlan): RoutePlan {
+  const covered: PlannedSubtask[] = [];
+  let previousKept = false;
+  for (const subtask of plan.subtasks) {
+    if (subtask.assignment.mode === 'capability_gap') {
+      previousKept = false;
+      continue;
+    }
+    covered.push({
+      ...subtask,
+      dependsOnPrevious: subtask.dependsOnPrevious && previousKept,
+    });
+    previousKept = true;
+  }
+  return {
+    ...plan,
+    subtasks: covered,
+    confirmReasons: plan.confirmReasons.filter((reason) => !/capability gap/i.test(reason)),
+    needsConfirm: false,
+  };
+}
+
+export function isAgentInRoster(
+  agentId: string,
+  rosterIds: ReadonlySet<string> | null | undefined,
+): boolean {
+  return Boolean(agentId && rosterIds && rosterIds.has(agentId));
+}
+
+export function guardMcpSubtaskForRoster(
+  subtask: LiveSubtask,
+  rosterIds: ReadonlySet<string> | null | undefined,
+): { allowed: true } | { allowed: false; blockedSubtask: LiveSubtask } {
+  if (isAgentInRoster(subtask.agentId, rosterIds)) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    blockedSubtask: {
+      ...subtask,
+      status: 'blocked',
+      blockKind: 'no_executor',
+      blockedReason: `${subtask.agentName || 'This agent'} is not in your connected roster. Connect it before running MCP tools.`,
+      unblockAction: 'Connect an agent',
+      lastStep: 'Blocked: agent is not connected to your workspace roster.',
+    },
   };
 }
 
@@ -302,7 +352,11 @@ export function applyMonitorItems(subtask: LiveSubtask, items: FeedItem[], now: 
     seenIds: [],
     latestItems: [],
   };
-  const diff = diffFeed(monitor.seenIds, items);
+  const safeItems = items.map((item) => ({
+    ...item,
+    url: sanitizeHttpsUrl(item.url),
+  }));
+  const diff = diffFeed(monitor.seenIds, safeItems);
   const summary = diff.newCount === 0
     ? 'No new items since the last check.'
     : diff.fresh.map((item) => item.url ? `${item.title}\n${item.url}` : item.title).join('\n\n');
