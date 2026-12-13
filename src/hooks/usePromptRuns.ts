@@ -5,6 +5,7 @@ import {
   applyMonitorItems,
   attemptSpendApproval,
   createBatch,
+  guardMcpSubtaskForRoster,
   reconfirmSpend,
   resettleBatch,
   type LiveSubtask,
@@ -197,6 +198,12 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     const initial = findSubtask(batchId, subtaskId);
     if (!initial || initial.mode !== 'mcp' || inFlight.current.has(subtaskId)) return;
     if (initial.status !== 'queued' && initial.status !== 'monitoring') return;
+    const guard = guardMcpSubtaskForRoster(initial, mirrorRef.current?.rosterIds);
+    if (!guard.allowed) {
+      writeSubtask(batchId, guard.blockedSubtask);
+      refreshBatch(batchId);
+      return;
+    }
     inFlight.current.add(subtaskId);
     const startedAt = initial.startedAt ?? Date.now();
     writeSubtask(batchId, {
@@ -277,6 +284,12 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   async function discover(batchId: string, subtaskId: string) {
     const subtask = findSubtask(batchId, subtaskId);
     if (!subtask) return;
+    const guard = guardMcpSubtaskForRoster(subtask, mirrorRef.current?.rosterIds);
+    if (!guard.allowed) {
+      writeSubtask(batchId, guard.blockedSubtask);
+      refreshBatch(batchId);
+      return;
+    }
     const token = readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl)) || undefined;
     writeSubtask(batchId, { ...subtask, lastStep: 'Discovering tools.' });
     const discovered = await postMcp('/api/mcp/discover', { endpointUrl: subtask.endpointUrl, token });

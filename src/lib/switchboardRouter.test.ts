@@ -7,10 +7,13 @@ import {
   applyMonitorItems,
   attemptSpendApproval,
   createBatch,
+  filterPlanToCoveredSubtasks,
+  guardMcpSubtaskForRoster,
   reconfirmSpend,
   resettleBatch,
   settleSubtask,
 } from './promptRuns';
+import { ONE_CLICK_CONNECTORS, recommendPresetsForSubtask } from './agentConnectors';
 import {
   ROUTING_GUIDANCE,
   buildPlan,
@@ -81,13 +84,15 @@ test('prefers an MCP executor over a launch link for the same job', () => {
   assert.equal(plan.subtasks[0].assignment.mode, 'mcp');
 });
 
-test('does not treat a launch link as running when no MCP executor exists', () => {
+test('does not fall back to an unrelated launch link when no domain-matching executor exists', () => {
   const muse = catalogAgents().filter((agent) => agent.name === 'Muse');
   const plan = buildPlan('Find me a new job', muse);
   const subtask = plan.subtasks[0];
-  assert.equal(subtask.assignment.mode, 'unassigned');
-  assert.match(subtask.assignment.rationale, /No MCP executor/);
-  assert.match(subtask.assignment.rationale, /Muse/);
+  assert.equal(subtask.assignment.mode, 'capability_gap');
+  assert.equal(subtask.assignment.agentId, '');
+  assert.equal(subtask.assignment.launchUrl, null);
+  assert.match(subtask.assignment.rationale, /No connected MCP executor covers Jobs/i);
+  assert.equal(plan.needsConfirm, true);
   const batch = createBatch(plan);
   assert.equal(batch.subtasks[0].status, 'blocked');
   assert.equal(batch.subtasks[0].blockKind, 'no_executor');
@@ -285,4 +290,168 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('rosterForRouting does not silently append unconnected catalog agents', () => {
+  assert.deepEqual(rosterForRouting([]), []);
+  const single = rosterForRouting([
+    {
+      id: 'fs-fo-1',
+      name: 'Fo',
+      description: '',
+      capabilities: ['Purchases'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      availability: 'available',
+    },
+  ]);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].id, 'fs-fo-1');
+  assert.deepEqual(single[0].domains, ['purchase', 'errand']);
+});
+
+test('buildPlan with an empty roster flags all 6 subtask kinds as capability gaps with ranked recommendations', () => {
+  const cases: Array<{ prompt: string; kind: string; topPresetId: string; expectedProtocol: 'MCP' | 'Launch link' }> = [
+    { prompt: 'Find remote frontend jobs', kind: 'jobs', topPresetId: 'himalayas', expectedProtocol: 'MCP' },
+    { prompt: 'Monitor news about AI agents', kind: 'news', topPresetId: 'rss-news', expectedProtocol: 'MCP' },
+    { prompt: 'Order AA batteries on Amazon under $20', kind: 'purchase', topPresetId: 'fo', expectedProtocol: 'MCP' },
+    { prompt: 'Email Alex about tomorrow', kind: 'message', topPresetId: 'fo', expectedProtocol: 'MCP' },
+    { prompt: 'Draft a cover letter for a staff role', kind: 'writing', topPresetId: 'muse', expectedProtocol: 'Launch link' },
+    { prompt: 'Compare React and Svelte tradeoffs', kind: 'general', topPresetId: 'grok', expectedProtocol: 'Launch link' },
+  ];
+
+  const validPresetIds = new Set(ONE_CLICK_CONNECTORS.map((preset) => preset.id));
+
+  for (const item of cases) {
+    const plan = buildPlan(item.prompt, []);
+    assert.equal(plan.needsConfirm, true, item.kind);
+    assert.ok(plan.confirmReasons.some((reason) => /capability gap/i.test(reason)), item.kind);
+    assert.equal(plan.subtasks.length, 1, item.kind);
+    const subtask = plan.subtasks[0];
+    assert.equal(subtask.kind, item.kind);
+    assert.equal(subtask.assignment.mode, 'capability_gap', item.kind);
+    assert.equal(subtask.assignment.agentId, '', item.kind);
+    assert.equal(subtask.assignment.launchUrl, null, item.kind);
+    assert.ok(subtask.recommendations.length >= 1 && subtask.recommendations.length <= 3, item.kind);
+    assert.equal(subtask.recommendations[0].preset.id, item.topPresetId, item.kind);
+    assert.equal(subtask.recommendations[0].protocolLabel, item.expectedProtocol, item.kind);
+    for (const rec of subtask.recommendations) {
+      assert.ok(validPresetIds.has(rec.preset.id));
+    }
+  }
+});
+
+test('buildPlan with a jobs-only web_launch agent flags writing and general prompts as capability gaps with null launchUrl', () => {
+  const jobsOnlyRoster = rosterForRouting([
+    {
+      id: 'fs-jobs-launch',
+      name: 'Jobs Board',
+      description: 'Search remote job openings.',
+      capabilities: ['Job Search'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://jobs.example.com/?q={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const writingPlan = buildPlan('Draft a cover letter', jobsOnlyRoster);
+  assert.equal(writingPlan.needsConfirm, true);
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(writingPlan.subtasks[0].assignment.launchUrl, null);
+  assert.ok(writingPlan.subtasks[0].recommendations.length > 0);
+
+  const generalPlan = buildPlan('Brainstorm product names', jobsOnlyRoster);
+  assert.equal(generalPlan.needsConfirm, true);
+  assert.equal(generalPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(generalPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(generalPlan.subtasks[0].assignment.launchUrl, null);
+  assert.ok(generalPlan.subtasks[0].recommendations.length > 0);
+});
+
+test('connecting recommended presets re-routes subtasks to Firestore agent IDs and excludes connected presets', () => {
+  const prompt = 'Find remote frontend jobs and draft a cover letter';
+  const emptyPlan = buildPlan(prompt, []);
+  assert.equal(emptyPlan.subtasks.length, 2);
+  assert.equal(emptyPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(emptyPlan.subtasks[1].assignment.mode, 'capability_gap');
+
+  const connectedRoster = rosterForRouting([
+    {
+      id: 'fs-himalayas-123',
+      name: 'Himalayas',
+      description: ROUTING_GUIDANCE.jobs,
+      capabilities: ['Job Search', 'Remote Roles', 'Listing Rank'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.himalayas.app/mcp',
+      availability: 'available',
+    },
+    {
+      id: 'fs-muse-456',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing', 'Research Summaries', 'Advice'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const coveredPlan = buildPlan(prompt, connectedRoster);
+  assert.equal(coveredPlan.needsConfirm, false);
+  assert.equal(coveredPlan.subtasks[0].assignment.mode, 'mcp');
+  assert.equal(coveredPlan.subtasks[0].assignment.agentId, 'fs-himalayas-123');
+  assert.equal(coveredPlan.subtasks[1].assignment.mode, 'launch');
+  assert.equal(coveredPlan.subtasks[1].assignment.agentId, 'fs-muse-456');
+
+  const remainingWritingRecs = recommendPresetsForSubtask('writing', 'draft a cover letter', connectedRoster);
+  assert.equal(remainingWritingRecs.some((rec) => rec.preset.id === 'muse'), false);
+});
+
+test('filterPlanToCoveredSubtasks keeps only covered subtasks and clears broken dependencies', () => {
+  const partialRoster = rosterForRouting([
+    {
+      id: 'fs-muse-1',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const mixedPlan = buildPlan('Find remote frontend jobs then draft a cover letter', partialRoster);
+  assert.equal(mixedPlan.subtasks.length, 2);
+  assert.equal(mixedPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(mixedPlan.subtasks[1].assignment.mode, 'launch');
+  assert.equal(mixedPlan.subtasks[1].dependsOnPrevious, true);
+
+  const coveredOnly = filterPlanToCoveredSubtasks(mixedPlan);
+  assert.equal(coveredOnly.subtasks.length, 1);
+  assert.equal(coveredOnly.subtasks[0].kind, 'writing');
+  assert.equal(coveredOnly.subtasks[0].dependsOnPrevious, false);
+  assert.equal(coveredOnly.needsConfirm, false);
+});
+
+test('roster guard blocks MCP execution when agentId is absent from rosterIds and stays blocked on resettle', () => {
+  const plan = buildPlan('Find me a new job', catalogAgents());
+  const batch = createBatch(plan, 1, () => true);
+  const subtask = batch.subtasks[0];
+  assert.equal(subtask.mode, 'mcp');
+  assert.equal(subtask.agentId, 'catalog-himalayas');
+
+  const emptyRosterGuard = guardMcpSubtaskForRoster(subtask, new Set());
+  assert.equal(emptyRosterGuard.allowed, false);
+  if (!emptyRosterGuard.allowed) {
+    assert.equal(emptyRosterGuard.blockedSubtask.status, 'blocked');
+    assert.equal(emptyRosterGuard.blockedSubtask.blockKind, 'no_executor');
+    assert.match(emptyRosterGuard.blockedSubtask.blockedReason || '', /not in your connected roster/i);
+    const settled = resettleBatch({ ...batch, subtasks: [emptyRosterGuard.blockedSubtask] }, () => true);
+    assert.equal(settled.subtasks[0].status, 'blocked');
+    assert.equal(settled.subtasks[0].blockKind, 'no_executor');
+  }
+
+  const connectedGuard = guardMcpSubtaskForRoster(subtask, new Set(['catalog-himalayas']));
+  assert.equal(connectedGuard.allowed, true);
 });

@@ -1,4 +1,4 @@
-import { buildLaunchUrl } from './agentConnectors';
+import { buildLaunchUrl, recommendPresetsForSubtask, type PresetRecommendation } from './agentConnectors';
 import type { McpTool } from './mcpProxy';
 import { ROUTING_GUIDANCE } from './routingGuidance';
 import type { AgentConnectionType, TaskPriority } from '../types';
@@ -36,7 +36,7 @@ export interface AgentChoice {
   authRequired: boolean;
   score: number;
   rationale: string;
-  mode: 'mcp' | 'launch' | 'unassigned';
+  mode: 'mcp' | 'launch' | 'unassigned' | 'capability_gap';
   launchUrl: string | null;
 }
 
@@ -53,6 +53,7 @@ export interface PlannedSubtask {
   cap: number | null;
   assignment: AgentChoice;
   alternatives: Array<Pick<AgentChoice, 'agentName' | 'connectionType' | 'score'>>;
+  recommendations: PresetRecommendation[];
 }
 
 export interface RoutePlan {
@@ -186,17 +187,10 @@ export function rosterForRouting(
     availability: 'available' | 'busy' | 'offline';
   }>,
 ): RouterAgent[] {
-  const used = new Set<string>();
-  const roster: RouterAgent[] = [];
-  for (const agent of agents) {
+  return agents.map((agent) => {
     const catalog = CATALOG.find((entry) => entry.matchNames.includes(agent.name.trim().toLowerCase()));
-    if (catalog) used.add(catalog.id);
-    roster.push(enrichAgent(agent, catalog));
-  }
-  for (const entry of CATALOG) {
-    if (!used.has(entry.id)) roster.push({ ...entry, preference: { ...entry.preference }, matchNames: [...entry.matchNames] });
-  }
-  return roster;
+    return enrichAgent(agent, catalog);
+  });
 }
 
 export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskPriority = 'medium'): RoutePlan {
@@ -216,6 +210,10 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
     const inputs = inputsFor(kind, { topic, item, location, deadline, cap, address, instruction: clause.text });
     const scored = scoreAgents(kind, clause.text, agents);
     const assignment = chooseAgent(kind, clause.text, scored);
+    const recommendations =
+      assignment.mode === 'capability_gap'
+        ? recommendPresetsForSubtask(kind, clause.text, agents)
+        : [];
     return {
       title: toTitle(clause.text),
       instruction: clause.text,
@@ -233,17 +231,28 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
         connectionType: entry.agent.connectionType,
         score: entry.score,
       })),
+      recommendations,
     } satisfies PlannedSubtask;
   });
 
+  const subtasks = drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents)];
+
   const confirmReasons: string[] = [];
-  if (drafted.some((subtask) => subtask.approvalReason === 'spend')) {
+  const gapCount = subtasks.filter((subtask) => subtask.assignment.mode === 'capability_gap').length;
+  if (gapCount > 0) {
+    confirmReasons.push(
+      gapCount === 1
+        ? '1 subtask has a capability gap. Connect a recommended agent below or run covered subtasks only.'
+        : `${gapCount} subtasks have capability gaps. Connect a recommended agent below or run covered subtasks only.`,
+    );
+  }
+  if (subtasks.some((subtask) => subtask.approvalReason === 'spend')) {
     confirmReasons.push('A subtask spends money and will pause for the item, total, and address.');
   }
-  if (drafted.some((subtask) => subtask.approvalReason === 'message' || subtask.approvalReason === 'contact')) {
+  if (subtasks.some((subtask) => subtask.approvalReason === 'message' || subtask.approvalReason === 'contact')) {
     confirmReasons.push('A subtask contacts someone and will pause before it sends anything.');
   }
-  if (drafted.some((subtask) => subtask.isMonitor)) {
+  if (subtasks.some((subtask) => subtask.isMonitor)) {
     confirmReasons.push('A subtask starts a recurring monitor.');
   }
 
@@ -252,7 +261,7 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
     priority,
     needsConfirm: confirmReasons.length > 0,
     confirmReasons,
-    subtasks: drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents)],
+    subtasks,
   };
 }
 
@@ -547,42 +556,59 @@ function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent
     .sort((a, b) => b.score - a.score || a.agent.name.localeCompare(b.agent.name));
 }
 
+const KIND_LABELS: Record<SubtaskKind, string> = {
+  jobs: 'Jobs',
+  news: 'News',
+  purchase: 'Purchases',
+  message: 'Messages & Errands',
+  writing: 'Writing',
+  general: 'General & Research',
+};
+
 function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent[]): AgentChoice {
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
   const bestMcp = scored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp' && entry.agent.availability !== 'offline');
-  const bestLaunch = scored.find((entry) => entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl && entry.agent.availability !== 'offline');
+  const bestLaunch = scored.find((entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl && entry.agent.availability !== 'offline');
   const best = scored[0];
 
   if (toolKind && bestMcp) {
     return toChoice(bestMcp, 'mcp', instruction);
   }
-  if (!toolKind && best && best.domainHit && best.agent.connectionType === 'web_launch') {
+  if (!toolKind && best && best.domainHit && best.agent.connectionType === 'web_launch' && best.agent.availability !== 'offline') {
     return toChoice(best, 'launch', instruction);
   }
-  if (!toolKind && best && best.domainHit && best.agent.connectionType === 'mcp') {
+  if (!toolKind && best && best.domainHit && best.agent.connectionType === 'mcp' && best.agent.availability !== 'offline') {
     return toChoice(best, 'mcp', instruction);
   }
   if (!toolKind && bestLaunch) {
-    return toChoice(
-      scored.find((entry) => entry.agent.id === bestLaunch.agent.id) || { agent: bestLaunch.agent, score: 0, domainHit: false },
-      'launch',
-      instruction,
-    );
+    return toChoice(bestLaunch, 'launch', instruction);
+  }
+  if (toolKind && bestLaunch) {
+    return {
+      agentId: bestLaunch.agent.id,
+      agentName: bestLaunch.agent.name,
+      connectionType: bestLaunch.agent.connectionType,
+      endpointUrl: bestLaunch.agent.endpointUrl,
+      authRequired: false,
+      score: bestLaunch.score,
+      rationale: `No MCP executor can run this. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.`,
+      mode: 'unassigned',
+      launchUrl: buildLaunchUrl(bestLaunch.agent.endpointUrl, instruction),
+    };
   }
 
-  const launch = bestLaunch;
   return {
-    agentId: launch?.agent.id || '',
-    agentName: launch?.agent.name || 'No executor',
-    connectionType: launch?.agent.connectionType || 'none',
-    endpointUrl: launch?.agent.endpointUrl || '',
+    agentId: '',
+    agentName: 'No connected agent',
+    connectionType: 'none',
+    endpointUrl: '',
     authRequired: false,
-    score: launch?.score ?? 0,
-    rationale: launch
-      ? `No MCP executor can run this. ${launch.agent.name} is the closest launch link. Switchboard will not open it unless you choose to.`
-      : 'No MCP executor can run this, and there is no launch link to offer.',
-    mode: 'unassigned',
-    launchUrl: launch ? buildLaunchUrl(launch.agent.endpointUrl, instruction) : null,
+    score: 0,
+    rationale: toolKind
+      ? `No connected MCP executor covers ${KIND_LABELS[kind]}.`
+      : `No connected agent covers ${KIND_LABELS[kind]}.`,
+    mode: 'capability_gap',
+    launchUrl: null,
   };
 }
 
@@ -607,6 +633,7 @@ function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: strin
 function fallbackSubtask(prompt: string, agents: RouterAgent[]): PlannedSubtask {
   const kind = detectKind(prompt);
   const scored = scoreAgents(kind, prompt, agents);
+  const assignment = chooseAgent(kind, prompt, scored);
   return {
     title: toTitle(prompt || 'New request'),
     instruction: prompt,
@@ -618,8 +645,12 @@ function fallbackSubtask(prompt: string, agents: RouterAgent[]): PlannedSubtask 
     approvalReason: approvalFor(kind, prompt),
     isMonitor: false,
     cap: null,
-    assignment: chooseAgent(kind, prompt, scored),
+    assignment,
     alternatives: [],
+    recommendations:
+      assignment.mode === 'capability_gap'
+        ? recommendPresetsForSubtask(kind, prompt, agents)
+        : [],
   };
 }
 
