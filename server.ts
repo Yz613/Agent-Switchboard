@@ -798,6 +798,29 @@ async function startServer() {
     }
   });
 
+  app.post('/api/mcp/inspect', async (req, res) => {
+    const body = (req.body ?? {}) as {
+      serverUrl?: string;
+      endpointUrl?: string;
+      authToken?: string;
+      token?: string;
+    };
+    const endpointUrl =
+      typeof body.serverUrl === 'string'
+        ? body.serverUrl
+        : typeof body.endpointUrl === 'string'
+          ? body.endpointUrl
+          : '';
+    const token =
+      typeof body.authToken === 'string'
+        ? body.authToken
+        : typeof body.token === 'string'
+          ? body.token
+          : undefined;
+    const inspected = await discoverMcpTools({ endpointUrl, token });
+    return res.status(inspected.ok ? 200 : 502).json(inspected);
+  });
+
   app.post('/api/mcp/discover', async (req, res) => {
     const body = (req.body ?? {}) as { endpointUrl?: string; token?: string };
     const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl : '';

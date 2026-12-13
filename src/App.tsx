@@ -55,6 +55,7 @@ import {
   updateAgent,
   updateAgentAvailability,
   updateAgentConnection,
+  updateAgentMcpTools,
   updateTaskStatus,
 } from './lib/firestoreService';
 import { usePromptRuns } from './hooks/usePromptRuns';
@@ -64,6 +65,7 @@ import {
   AgentFormValues,
   AgentRecord,
   AvailabilityStatus,
+  MCPToolInfo,
   ProviderStatusMap,
   RoutingLogRecord,
   TaskPriority,
@@ -160,6 +162,9 @@ export default function App() {
               rationale: subtask.rationale,
             }),
           onStatus: (taskId, status) => updateTaskStatus(uid, taskId, status),
+          onPersistMcpTools: async (agentId, tools) => {
+            await updateAgentMcpTools(uid, agentId, tools);
+          },
         }
       : null,
   );
@@ -424,6 +429,11 @@ export default function App() {
   ) => {
     if (!uid) return;
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
+  };
+
+  const handlePersistAgentMcpTools = async (agentId: string, tools: MCPToolInfo[]) => {
+    if (!uid) return;
+    await updateAgentMcpTools(uid, agentId, tools);
   };
 
   const handleRunTask = async (
@@ -750,6 +760,7 @@ export default function App() {
               onEditAgent={openEditModal}
               onChangeAvailability={handleChangeAvailability}
               onUpdateConnection={handleUpdateAgentConnection}
+              onPersistMcpTools={handlePersistAgentMcpTools}
               onDirectAssignTask={handleDirectAssignTask}
               onUpdateTaskStatus={handleUpdateTaskStatus}
               onReassignTask={handleReassignTask}

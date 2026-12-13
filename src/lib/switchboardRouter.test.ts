@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STARTER_AGENTS } from './starterAgents';
+import { MAX_VERIFIED_MCP_TOOLS, sanitizeVerifiedMcpTools } from './mcpManifest';
 import { discoverMcpTools } from './mcpProxy';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
@@ -21,12 +22,29 @@ import {
   extractFeedItems,
   pickTool,
   rosterForRouting,
+  type RouterAgent,
 } from './switchboardRouter';
 
 const EXAMPLE = 'Find me a new job, monitor news about X, and order Y on Amazon';
 
+function verifiedCatalogAgents(): RouterAgent[] {
+  const verifiedByName: Record<string, RouterAgent['verifiedMcpTools']> = {
+    Himalayas: [{ name: 'search_jobs', description: 'Search remote job listings by keyword' }],
+    'RSS News': [{ name: 'search_news', description: 'Search news and RSS feeds' }],
+    Fo: [
+      { name: 'place_order', description: 'Order an item with approval' },
+      { name: 'send_email', description: 'Send an email or message errand' },
+    ],
+    Zinc: [{ name: 'place_order', description: 'Order a product on Amazon' }],
+  };
+  return catalogAgents().map((agent) => ({
+    ...agent,
+    verifiedMcpTools: verifiedByName[agent.name] ?? [],
+  }));
+}
+
 test('splits the example prompt into three independent subtasks', () => {
-  const plan = buildPlan(EXAMPLE, catalogAgents(), 'high');
+  const plan = buildPlan(EXAMPLE, verifiedCatalogAgents(), 'high');
   assert.equal(plan.subtasks.length, 3);
   assert.deepEqual(plan.subtasks.map((subtask) => subtask.kind), ['jobs', 'news', 'purchase']);
   for (const subtask of plan.subtasks) {
@@ -43,15 +61,18 @@ test('splits the example prompt into three independent subtasks', () => {
 });
 
 test('routes each example subtask to the matching executor and keeps writing on Muse', () => {
-  const plan = buildPlan(EXAMPLE, catalogAgents());
+  const plan = buildPlan(EXAMPLE, verifiedCatalogAgents());
   assert.equal(plan.subtasks[0].assignment.agentName, 'Himalayas');
   assert.equal(plan.subtasks[0].assignment.mode, 'mcp');
+  assert.match(plan.subtasks[0].assignment.rationale, /search_jobs/);
   assert.equal(plan.subtasks[1].assignment.agentName, 'RSS News');
   assert.equal(plan.subtasks[1].assignment.mode, 'mcp');
+  assert.match(plan.subtasks[1].assignment.rationale, /search_news/);
   assert.equal(plan.subtasks[2].assignment.agentName, 'Fo');
   assert.equal(plan.subtasks[2].assignment.mode, 'mcp');
+  assert.match(plan.subtasks[2].assignment.rationale, /place_order/);
 
-  const letter = buildPlan('Draft me a cover letter for a staff product role.', catalogAgents());
+  const letter = buildPlan('Draft me a cover letter for a staff product role.', verifiedCatalogAgents());
   assert.equal(letter.subtasks.length, 1);
   assert.equal(letter.subtasks[0].assignment.agentName, 'Muse');
   assert.equal(letter.subtasks[0].assignment.mode, 'launch');
@@ -61,7 +82,7 @@ test('routes each example subtask to the matching executor and keeps writing on 
 
 test('prefers an MCP executor over a launch link for the same job', () => {
   const agents = [
-    ...catalogAgents(),
+    ...verifiedCatalogAgents(),
     {
       id: 'launch-jobs',
       name: 'Job Board',
@@ -95,7 +116,7 @@ test('does not treat a launch link as running when no MCP executor exists', () =
 });
 
 test('records a dependency instead of merging dependent work', () => {
-  const plan = buildPlan('Find me a new job then draft a cover letter', catalogAgents());
+  const plan = buildPlan('Find me a new job then draft a cover letter', verifiedCatalogAgents());
   assert.equal(plan.subtasks.length, 2);
   assert.equal(plan.subtasks[0].kind, 'jobs');
   assert.equal(plan.subtasks[1].kind, 'writing');
@@ -115,7 +136,7 @@ test('an order above its cap cannot proceed on approval alone', () => {
   assert.equal(over.ok, false);
   if (!over.ok) assert.equal(over.code, 'over_cap');
 
-  const plan = buildPlan('Order Y on Amazon under $20', catalogAgents());
+  const plan = buildPlan('Order Y on Amazon under $20', verifiedCatalogAgents());
   const [subtask] = createBatch(plan).subtasks;
   assert.equal(subtask.status, 'waiting_approval');
   assert.equal(subtask.approval?.cap, 20);
@@ -139,7 +160,7 @@ test('a monitor shows nothing new when the feed is unchanged and only new items 
     { id: 'a', title: 'Alpha story', url: 'https://news.example/a' },
     { id: 'b', title: 'Beta story', url: 'https://news.example/b' },
   ];
-  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const plan = buildPlan('Monitor news about X', verifiedCatalogAgents());
   let subtask = createBatch(plan).subtasks[0];
   assert.equal(subtask.status, 'queued');
   assert.equal(subtask.isMonitor, true);
@@ -178,11 +199,12 @@ test('extracts feed items and picks a tool without echoing secrets', () => {
   const args = buildToolArguments('Monitor news about X', 'news', [{ label: 'Topic', value: 'X' }], {
     properties: { query: { type: 'string' } },
   });
-  assert.equal(args.query, 'X');
+  assert.equal(args.ok, true);
+  if (args.ok) assert.equal(args.arguments.query, 'X');
   assert.equal(redactSecrets('Bearer super-secret-token failed', 'super-secret-token'), 'Bearer [token] failed');
 });
 
-test('MCP discovery rejects private hosts and does not return the token', async () => {
+test('MCP discovery rejects private hosts and returns metadata without echoing the token', async () => {
   const local = parsePublicHttpsUrl('https://localhost/mcp');
   assert.equal(local.ok, false);
   const httpUrl = parsePublicHttpsUrl('http://mcp.example/mcp');
@@ -196,8 +218,23 @@ test('MCP discovery rejects private hosts and does not return the token', async 
       sawAuth = new Headers(init?.headers).get('authorization') || '';
       const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
       const result = body.method === 'tools/list'
-        ? { tools: [{ name: 'place_errand', description: 'Run an errand for the user' }] }
-        : { protocolVersion: '2025-03-26' };
+        ? {
+            tools: [
+              {
+                name: 'place_errand',
+                description: 'Run an errand for the user',
+                inputSchema: {
+                  type: 'object',
+                  properties: { request: { type: 'string', description: 'Errand details' } },
+                  required: ['request'],
+                },
+              },
+            ],
+          }
+        : {
+            protocolVersion: '2025-03-26',
+            serverInfo: { name: 'Fo Server', version: '2.1.0' },
+          };
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), {
         status: 200,
         headers: { 'Content-Type': 'application/json', 'mcp-session-id': 'sess-1' },
@@ -207,7 +244,13 @@ test('MCP discovery rejects private hosts and does not return the token', async 
 
   assert.equal(sawAuth, 'Bearer wajo-bearer-token');
   assert.equal(discovery.ok, true);
-  if (discovery.ok) assert.equal(discovery.tools[0]?.name, 'place_errand');
+  if (discovery.ok) {
+    assert.equal(discovery.serverName, 'Fo Server');
+    assert.equal(discovery.serverVersion, '2.1.0');
+    assert.equal(discovery.protocolVersion, '2025-03-26');
+    assert.equal(discovery.tools[0]?.name, 'place_errand');
+    assert.deepEqual(discovery.tools[0]?.inputSchema?.required, ['request']);
+  }
   assert.equal(JSON.stringify(discovery).includes('wajo-bearer-token'), false);
 });
 
@@ -229,7 +272,7 @@ test('starter guidance matches the registry text and fits the saved field', () =
   }
 });
 
-test('a user-connected Fo replaces the catalog card but keeps MCP routing', () => {
+test('a user-connected Fo replaces the catalog card and routes via its verified MCP tools', () => {
   const roster = rosterForRouting([
     {
       id: 'fo',
@@ -239,16 +282,18 @@ test('a user-connected Fo replaces the catalog card but keeps MCP routing', () =
       connectionType: 'mcp',
       endpointUrl: 'https://mcp.api.wajo.ai/fo',
       availability: 'available',
+      verifiedMcpTools: [{ name: 'place_order', description: 'Place an order with approval' }],
     },
   ]);
   const plan = buildPlan('Order Y on Amazon', roster);
   assert.equal(plan.subtasks[0].assignment.agentId, 'fo');
   assert.equal(plan.subtasks[0].assignment.mode, 'mcp');
+  assert.equal(plan.subtasks[0].assignment.matchedToolName, 'place_order');
   assert.equal(roster.filter((agent) => agent.name === 'Fo').length, 1);
 });
 
 test('a failed call stays failed when the batch is settled again', () => {
-  const plan = buildPlan('Find me a new job', catalogAgents());
+  const plan = buildPlan('Find me a new job', verifiedCatalogAgents());
   const batch = createBatch(plan, 1, () => true);
   const failed = {
     ...batch.subtasks[0],
@@ -263,7 +308,7 @@ test('a failed call stays failed when the batch is settled again', () => {
 });
 
 test('an over-cap approval stays on the card after the batch is settled again', () => {
-  const plan = buildPlan('Order Y on Amazon under $20', catalogAgents());
+  const plan = buildPlan('Order Y on Amazon under $20', verifiedCatalogAgents());
   const [subtask] = createBatch(plan).subtasks;
   const blocked = attemptSpendApproval(subtask, {
     item: 'Y',
@@ -279,10 +324,110 @@ test('an over-cap approval stays on the card after the batch is settled again', 
 });
 
 test('launch-link work stays blocked after it is settled', () => {
-  const plan = buildPlan('Draft me a cover letter', catalogAgents());
+  const plan = buildPlan('Draft me a cover letter', verifiedCatalogAgents());
   const batch = createBatch(plan);
   const settled = settleSubtask(batch.subtasks[0], batch.subtasks, false);
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('buildPlan does not assign MCP agents without verifiedMcpTools or without a matching tool', () => {
+  const uninspectedPlan = buildPlan('Find me a new job', catalogAgents());
+  assert.equal(uninspectedPlan.subtasks[0].assignment.mode, 'unassigned');
+  assert.match(uninspectedPlan.subtasks[0].assignment.rationale, /verified tool/i);
+
+  const mismatchedRoster = rosterForRouting([
+    {
+      id: 'himalayas',
+      name: 'Himalayas',
+      description: ROUTING_GUIDANCE.jobs,
+      capabilities: ['Job Search'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.himalayas.app/mcp',
+      availability: 'available',
+      verifiedMcpTools: [{ name: 'send_email', description: 'Send an email' }],
+    },
+  ]);
+  const mismatchedPlan = buildPlan('Find me a new job', mismatchedRoster);
+  assert.equal(mismatchedPlan.subtasks[0].assignment.mode, 'unassigned');
+  assert.notEqual(mismatchedPlan.subtasks[0].assignment.agentId, 'himalayas');
+});
+
+test('pickTool returns null when no tool matches the subtask kind', () => {
+  const zeroMatch = pickTool([{ name: 'send_email', description: 'Send an email' }], 'jobs');
+  assert.equal(zeroMatch, null);
+
+  const unrelatedGet = pickTool([{ name: 'get_weather', description: 'Get weather forecast' }], 'purchase');
+  assert.equal(unrelatedGet, null);
+});
+
+test('buildToolArguments rejects missing required fields instead of falling back to keys[0]', () => {
+  const result = buildToolArguments(
+    'Email Alice about the meeting tomorrow',
+    'message',
+    [{ label: 'Request', value: 'Email Alice about the meeting tomorrow' }],
+    {
+      type: 'object',
+      properties: {
+        recipient: { type: 'string', description: 'Recipient email address' },
+        subject: { type: 'string', description: 'Email subject line' },
+        body: { type: 'string', description: 'Email body text' },
+      },
+      required: ['subject', 'body'],
+    },
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.deepEqual(result.missingRequired, ['subject', 'body']);
+    assert.match(result.error, /subject/);
+    assert.match(result.error, /body/);
+  }
+
+  const satisfied = buildToolArguments(
+    'Email Alice about the meeting tomorrow',
+    'message',
+    [
+      { label: 'Recipient', value: 'alice@example.com' },
+      { label: 'Subject', value: 'Meeting tomorrow' },
+      { label: 'Body', value: 'See you at 10am.' },
+    ],
+    {
+      type: 'object',
+      properties: {
+        recipient: { type: 'string' },
+        subject: { type: 'string' },
+        body: { type: 'string' },
+      },
+      required: ['subject', 'body'],
+    },
+  );
+  assert.equal(satisfied.ok, true);
+  if (satisfied.ok) {
+    assert.deepEqual(satisfied.arguments, {
+      recipient: 'alice@example.com',
+      subject: 'Meeting tomorrow',
+      body: 'See you at 10am.',
+    });
+  }
+});
+
+test('sanitizeVerifiedMcpTools caps tool count, truncates strings, and strips undefined values', () => {
+  const rawTools = Array.from({ length: 55 }, (_, i) => ({
+    name: `tool_${i}`,
+    description: 'x'.repeat(500),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'd'.repeat(300) },
+      },
+      required: ['query', 'query'],
+    },
+  }));
+  const clean = sanitizeVerifiedMcpTools(rawTools);
+  assert.equal(clean.length, MAX_VERIFIED_MCP_TOOLS);
+  assert.equal(clean[0].description.length, 400);
+  assert.equal(clean[0].inputSchema?.properties?.query?.description?.length, 200);
+  assert.deepEqual(clean[0].inputSchema?.required, ['query']);
+  assert.equal(JSON.stringify(clean).includes('undefined'), false);
 });

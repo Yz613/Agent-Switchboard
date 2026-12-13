@@ -17,6 +17,7 @@ import {
   AgentFormValues,
   AgentRecord,
   AvailabilityStatus,
+  MCPToolInfo,
   RoutingLogRecord,
   TaskPriority,
   TaskRecord,
@@ -24,6 +25,7 @@ import {
   UserProfile,
 } from '../types';
 import { OperationType, db, handleFirestoreError } from './firebase';
+import { sanitizeVerifiedMcpTools } from './mcpManifest';
 import { STARTER_AGENTS, sanitizeAgentForm } from './starterAgents';
 
 export async function ensureUserProfile(user: User): Promise<UserProfile> {
@@ -243,6 +245,25 @@ export async function updateAgentConnection(
       connectionType: resolvedType,
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateAgentMcpTools(
+  uid: string,
+  agentId: string,
+  tools: MCPToolInfo[],
+): Promise<MCPToolInfo[]> {
+  const path = `users/${uid}/agents/${agentId}`;
+  const cleanTools = sanitizeVerifiedMcpTools(tools);
+  try {
+    await updateDoc(doc(db, 'users', uid, 'agents', agentId), {
+      verifiedMcpTools: cleanTools,
+      mcpInspectedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return cleanTools;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

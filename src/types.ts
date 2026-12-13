@@ -7,10 +7,17 @@ export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskStatus = 'queued' | 'in_progress' | 'completed';
 export type WorkspaceView = 'overview' | 'agents' | 'tasks' | 'history';
 
+export interface MCPToolInputSchema {
+  type?: string;
+  properties?: Record<string, { type?: string; description?: string }>;
+  required?: string[];
+  [key: string]: unknown;
+}
+
 export interface MCPToolInfo {
   name: string;
   description: string;
-  inputSchema?: Record<string, unknown>;
+  inputSchema?: MCPToolInputSchema;
 }
 
 export interface MCPInspectResult {
@@ -43,6 +50,8 @@ export interface AgentRecord {
   accentColor: AgentAccentColor;
   endpointUrl: string;
   connectionType?: AgentConnectionType;
+  verifiedMcpTools?: MCPToolInfo[];
+  mcpInspectedAt?: Timestamp | null;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

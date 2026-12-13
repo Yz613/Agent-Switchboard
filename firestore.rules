@@ -95,6 +95,8 @@ service cloud.firestore {
           'accentColor',
           'endpointUrl',
           'connectionType',
+          'verifiedMcpTools',
+          'mcpInspectedAt',
           'createdAt',
           'updatedAt'
         ])
@@ -110,6 +112,19 @@ service cloud.firestore {
         && data.accentColor in ['blue', 'emerald', 'amber', 'violet', 'rose', 'slate']
         && data.endpointUrl is string && data.endpointUrl.size() <= 300
         && (!('connectionType' in data) || data.connectionType in ['none', 'web_launch', 'webhook', 'mcp'])
+        && (!('verifiedMcpTools' in data) || (
+          data.verifiedMcpTools is list
+          && data.verifiedMcpTools.size() <= 40
+          && (data.verifiedMcpTools.size() == 0 || (
+            data.verifiedMcpTools[0] is map
+            && data.verifiedMcpTools[0].name is string
+            && data.verifiedMcpTools[0].name.size() >= 1
+            && data.verifiedMcpTools[0].name.size() <= 120
+            && data.verifiedMcpTools[0].description is string
+            && data.verifiedMcpTools[0].description.size() <= 400
+          ))
+        ))
+        && (!('mcpInspectedAt' in data) || data.mcpInspectedAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -248,6 +263,11 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['availability', 'updatedAt'])
             // Action: Quick one-click connection endpoint update
             || incoming().diff(existing()).affectedKeys().hasOnly(['endpointUrl', 'connectionType', 'updatedAt'])
+            // Action: Persist verified MCP tool manifest after inspection
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['verifiedMcpTools', 'mcpInspectedAt', 'updatedAt'])
+              && incoming().mcpInspectedAt == request.time
+            )
             // Action: Full agent profile edit
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'name',
