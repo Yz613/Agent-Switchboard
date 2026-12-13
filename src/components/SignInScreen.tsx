@@ -1,161 +1,95 @@
-import { ArrowRight, Layers, Search, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowRight, ShieldCheck } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
+import { SkipLink } from './SkipLink';
 
 interface SignInScreenProps {
-  onSignIn: () => Promise<void>;
+  onSignIn: (email: string, displayName?: string) => Promise<void>;
   signingIn: boolean;
   authError: string | null;
 }
 
 export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenProps) {
+  const [email, setEmail] = useState('');
+  const [displayName, setDisplayName] = useState('');
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) return;
+    void onSignIn(email.trim(), displayName.trim() || undefined);
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
-      <header className="w-full max-w-6xl mx-auto px-6 py-6 flex items-center justify-between">
-        <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-          Switchboard
-        </span>
-        <button
-          type="button"
-          onClick={() => void onSignIn()}
-          disabled={signingIn}
-          className="px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          {signingIn ? 'Signing in...' : 'Sign in with Google'}
-        </button>
-      </header>
-
-      <main className="w-full max-w-6xl mx-auto px-6 py-12 lg:py-20">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
-          <div className="lg:col-span-7">
-            <p className="text-xs font-medium text-blue-700 tracking-wide">
-              Unified Agent Operations
-            </p>
-            <h1 className="mt-3 text-4xl sm:text-5xl font-bold tracking-tight text-slate-950 leading-[1.1]">
-              One command bar for every assistant agent you run.
-            </h1>
-            <p className="mt-5 text-base text-slate-600 leading-relaxed max-w-xl">
-              Plug in Grokbot, Muse, Instinct, and your custom specialists into a single dashboard.
-              Type any new task into the main bar and get an instant, capacity-aware recommendation
-              for which agent should own it.
-            </p>
-
-            <div className="mt-8 flex flex-wrap items-center gap-4">
-              <button
-                type="button"
-                onClick={() => void onSignIn()}
-                disabled={signingIn}
-                className="inline-flex items-center gap-2.5 px-6 py-3 text-sm font-semibold text-white bg-slate-900 rounded-xl hover:bg-slate-800 disabled:opacity-60 transition-colors cursor-pointer"
-              >
-                <span>{signingIn ? 'Connecting your workspace...' : 'Continue with Google'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-              <span className="text-xs text-slate-500">
-                Cloud-synced roster, availability, and task history
-              </span>
-            </div>
-
-            {authError && (
-              <div
-                role="alert"
-                className="mt-5 p-3.5 rounded-lg border border-red-200 bg-red-50 text-sm text-red-800 max-w-xl"
-              >
-                {authError}
-              </div>
-            )}
-
-            <div className="mt-12 pt-8 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-6 max-w-2xl">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                  <Search className="w-4 h-4 text-blue-600 shrink-0" />
-                  <span>Search-First Intake</span>
-                </div>
-                <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-                  Type plain-language tasks to evaluate skill fit and live load in seconds.
-                </p>
-              </div>
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                  <Layers className="w-4 h-4 text-blue-600 shrink-0" />
-                  <span>Live Roster Control</span>
-                </div>
-                <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-                  Manage availability, concurrency limits, and capabilities in one place.
-                </p>
-              </div>
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                  <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
-                  <span>Private Cloud Sync</span>
-                </div>
-                <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-                  Your agents, queues, and routing decisions stay isolated to your account.
-                </p>
-              </div>
-            </div>
+    <div className="min-h-screen bg-slate-50 flex flex-col justify-center px-6 py-12">
+      <SkipLink />
+      <main id="main-content" tabIndex={-1} className="w-full max-w-md mx-auto focus:outline-none">
+        <div className="text-center">
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-orange-50 border border-orange-200 text-orange-700 text-xs font-semibold mb-4">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Cloudflare Worker Auth</span>
           </div>
-
-          <div className="lg:col-span-5">
-            <div className="bg-white border border-slate-200 rounded-2xl p-6">
-              <div className="pb-4 border-b border-slate-200">
-                <p className="text-xs font-medium text-slate-500">Starter Fleet Preview</p>
-                <p className="mt-1 text-sm font-semibold text-slate-900">
-                  Ready to connect or customize after sign-in
-                </p>
-              </div>
-
-              <div className="divide-y divide-slate-200">
-                {[
-                  {
-                    name: 'Grokbot',
-                    role: 'Research, competitive synthesis, technical briefs',
-                    status: 'Available',
-                    statusClass: 'text-emerald-700',
-                    cap: '0 / 5',
-                  },
-                  {
-                    name: 'Muse',
-                    role: 'Creative direction, launch narrative, copywriting',
-                    status: 'Available',
-                    statusClass: 'text-emerald-700',
-                    cap: '0 / 4',
-                  },
-                  {
-                    name: 'Instinct',
-                    role: 'Rapid triage, risk calls, high-stakes decisions',
-                    status: 'Available',
-                    statusClass: 'text-emerald-700',
-                    cap: '0 / 6',
-                  },
-                  {
-                    name: 'Forge',
-                    role: 'Engineering specs, code review, automation',
-                    status: 'Busy',
-                    statusClass: 'text-amber-700',
-                    cap: '2 / 3',
-                  },
-                ].map((agent) => (
-                  <div key={agent.name} className="py-3.5 flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900">{agent.name}</p>
-                      <p className="text-xs text-slate-600 mt-0.5 truncate">{agent.role}</p>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <p className={`text-xs font-medium ${agent.statusClass}`}>{agent.status}</p>
-                      <p className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
-                        {agent.cap}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
+          <h1 className="text-3xl font-bold tracking-tight text-slate-950">Switchboard</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            Sign in with your email to open your agent router and live run workspace.
+          </p>
         </div>
-      </main>
 
-      <footer className="w-full max-w-6xl mx-auto px-6 py-6 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
-        <span>Switchboard</span>
-        <span>Assistant Agent Command Dashboard</span>
-      </footer>
+        <form
+          onSubmit={handleSubmit}
+          className="mt-8 bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-xs space-y-4"
+        >
+          <div>
+            <label htmlFor="cf-email" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Email address
+            </label>
+            <input
+              id="cf-email"
+              type="email"
+              required
+              autoFocus
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@domain.com"
+              className="w-full h-11 px-3.5 text-sm text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:bg-white focus:border-blue-600 focus:ring-4 focus:ring-blue-600/10"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="cf-name" className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Display name <span className="font-normal text-slate-400">(optional)</span>
+            </label>
+            <input
+              id="cf-name"
+              type="text"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="Your name"
+              className="w-full h-11 px-3.5 text-sm text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:bg-white focus:border-blue-600 focus:ring-4 focus:ring-blue-600/10"
+            />
+          </div>
+
+          <InlineFeedback
+            variant="error"
+            layout="banner"
+            message={authError}
+            className="rounded-xl"
+          />
+
+          <button
+            type="submit"
+            disabled={signingIn || !email.trim()}
+            className="w-full h-11 inline-flex items-center justify-center gap-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-xl transition-colors cursor-pointer"
+          >
+            <span>{signingIn ? 'Signing in...' : 'Continue to Switchboard'}</span>
+            {!signingIn && <ArrowRight className="w-4 h-4" />}
+          </button>
+
+          <p className="text-[11px] text-slate-400 text-center leading-relaxed">
+            Secured via Cloudflare Worker session cookie. If Cloudflare Access is enabled on this
+            domain, you are signed in automatically.
+          </p>
+        </form>
+      </main>
     </div>
   );
 }
