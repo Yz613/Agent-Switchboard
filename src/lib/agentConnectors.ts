@@ -726,6 +726,78 @@ export function recommendPresetsForSubtask(
     .slice(0, limit);
 }
 
+const DEFAULT_PROVIDERS: ProviderStatusMap = {
+  gemini: false,
+  openai: false,
+  anthropic: false,
+  xai: false,
+  ollama: false,
+};
+
+async function getRunAuthHeaders(
+  extraHeaders?: Record<string, string>,
+  forceRefresh = false,
+): Promise<Record<string, string>> {
+  const { auth } = await import('./firebase');
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Authentication required to access task runs.');
+  }
+  const token = await user.getIdToken(forceRefresh);
+  return {
+    ...extraHeaders,
+    Authorization: `Bearer ${token}`,
+  };
+}
+
+function dispatchSseBlock(
+  rawBlock: string,
+  handlers: {
+    onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
+    onRunUpdate: (run: TaskRunRecord) => void;
+  },
+) {
+  let eventName = 'message';
+  const dataLines: string[] = [];
+
+  for (const line of rawBlock.split('\n')) {
+    if (!line || line.startsWith(':')) continue;
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    const rawValue = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+
+    if (field === 'event') {
+      eventName = value;
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) return;
+  const dataText = dataLines.join('\n');
+
+  try {
+    if (eventName === 'snapshot') {
+      const payload = JSON.parse(dataText) as {
+        runs?: TaskRunRecord[];
+        providers?: ProviderStatusMap;
+      };
+      handlers.onSnapshot(
+        Array.isArray(payload.runs) ? payload.runs : [],
+        payload.providers ?? DEFAULT_PROVIDERS,
+      );
+    } else if (eventName === 'run_update') {
+      const payload = JSON.parse(dataText) as { run?: TaskRunRecord };
+      if (payload.run) {
+        handlers.onRunUpdate(payload.run);
+      }
+    }
+  } catch {
+    // Ignore malformed SSE frame
+  }
+}
+
 export async function startTaskRun(params: {
   taskId: string;
   taskTitle: string;
@@ -738,9 +810,10 @@ export async function startTaskRun(params: {
     'id' | 'name' | 'tagline' | 'description' | 'capabilities' | 'endpointUrl' | 'connectionType' | 'maxConcurrentTasks'
   >;
 }): Promise<TaskRunRecord> {
+  const headers = await getRunAuthHeaders({ 'Content-Type': 'application/json' });
   const response = await fetch('/api/run-task', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       taskId: params.taskId,
       taskTitle: params.taskTitle,
@@ -768,8 +841,10 @@ export async function startTaskRun(params: {
 }
 
 export async function cancelTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const headers = await getRunAuthHeaders();
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
+    headers,
   });
   if (!response.ok) return null;
   const data = (await response.json()) as { run?: TaskRunRecord };
@@ -780,47 +855,99 @@ export function subscribeToRunStream(handlers: {
   onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
   onRunUpdate: (run: TaskRunRecord) => void;
 }): () => void {
-  const source = new EventSource('/api/runs/stream');
+  const controller = new AbortController();
+  let stopped = false;
+  let retryDelayMs = 1000;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshedAfter401 = false;
 
-  source.addEventListener('snapshot', (event) => {
+  const scheduleReconnect = () => {
+    if (stopped || controller.signal.aborted) return;
+    const delay = retryDelayMs;
+    retryDelayMs = Math.min(15000, retryDelayMs * 2);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void connect(false);
+    }, delay);
+  };
+
+  const connect = async (forceRefresh: boolean) => {
+    if (stopped || controller.signal.aborted) return;
+
+    let headers: Record<string, string>;
     try {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        runs?: TaskRunRecord[];
-        providers?: ProviderStatusMap;
-      };
-      handlers.onSnapshot(
-        Array.isArray(payload.runs) ? payload.runs : [],
-        payload.providers ?? {
-          gemini: false,
-          openai: false,
-          anthropic: false,
-          xai: false,
-          ollama: false,
-        },
-      );
+      headers = await getRunAuthHeaders({ Accept: 'text/event-stream' }, forceRefresh);
     } catch {
-      // Ignore malformed SSE frame
+      return;
     }
-  });
 
-  source.addEventListener('run_update', (event) => {
     try {
-      const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
-      if (payload.run) {
-        handlers.onRunUpdate(payload.run);
+      const response = await fetch('/api/runs/stream', {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (response.status === 401) {
+        if (!refreshedAfter401 && !stopped) {
+          refreshedAfter401 = true;
+          void connect(true);
+        }
+        return;
+      }
+
+      if (!response.ok || !response.body) {
+        scheduleReconnect();
+        return;
+      }
+
+      retryDelayMs = 1000;
+      refreshedAfter401 = false;
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (!stopped && !controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          dispatchSseBlock(block, handlers);
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+
+      if (!stopped && !controller.signal.aborted) {
+        scheduleReconnect();
       }
     } catch {
-      // Ignore malformed SSE frame
+      if (!stopped && !controller.signal.aborted) {
+        scheduleReconnect();
+      }
     }
-  });
+  };
+
+  void connect(false);
 
   return () => {
-    source.close();
+    stopped = true;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    controller.abort();
   };
 }
 
 export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {
-  const response = await fetch('/api/runs');
+  const headers = await getRunAuthHeaders();
+  const response = await fetch('/api/runs', { headers });
   const data = (await response.json()) as { runs?: TaskRunRecord[]; hasGeminiKey?: boolean };
   if (!response.ok) {
     throw new Error('Failed to fetch task runs.');
@@ -832,7 +959,8 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
 }
 
 export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
-  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
+  const headers = await getRunAuthHeaders();
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`, { headers });
   if (response.status === 404) {
     return null;
   }
@@ -844,8 +972,10 @@ export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null
 }
 
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const headers = await getRunAuthHeaders();
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
     method: 'POST',
+    headers,
   });
   if (!response.ok) return null;
   const data = (await response.json()) as { run?: TaskRunRecord };

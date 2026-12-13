@@ -1,5 +1,7 @@
 import 'dotenv/config';
-import express, { Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -42,6 +44,7 @@ type RunnerMode = 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhoo
 
 interface TaskRunRecord {
   taskId: string;
+  ownerId: string;
   agentId: string;
   agentName: string;
   taskTitle: string;
@@ -64,6 +67,7 @@ interface TaskRunRecord {
 
 interface QueuedRunJob {
   taskId: string;
+  ownerId: string;
   agent: {
     id: string;
     name: string;
@@ -80,6 +84,25 @@ interface QueuedRunJob {
   matchScore?: number;
   launchedInBrowser?: boolean;
   mode: RunnerMode;
+}
+
+export interface VerifiedUserToken {
+  uid: string;
+  email_verified?: boolean;
+}
+
+export type VerifyIdTokenFn = (idToken: string) => Promise<VerifiedUserToken>;
+
+interface AuthenticatedRequest extends Request {
+  uid?: string;
+}
+
+export interface CreateAppOptions {
+  verifyIdToken?: VerifyIdTokenFn;
+  runsFile?: string;
+  persistDebounceMs?: number;
+  store?: ReturnType<typeof createRunStore>;
+  enableVite?: boolean;
 }
 
 const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
@@ -108,7 +131,7 @@ for (const group of TERM_GROUPS) {
   for (const term of group) TERM_TO_GROUP.set(term, canonical);
 }
 
-const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
+const DEFAULT_RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
 const MAX_TASK_RUNS = 200;
 const PERSIST_DEBOUNCE_MS = 250;
 const TERMINAL_RUN_STATUSES = new Set<RunExecutionStatus>([
@@ -118,17 +141,94 @@ const TERMINAL_RUN_STATUSES = new Set<RunExecutionStatus>([
   'launched',
 ]);
 
-let runsFilePath = RUNS_FILE;
-let persistDebounceMs = PERSIST_DEBOUNCE_MS;
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let persistDirty = false;
-let persistInFlight: Promise<void> | null = null;
+let cachedFirebaseProjectId: string | undefined;
 
-const taskRuns = new Map<string, TaskRunRecord>();
-const activeControllers = new Map<string, AbortController>();
-const runningCountByAgent = new Map<string, number>();
-const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
-const sseClients = new Set<Response>();
+function getFirebaseProjectId(): string | undefined {
+  if (cachedFirebaseProjectId !== undefined) return cachedFirebaseProjectId;
+  const envProjectId =
+    process.env.FIREBASE_PROJECT_ID?.trim() ||
+    process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+    process.env.GCLOUD_PROJECT?.trim();
+  if (envProjectId) {
+    cachedFirebaseProjectId = envProjectId;
+    return cachedFirebaseProjectId;
+  }
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
+      if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+        cachedFirebaseProjectId = parsed.projectId.trim();
+        return cachedFirebaseProjectId;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not read firebase-applet-config.json:', err);
+  }
+  return undefined;
+}
+
+function getFirebaseAuth() {
+  const existingApps = getApps();
+  if (existingApps.length > 0) {
+    return getAuth(existingApps[0]);
+  }
+  const projectId = getFirebaseProjectId();
+  const app = initializeApp(projectId ? { projectId } : undefined);
+  return getAuth(app);
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedUserToken> {
+  const decoded = await getFirebaseAuth().verifyIdToken(idToken);
+  return {
+    uid: decoded.uid,
+    email_verified: decoded.email_verified,
+  };
+}
+
+function createRequireVerifiedAuth(verifyIdToken: VerifyIdTokenFn) {
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader !== 'string') {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    const token = match?.[1]?.trim();
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    try {
+      const decoded = await verifyIdToken(token);
+      const uid = typeof decoded?.uid === 'string' ? decoded.uid.trim() : '';
+      if (!uid || decoded.email_verified !== true) {
+        return res.status(401).json({ error: 'Verified authentication token required.' });
+      }
+      req.uid = uid;
+      return next();
+    } catch {
+      return res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    }
+  };
+}
+
+function runKey(ownerId: string, taskId: string): string {
+  return `${ownerId}:${taskId}`;
+}
+
+function agentKey(ownerId: string, agentId: string): string {
+  return `${ownerId}:${agentId}`;
+}
+
+function compareRunsByStartedAtDesc(a: TaskRunRecord, b: TaskRunRecord): number {
+  if (b.startedAt === a.startedAt) return 0;
+  return b.startedAt > a.startedAt ? 1 : -1;
+}
+
+function toRunSummary(run: TaskRunRecord): TaskRunRecord {
+  if (run.output === undefined) return run;
+  const { output: _omitted, ...summary } = run;
+  return summary;
+}
 
 function getConfiguredProviders() {
   return {
@@ -138,154 +238,6 @@ function getConfiguredProviders() {
     xai: Boolean(process.env.XAI_API_KEY?.trim()),
     ollama: Boolean(process.env.OLLAMA_URL?.trim()),
   };
-}
-
-function broadcastRunEvent(event: string, data: unknown) {
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const client of sseClients) {
-    try {
-      client.write(payload);
-    } catch {
-      sseClients.delete(client);
-    }
-  }
-}
-
-function compareRunsByStartedAtDesc(a: TaskRunRecord, b: TaskRunRecord): number {
-  if (b.startedAt === a.startedAt) return 0;
-  return b.startedAt > a.startedAt ? 1 : -1;
-}
-
-function getSortedRuns(): TaskRunRecord[] {
-  return [...taskRuns.values()].sort(compareRunsByStartedAtDesc);
-}
-
-function toRunSummary(run: TaskRunRecord): TaskRunRecord {
-  if (run.output === undefined) return run;
-  const { output: _omitted, ...summary } = run;
-  return summary;
-}
-
-function pruneTaskRuns(maxEntries = MAX_TASK_RUNS): void {
-  if (taskRuns.size <= maxEntries) return;
-
-  let overflow = taskRuns.size - maxEntries;
-  const terminalRuns: TaskRunRecord[] = [];
-  const activeRuns: TaskRunRecord[] = [];
-
-  for (const run of taskRuns.values()) {
-    if (TERMINAL_RUN_STATUSES.has(run.status)) {
-      terminalRuns.push(run);
-    } else {
-      activeRuns.push(run);
-    }
-  }
-
-  terminalRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
-  for (const run of terminalRuns) {
-    if (overflow <= 0) break;
-    taskRuns.delete(run.taskId);
-    overflow -= 1;
-  }
-
-  if (overflow > 0) {
-    activeRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
-    for (const run of activeRuns) {
-      if (overflow <= 0) break;
-      taskRuns.delete(run.taskId);
-      overflow -= 1;
-    }
-  }
-}
-
-function configureRunPersistence(options: { filePath?: string; debounceMs?: number }) {
-  if (options.filePath !== undefined) {
-    runsFilePath = options.filePath;
-  }
-  if (options.debounceMs !== undefined) {
-    persistDebounceMs = options.debounceMs;
-  }
-}
-
-function loadPersistedRuns() {
-  try {
-    if (!fs.existsSync(runsFilePath)) return;
-    const raw = fs.readFileSync(runsFilePath, 'utf8');
-    const parsed = JSON.parse(raw) as TaskRunRecord[];
-    if (Array.isArray(parsed)) {
-      for (const run of parsed.slice(0, MAX_TASK_RUNS)) {
-        if (run && typeof run.taskId === 'string') {
-          // If server restarted mid-run, mark as failed so it doesn't stay stuck forever
-          if (run.status === 'running' || run.status === 'queued') {
-            run.status = 'failed';
-            run.error = 'Server restarted before run completed.';
-          }
-          taskRuns.set(run.taskId, run);
-        }
-      }
-      pruneTaskRuns();
-    }
-  } catch (err) {
-    console.warn('Could not load persisted runs:', err);
-  }
-}
-
-async function flushPersistedRuns(): Promise<void> {
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-
-  if (persistInFlight) {
-    await persistInFlight;
-    if (!persistDirty) return;
-  }
-
-  if (!persistDirty) return;
-
-  persistInFlight = (async () => {
-    while (persistDirty) {
-      persistDirty = false;
-      if (persistTimer) {
-        clearTimeout(persistTimer);
-        persistTimer = null;
-      }
-      try {
-        const items = getSortedRuns().slice(0, MAX_TASK_RUNS);
-        const tmpFile = `${runsFilePath}.tmp`;
-        await fs.promises.writeFile(tmpFile, JSON.stringify(items), 'utf8');
-        await fs.promises.rename(tmpFile, runsFilePath);
-      } catch (err) {
-        console.warn('Could not persist runs:', err);
-      }
-    }
-  })();
-
-  try {
-    await persistInFlight;
-  } finally {
-    persistInFlight = null;
-  }
-}
-
-function persistRuns() {
-  persistDirty = true;
-  if (persistTimer || persistInFlight) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    void flushPersistedRuns();
-  }, persistDebounceMs);
-  persistTimer.unref?.();
-}
-
-function updateRun(run: TaskRunRecord, logMessage?: string) {
-  if (logMessage) {
-    run.logs.push({ at: new Date().toISOString(), message: logMessage });
-  }
-  taskRuns.set(run.taskId, run);
-  pruneTaskRuns();
-  persistRuns();
-  broadcastRunEvent('run_update', { run });
 }
 
 function isBlockedWebhookHost(host: string): boolean {
@@ -631,215 +583,456 @@ function buildLocalExecutionBrief(
   ].join('\n');
 }
 
-function drainAgentQueue(agentId: string, maxConcurrentTasks: number) {
-  const queue = pendingQueueByAgent.get(agentId);
-  if (!queue || queue.length === 0) return;
+function createRunStore(options: { runsFile?: string; persistDebounceMs?: number } = {}) {
+  let runsFilePath = options.runsFile ?? DEFAULT_RUNS_FILE;
+  let persistDebounceMs = options.persistDebounceMs ?? PERSIST_DEBOUNCE_MS;
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  let persistDirty = false;
+  let persistInFlight: Promise<void> | null = null;
 
-  let active = runningCountByAgent.get(agentId) ?? 0;
-  while (active < Math.max(1, maxConcurrentTasks) && queue.length > 0) {
-    const nextJob = queue.shift()!;
-    active += 1;
-    runningCountByAgent.set(agentId, active);
-    void executeQueuedJob(nextJob);
+  const taskRuns = new Map<string, TaskRunRecord>();
+  const activeControllers = new Map<string, AbortController>();
+  const runningCountByAgent = new Map<string, number>();
+  const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
+  const sseClients = new Map<string, Set<Response>>();
+
+  function addSseClient(ownerId: string, res: Response) {
+    let clients = sseClients.get(ownerId);
+    if (!clients) {
+      clients = new Set<Response>();
+      sseClients.set(ownerId, clients);
+    }
+    clients.add(res);
   }
-}
 
-async function executeQueuedJob(job: QueuedRunJob): Promise<TaskRunRecord | undefined> {
-  const run = taskRuns.get(job.taskId);
-  if (!run || run.status === 'cancelled') {
-    const active = Math.max(0, (runningCountByAgent.get(job.agent.id) ?? 1) - 1);
-    runningCountByAgent.set(job.agent.id, active);
-    drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
+  function removeSseClient(ownerId: string, res: Response) {
+    const clients = sseClients.get(ownerId);
+    if (!clients) return;
+    clients.delete(res);
+    if (clients.size === 0) {
+      sseClients.delete(ownerId);
+    }
+  }
+
+  function closeAllSseClients() {
+    for (const clients of sseClients.values()) {
+      for (const client of clients) {
+        try {
+          client.end();
+        } catch {
+          // Ignore already-closed SSE responses
+        }
+      }
+    }
+    sseClients.clear();
+  }
+
+  function broadcastRunEvent(ownerId: string, event: string, data: unknown) {
+    const clients = sseClients.get(ownerId);
+    if (!clients || clients.size === 0) return;
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of clients) {
+      try {
+        client.write(payload);
+      } catch {
+        removeSseClient(ownerId, client);
+      }
+    }
+  }
+
+  function getSortedRuns(): TaskRunRecord[] {
+    return [...taskRuns.values()].sort(compareRunsByStartedAtDesc);
+  }
+
+  function pruneTaskRuns(maxEntries = MAX_TASK_RUNS): void {
+    if (taskRuns.size <= maxEntries) return;
+
+    let overflow = taskRuns.size - maxEntries;
+    const terminalRuns: TaskRunRecord[] = [];
+    const activeRuns: TaskRunRecord[] = [];
+
+    for (const run of taskRuns.values()) {
+      if (TERMINAL_RUN_STATUSES.has(run.status)) {
+        terminalRuns.push(run);
+      } else {
+        activeRuns.push(run);
+      }
+    }
+
+    terminalRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
+    for (const run of terminalRuns) {
+      if (overflow <= 0) break;
+      taskRuns.delete(runKey(run.ownerId, run.taskId));
+      overflow -= 1;
+    }
+
+    if (overflow > 0) {
+      activeRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
+      for (const run of activeRuns) {
+        if (overflow <= 0) break;
+        taskRuns.delete(runKey(run.ownerId, run.taskId));
+        overflow -= 1;
+      }
+    }
+  }
+
+  function configureRunPersistence(persistOptions: { filePath?: string; debounceMs?: number }) {
+    if (persistOptions.filePath !== undefined) {
+      runsFilePath = persistOptions.filePath;
+    }
+    if (persistOptions.debounceMs !== undefined) {
+      persistDebounceMs = persistOptions.debounceMs;
+    }
+  }
+
+  function loadPersistedRuns() {
+    try {
+      if (!fs.existsSync(runsFilePath)) return;
+      const raw = fs.readFileSync(runsFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<TaskRunRecord>[];
+      if (Array.isArray(parsed)) {
+        for (const run of parsed.slice(0, MAX_TASK_RUNS)) {
+          const validTaskId = typeof run?.taskId === 'string' ? run.taskId.trim() : '';
+          const validOwnerId = typeof run?.ownerId === 'string' ? run.ownerId.trim() : '';
+          if (!validTaskId || !validOwnerId) {
+            continue;
+          }
+          const normalizedRun = {
+            ...(run as TaskRunRecord),
+            taskId: validTaskId,
+            ownerId: validOwnerId,
+          };
+          // If server restarted mid-run, mark as failed so it doesn't stay stuck forever
+          if (normalizedRun.status === 'running' || normalizedRun.status === 'queued') {
+            normalizedRun.status = 'failed';
+            normalizedRun.error = 'Server restarted before run completed.';
+          }
+          taskRuns.set(runKey(normalizedRun.ownerId, normalizedRun.taskId), normalizedRun);
+        }
+        pruneTaskRuns();
+      }
+    } catch (err) {
+      console.warn('Could not load persisted runs:', err);
+    }
+  }
+
+  async function flushPersistedRuns(): Promise<void> {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+
+    if (persistInFlight) {
+      await persistInFlight;
+      if (!persistDirty) return;
+    }
+
+    if (!persistDirty) return;
+
+    persistInFlight = (async () => {
+      while (persistDirty) {
+        persistDirty = false;
+        if (persistTimer) {
+          clearTimeout(persistTimer);
+          persistTimer = null;
+        }
+        try {
+          const items = getSortedRuns().slice(0, MAX_TASK_RUNS);
+          const tmpFile = `${runsFilePath}.tmp`;
+          await fs.promises.writeFile(tmpFile, JSON.stringify(items), 'utf8');
+          await fs.promises.rename(tmpFile, runsFilePath);
+        } catch (err) {
+          console.warn('Could not persist runs:', err);
+        }
+      }
+    })();
+
+    try {
+      await persistInFlight;
+    } finally {
+      persistInFlight = null;
+    }
+  }
+
+  function persistRuns() {
+    persistDirty = true;
+    if (persistTimer || persistInFlight) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      void flushPersistedRuns();
+    }, persistDebounceMs);
+    persistTimer.unref?.();
+  }
+
+  function updateRun(run: TaskRunRecord, logMessage?: string) {
+    if (logMessage) {
+      run.logs.push({ at: new Date().toISOString(), message: logMessage });
+    }
+    taskRuns.set(runKey(run.ownerId, run.taskId), run);
+    pruneTaskRuns();
+    persistRuns();
+    broadcastRunEvent(run.ownerId, 'run_update', { run });
+  }
+
+  function drainAgentQueue(ownerId: string, agentId: string, maxConcurrentTasks: number) {
+    const aKey = agentKey(ownerId, agentId);
+    const queue = pendingQueueByAgent.get(aKey);
+    if (!queue || queue.length === 0) return;
+
+    let active = runningCountByAgent.get(aKey) ?? 0;
+    while (active < Math.max(1, maxConcurrentTasks) && queue.length > 0) {
+      const nextJob = queue.shift()!;
+      active += 1;
+      runningCountByAgent.set(aKey, active);
+      void executeQueuedJob(nextJob);
+    }
+  }
+
+  async function executeQueuedJob(job: QueuedRunJob): Promise<TaskRunRecord | undefined> {
+    const rKey = runKey(job.ownerId, job.taskId);
+    const aKey = agentKey(job.ownerId, job.agent.id);
+    const run = taskRuns.get(rKey);
+    if (!run || run.ownerId !== job.ownerId || run.status === 'cancelled') {
+      const active = Math.max(0, (runningCountByAgent.get(aKey) ?? 1) - 1);
+      runningCountByAgent.set(aKey, active);
+      drainAgentQueue(job.ownerId, job.agent.id, job.agent.maxConcurrentTasks);
+      return run;
+    }
+
+    const controller = new AbortController();
+    activeControllers.set(rKey, controller);
+    const timeout = setTimeout(() => controller.abort(), 60000);
+
+    run.status = 'running';
+    updateRun(run, `Started execution on ${job.agent.name} (${job.mode} runner).`);
+
+    try {
+      if (job.mode === 'webhook') {
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(job.agent.endpointUrl);
+        } catch {
+          throw new Error('Invalid webhook URL format.');
+        }
+        if (parsedUrl.protocol !== 'https:') {
+          throw new Error('Webhook endpoints must use https://.');
+        }
+        if (isBlockedWebhookHost(parsedUrl.hostname)) {
+          throw new Error('Private network and localhost webhook targets are not permitted.');
+        }
+
+        updateRun(run, `Sending HTTPS POST to ${parsedUrl.hostname}...`);
+        const payload = {
+          event: 'switchboard.task.dispatched',
+          taskId: job.taskId,
+          agentName: job.agent.name,
+          task: {
+            title: job.taskTitle,
+            prompt: job.prompt,
+            priority: job.priority,
+            matchScore: typeof job.matchScore === 'number' ? job.matchScore : null,
+          },
+          text: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
+          content: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
+          sentAt: new Date().toISOString(),
+        };
+
+        const upstream = await fetchWithRetry(
+          parsedUrl.toString(),
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': 'Switchboard-Webhook/1.0',
+            },
+            body: JSON.stringify(payload),
+          },
+          controller.signal,
+          (attempt, status) => updateRun(run, `Webhook returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
+        );
+
+        const rawText = await upstream.text().catch(() => '');
+        if (!upstream.ok) {
+          throw new Error(
+            `Webhook returned HTTP ${upstream.status}${rawText ? `: ${rawText.slice(0, 240)}` : ''}`,
+          );
+        }
+
+        const completedAt = new Date().toISOString();
+        run.status = 'completed';
+        run.completedAt = completedAt;
+        run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+        run.output = rawText.trim()
+          ? rawText.slice(0, 8000)
+          : `Webhook accepted task (HTTP ${upstream.status}).`;
+        updateRun(run, `Webhook responded with HTTP ${upstream.status}.`);
+      } else if (
+        job.mode === 'gemini' ||
+        job.mode === 'openai' ||
+        job.mode === 'anthropic' ||
+        job.mode === 'xai' ||
+        job.mode === 'ollama'
+      ) {
+        updateRun(run, `Calling ${job.mode.toUpperCase()} provider for ${job.agent.name}...`);
+        const output = await executeProvider(
+          job.mode,
+          job.agent,
+          job.taskTitle,
+          job.prompt,
+          job.priority,
+          controller.signal,
+          (attempt, status) => updateRun(run, `Provider returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
+        );
+        const completedAt = new Date().toISOString();
+        run.status = 'completed';
+        run.completedAt = completedAt;
+        run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+        run.output = output.slice(0, 12000);
+        updateRun(run, `Completed in ${(run.durationMs / 1000).toFixed(1)}s.`);
+      } else if (job.mode === 'web_launch') {
+        run.status = 'launched';
+        run.output = `Task routed to ${job.agent.name} (${job.agent.endpointUrl}).\n\nPrompt:\n${job.prompt}\n\nTip: Set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OLLAMA_URL in .env for autonomous execution inside Switchboard.`;
+        updateRun(
+          run,
+          job.launchedInBrowser
+            ? `Opened ${job.agent.name} in a new tab with your prompt ready.`
+            : `Prepared web launch for ${job.agent.name}. Click "Open ${job.agent.name}" to continue.`,
+        );
+      } else {
+        updateRun(run, `Generating structured execution brief for ${job.agent.name}...`);
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 450);
+          controller.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('Run cancelled by user.'));
+          });
+        });
+        const completedAt = new Date().toISOString();
+        run.status = 'completed';
+        run.completedAt = completedAt;
+        run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+        run.output = buildLocalExecutionBrief(job.agent, job.taskTitle, job.prompt, job.priority);
+        updateRun(run, 'Execution brief ready.');
+      }
+    } catch (err) {
+      if ((run.status as RunExecutionStatus) !== 'cancelled') {
+        const failedAt = new Date().toISOString();
+        run.status = controller.signal.aborted ? 'cancelled' : 'failed';
+        run.completedAt = failedAt;
+        run.durationMs = new Date(failedAt).getTime() - new Date(run.startedAt).getTime();
+        run.error = controller.signal.aborted
+          ? 'Run cancelled.'
+          : err instanceof Error
+            ? err.message
+            : 'Agent execution failed.';
+        updateRun(run, run.status === 'cancelled' ? 'Run cancelled.' : `Error: ${run.error}`);
+      }
+    } finally {
+      clearTimeout(timeout);
+      activeControllers.delete(rKey);
+      const active = Math.max(0, (runningCountByAgent.get(aKey) ?? 1) - 1);
+      runningCountByAgent.set(aKey, active);
+      drainAgentQueue(job.ownerId, job.agent.id, job.agent.maxConcurrentTasks);
+    }
+
     return run;
   }
 
-  const controller = new AbortController();
-  activeControllers.set(job.taskId, controller);
-  const timeout = setTimeout(() => controller.abort(), 60000);
+  function enqueueTaskRun(
+    job: QueuedRunJob,
+    meta?: { pipelineId?: string; pipelineStep?: number; pipelineTotal?: number },
+  ): TaskRunRecord {
+    const startedAt = new Date().toISOString();
+    const rKey = runKey(job.ownerId, job.taskId);
+    const aKey = agentKey(job.ownerId, job.agent.id);
+    const active = runningCountByAgent.get(aKey) ?? 0;
+    const isQueued = active >= Math.max(1, job.agent.maxConcurrentTasks);
 
-  run.status = 'running';
-  updateRun(run, `Started execution on ${job.agent.name} (${job.mode} runner).`);
-
-  try {
-    if (job.mode === 'webhook') {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(job.agent.endpointUrl);
-      } catch {
-        throw new Error('Invalid webhook URL format.');
-      }
-      if (parsedUrl.protocol !== 'https:') {
-        throw new Error('Webhook endpoints must use https://.');
-      }
-      if (isBlockedWebhookHost(parsedUrl.hostname)) {
-        throw new Error('Private network and localhost webhook targets are not permitted.');
-      }
-
-      updateRun(run, `Sending HTTPS POST to ${parsedUrl.hostname}...`);
-      const payload = {
-        event: 'switchboard.task.dispatched',
-        taskId: job.taskId,
-        agentName: job.agent.name,
-        task: {
-          title: job.taskTitle,
-          prompt: job.prompt,
-          priority: job.priority,
-          matchScore: typeof job.matchScore === 'number' ? job.matchScore : null,
-        },
-        text: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
-        content: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
-        sentAt: new Date().toISOString(),
-      };
-
-      const upstream = await fetchWithRetry(
-        parsedUrl.toString(),
+    const run: TaskRunRecord = {
+      taskId: job.taskId,
+      ownerId: job.ownerId,
+      agentId: job.agent.id,
+      agentName: job.agent.name,
+      taskTitle: job.taskTitle,
+      prompt: job.prompt,
+      priority: job.priority,
+      connectionType: job.agent.connectionType,
+      endpointUrl: job.agent.endpointUrl,
+      status: isQueued ? 'queued' : 'running',
+      mode: job.mode,
+      startedAt,
+      pipelineId: meta?.pipelineId,
+      pipelineStep: meta?.pipelineStep,
+      pipelineTotal: meta?.pipelineTotal,
+      logs: [
         {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': 'Switchboard-Webhook/1.0',
-          },
-          body: JSON.stringify(payload),
+          at: startedAt,
+          message: isQueued
+            ? `Queued for ${job.agent.name} (${active}/${job.agent.maxConcurrentTasks} slots busy).`
+            : `Dispatched to ${job.agent.name} via ${job.mode} runner.`,
         },
-        controller.signal,
-        (attempt, status) => updateRun(run, `Webhook returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
-      );
+      ],
+    };
 
-      const rawText = await upstream.text().catch(() => '');
-      if (!upstream.ok) {
-        throw new Error(
-          `Webhook returned HTTP ${upstream.status}${rawText ? `: ${rawText.slice(0, 240)}` : ''}`,
-        );
-      }
+    taskRuns.set(rKey, run);
+    pruneTaskRuns();
+    persistRuns();
+    broadcastRunEvent(run.ownerId, 'run_update', { run });
 
-      const completedAt = new Date().toISOString();
-      run.status = 'completed';
-      run.completedAt = completedAt;
-      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
-      run.output = rawText.trim()
-        ? rawText.slice(0, 8000)
-        : `Webhook accepted task (HTTP ${upstream.status}).`;
-      updateRun(run, `Webhook responded with HTTP ${upstream.status}.`);
-    } else if (
-      job.mode === 'gemini' ||
-      job.mode === 'openai' ||
-      job.mode === 'anthropic' ||
-      job.mode === 'xai' ||
-      job.mode === 'ollama'
-    ) {
-      updateRun(run, `Calling ${job.mode.toUpperCase()} provider for ${job.agent.name}...`);
-      const output = await executeProvider(
-        job.mode,
-        job.agent,
-        job.taskTitle,
-        job.prompt,
-        job.priority,
-        controller.signal,
-        (attempt, status) => updateRun(run, `Provider returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
-      );
-      const completedAt = new Date().toISOString();
-      run.status = 'completed';
-      run.completedAt = completedAt;
-      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
-      run.output = output.slice(0, 12000);
-      updateRun(run, `Completed in ${(run.durationMs / 1000).toFixed(1)}s.`);
-    } else if (job.mode === 'web_launch') {
-      run.status = 'launched';
-      run.output = `Task routed to ${job.agent.name} (${job.agent.endpointUrl}).\n\nPrompt:\n${job.prompt}\n\nTip: Set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OLLAMA_URL in .env for autonomous execution inside Switchboard.`;
-      updateRun(
-        run,
-        job.launchedInBrowser
-          ? `Opened ${job.agent.name} in a new tab with your prompt ready.`
-          : `Prepared web launch for ${job.agent.name}. Click "Open ${job.agent.name}" to continue.`,
-      );
-    } else {
-      updateRun(run, `Generating structured execution brief for ${job.agent.name}...`);
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, 450);
-        controller.signal.addEventListener('abort', () => {
-          clearTimeout(timer);
-          reject(new Error('Run cancelled by user.'));
-        });
-      });
-      const completedAt = new Date().toISOString();
-      run.status = 'completed';
-      run.completedAt = completedAt;
-      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
-      run.output = buildLocalExecutionBrief(job.agent, job.taskTitle, job.prompt, job.priority);
-      updateRun(run, 'Execution brief ready.');
-    }
-  } catch (err) {
-    if ((run.status as RunExecutionStatus) !== 'cancelled') {
-      const failedAt = new Date().toISOString();
-      run.status = controller.signal.aborted ? 'cancelled' : 'failed';
-      run.completedAt = failedAt;
-      run.durationMs = new Date(failedAt).getTime() - new Date(run.startedAt).getTime();
-      run.error = controller.signal.aborted
-        ? 'Run cancelled.'
-        : err instanceof Error
-          ? err.message
-          : 'Agent execution failed.';
-      updateRun(run, run.status === 'cancelled' ? 'Run cancelled.' : `Error: ${run.error}`);
-    }
-  } finally {
-    clearTimeout(timeout);
-    activeControllers.delete(job.taskId);
-    const active = Math.max(0, (runningCountByAgent.get(job.agent.id) ?? 1) - 1);
-    runningCountByAgent.set(job.agent.id, active);
-    drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
+    const queue = pendingQueueByAgent.get(aKey) ?? [];
+    queue.push(job);
+    pendingQueueByAgent.set(aKey, queue);
+    drainAgentQueue(job.ownerId, job.agent.id, job.agent.maxConcurrentTasks);
+
+    return run;
   }
 
-  return run;
-}
+  function listRunsForOwner(ownerId: string): TaskRunRecord[] {
+    return [...taskRuns.values()]
+      .filter((run) => run.ownerId === ownerId)
+      .sort(compareRunsByStartedAtDesc);
+  }
 
-function enqueueTaskRun(
-  job: QueuedRunJob,
-  meta?: { pipelineId?: string; pipelineStep?: number; pipelineTotal?: number },
-): TaskRunRecord {
-  const startedAt = new Date().toISOString();
-  const active = runningCountByAgent.get(job.agent.id) ?? 0;
-  const isQueued = active >= Math.max(1, job.agent.maxConcurrentTasks);
+  function getRunForOwner(ownerId: string, taskId: string): TaskRunRecord | undefined {
+    const run = taskRuns.get(runKey(ownerId, taskId));
+    if (!run || run.ownerId !== ownerId) return undefined;
+    return run;
+  }
 
-  const run: TaskRunRecord = {
-    taskId: job.taskId,
-    agentId: job.agent.id,
-    agentName: job.agent.name,
-    taskTitle: job.taskTitle,
-    prompt: job.prompt,
-    priority: job.priority,
-    connectionType: job.agent.connectionType,
-    endpointUrl: job.agent.endpointUrl,
-    status: isQueued ? 'queued' : 'running',
-    mode: job.mode,
-    startedAt,
-    pipelineId: meta?.pipelineId,
-    pipelineStep: meta?.pipelineStep,
-    pipelineTotal: meta?.pipelineTotal,
-    logs: [
-      {
-        at: startedAt,
-        message: isQueued
-          ? `Queued for ${job.agent.name} (${active}/${job.agent.maxConcurrentTasks} slots busy).`
-          : `Dispatched to ${job.agent.name} via ${job.mode} runner.`,
-      },
-    ],
+  loadPersistedRuns();
+
+  return {
+    taskRuns,
+    activeControllers,
+    pendingQueueByAgent,
+    addSseClient,
+    removeSseClient,
+    closeAllSseClients,
+    broadcastRunEvent,
+    configureRunPersistence,
+    loadPersistedRuns,
+    flushPersistedRuns,
+    persistRuns,
+    pruneTaskRuns,
+    updateRun,
+    executeQueuedJob,
+    enqueueTaskRun,
+    listRunsForOwner,
+    getRunForOwner,
   };
-
-  taskRuns.set(job.taskId, run);
-  pruneTaskRuns();
-  persistRuns();
-  broadcastRunEvent('run_update', { run });
-
-  const queue = pendingQueueByAgent.get(job.agent.id) ?? [];
-  queue.push(job);
-  pendingQueueByAgent.set(job.agent.id, queue);
-  drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
-
-  return run;
 }
 
-function createApp() {
+export async function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  const verifyIdToken = options.verifyIdToken ?? verifyFirebaseIdToken;
+  const enableVite = options.enableVite ?? true;
+  const requireVerifiedAuth = createRequireVerifiedAuth(verifyIdToken);
+  const store =
+    options.store ??
+    createRunStore({
+      runsFile: options.runsFile ?? DEFAULT_RUNS_FILE,
+      persistDebounceMs: options.persistDebounceMs,
+    });
 
   app.use(express.json({ limit: '256kb' }));
 
@@ -1019,13 +1212,14 @@ function createApp() {
     }
   });
 
-  app.get('/api/runs/stream', (req, res) => {
+  app.get('/api/runs/stream', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
+    const ownerId = req.uid!;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const runs = getSortedRuns().map(toRunSummary);
+    const runs = store.listRunsForOwner(ownerId).map(toRunSummary);
     const providers = getConfiguredProviders();
     res.write(
       `event: snapshot\ndata: ${JSON.stringify({
@@ -1035,24 +1229,25 @@ function createApp() {
       })}\n\n`,
     );
 
-    sseClients.add(res);
+    store.addSseClient(ownerId, res);
     const heartbeat = setInterval(() => {
       try {
         res.write(': ping\n\n');
       } catch {
         clearInterval(heartbeat);
-        sseClients.delete(res);
+        store.removeSseClient(ownerId, res);
       }
     }, 20000);
 
     req.on('close', () => {
       clearInterval(heartbeat);
-      sseClients.delete(res);
+      store.removeSseClient(ownerId, res);
     });
   });
 
-  app.get('/api/runs', (_req, res) => {
-    const runs = getSortedRuns().map(toRunSummary);
+  app.get('/api/runs', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
+    const ownerId = req.uid!;
+    const runs = store.listRunsForOwner(ownerId).map(toRunSummary);
     const providers = getConfiguredProviders();
     res.json({
       runs,
@@ -1061,16 +1256,18 @@ function createApp() {
     });
   });
 
-  app.get('/api/runs/:taskId', (req, res) => {
-    const run = taskRuns.get(req.params.taskId);
+  app.get('/api/runs/:taskId', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
+    const ownerId = req.uid!;
+    const run = store.getRunForOwner(ownerId, req.params.taskId);
     if (!run) {
       return res.status(404).json({ error: 'Run not found.' });
     }
     return res.json({ run });
   });
 
-  app.post('/api/runs/:taskId/complete', (req, res) => {
-    const run = taskRuns.get(req.params.taskId);
+  app.post('/api/runs/:taskId/complete', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
+    const ownerId = req.uid!;
+    const run = store.getRunForOwner(ownerId, req.params.taskId);
     if (!run) {
       return res.status(404).json({ error: 'Run not found.' });
     }
@@ -1078,23 +1275,24 @@ function createApp() {
     run.status = 'completed';
     run.completedAt = now;
     run.durationMs = Math.max(0, new Date(now).getTime() - new Date(run.startedAt).getTime());
-    updateRun(run, 'Marked completed by user.');
+    store.updateRun(run, 'Marked completed by user.');
     return res.json({ run });
   });
 
-  app.post('/api/runs/:taskId/cancel', (req, res) => {
-    const run = taskRuns.get(req.params.taskId);
+  app.post('/api/runs/:taskId/cancel', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
+    const ownerId = req.uid!;
+    const run = store.getRunForOwner(ownerId, req.params.taskId);
     if (!run) {
       return res.status(404).json({ error: 'Run not found.' });
     }
-    const controller = activeControllers.get(req.params.taskId);
+    const controller = store.activeControllers.get(runKey(ownerId, req.params.taskId));
     if (controller) {
       controller.abort();
     }
     // Remove from pending queue if queued
-    const queue = pendingQueueByAgent.get(run.agentId);
+    const queue = store.pendingQueueByAgent.get(agentKey(ownerId, run.agentId));
     if (queue) {
-      const idx = queue.findIndex((j) => j.taskId === req.params.taskId);
+      const idx = queue.findIndex((j) => j.taskId === req.params.taskId && j.ownerId === ownerId);
       if (idx >= 0) queue.splice(idx, 1);
     }
     const now = new Date().toISOString();
@@ -1102,12 +1300,13 @@ function createApp() {
     run.completedAt = now;
     run.durationMs = Math.max(0, new Date(now).getTime() - new Date(run.startedAt).getTime());
     run.error = 'Cancelled by user.';
-    updateRun(run, 'Cancelled by user.');
+    store.updateRun(run, 'Cancelled by user.');
     return res.json({ run });
   });
 
-  app.post('/api/run-task', (req, res) => {
+  app.post('/api/run-task', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
     try {
+      const ownerId = req.uid!;
       const body = (req.body ?? {}) as {
         taskId?: string;
         taskTitle?: string;
@@ -1155,8 +1354,9 @@ function createApp() {
       };
 
       const mode = selectRunnerMode(agent);
-      const run = enqueueTaskRun({
+      const run = store.enqueueTaskRun({
         taskId,
+        ownerId,
         agent,
         taskTitle,
         prompt,
@@ -1174,8 +1374,9 @@ function createApp() {
     }
   });
 
-  app.post('/api/run-pipeline', (req, res) => {
+  app.post('/api/run-pipeline', requireVerifiedAuth, (req: AuthenticatedRequest, res) => {
     try {
+      const ownerId = req.uid!;
       const body = (req.body ?? {}) as {
         prompt?: string;
         priority?: string;
@@ -1206,12 +1407,20 @@ function createApp() {
 
       const pipelineId = `pipe_${Date.now()}`;
       const steps = body.steps.slice(0, 5);
+      for (const step of steps) {
+        const stepTaskId = String(step?.taskId || '').trim();
+        if (!stepTaskId || !step?.agent?.id || !step?.agent?.name) {
+          return res.status(400).json({ error: 'Each pipeline step requires taskId and agent details.' });
+        }
+      }
       res.status(202).json({ pipelineId, stepCount: steps.length });
 
       void (async () => {
         let previousOutput = '';
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i];
+          const stepTaskId = String(step.taskId).trim().slice(0, 128);
+          const stepTaskTitle = String(step.taskTitle || 'Pipeline Step').trim().slice(0, 160);
           const stepPrompt =
             i === 0
               ? prompt
@@ -1236,10 +1445,11 @@ function createApp() {
           const mode = selectRunnerMode(agent);
           const startedAt = new Date().toISOString();
           const run: TaskRunRecord = {
-            taskId: step.taskId,
+            taskId: stepTaskId,
+            ownerId,
             agentId: agent.id,
             agentName: agent.name,
-            taskTitle: step.taskTitle,
+            taskTitle: stepTaskTitle,
             prompt: stepPrompt.slice(0, 4000),
             priority,
             connectionType: agent.connectionType,
@@ -1252,15 +1462,16 @@ function createApp() {
             pipelineTotal: steps.length,
             logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${steps.length} started on ${agent.name}.` }],
           };
-          taskRuns.set(step.taskId, run);
-          pruneTaskRuns();
-          persistRuns();
-          broadcastRunEvent('run_update', { run });
+          store.taskRuns.set(runKey(ownerId, stepTaskId), run);
+          store.pruneTaskRuns();
+          store.persistRuns();
+          store.broadcastRunEvent(ownerId, 'run_update', { run });
 
-          const finished = await executeQueuedJob({
-            taskId: step.taskId,
+          const finished = await store.executeQueuedJob({
+            taskId: stepTaskId,
+            ownerId,
             agent,
-            taskTitle: step.taskTitle,
+            taskTitle: stepTaskTitle,
             prompt: stepPrompt,
             priority,
             mode,
@@ -1278,34 +1489,35 @@ function createApp() {
     }
   });
 
+  if (enableVite) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(__dirname, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        const indexFile = path.join(distPath, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Build output not found.');
+        }
+      });
+    }
+  }
+
   return app;
 }
 
 async function startServer() {
-  loadPersistedRuns();
-  const app = createApp();
   const port = Number(process.env.PORT) || 3000;
-
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      const indexFile = path.join(distPath, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found.');
-      }
-    });
-  }
-
+  const store = createRunStore();
+  const app = await createApp({ store });
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Switchboard server listening on http://0.0.0.0:${port}`);
   });
@@ -1314,15 +1526,8 @@ async function startServer() {
   const handleShutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    for (const client of sseClients) {
-      try {
-        client.end();
-      } catch {
-        // Ignore already-closed SSE responses
-      }
-    }
-    sseClients.clear();
-    void flushPersistedRuns().finally(() => {
+    store.closeAllSseClients();
+    void store.flushPersistedRuns().finally(() => {
       server.close(() => {
         process.exit(0);
       });
@@ -1348,14 +1553,8 @@ export {
   MAX_TASK_RUNS,
   PERSIST_DEBOUNCE_MS,
   compareRunsByStartedAtDesc,
-  configureRunPersistence,
-  createApp,
-  flushPersistedRuns,
-  loadPersistedRuns,
-  persistRuns,
-  pruneTaskRuns,
-  taskRuns,
+  createRunStore,
+  runKey,
   toRunSummary,
-  updateRun,
 };
 export type { RunExecutionStatus, RunnerMode, TaskRunRecord };
