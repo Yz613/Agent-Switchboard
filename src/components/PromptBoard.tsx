@@ -1,11 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
 
 interface PromptBoardProps {
   batches: PromptBatch[];
-  now: number;
   tokenEpoch: number;
   onApprove: (
     batchId: string,
@@ -61,7 +60,6 @@ export function PromptBoard(props: PromptBoardProps) {
 function SubtaskCard({
   batchId,
   subtask,
-  now,
   tokenEpoch,
   onApprove,
   onReconfirm,
@@ -75,9 +73,6 @@ function SubtaskCard({
   onRemoveToken,
 }: PromptBoardProps & { batchId: string; subtask: LiveSubtask }) {
   const label = statusLabel(subtask);
-  const elapsed = subtask.startedAt && subtask.status === 'running'
-    ? formatElapsed(now - subtask.startedAt)
-    : null;
   const savedToken = tokenEpoch >= 0 && hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
   const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
 
@@ -95,7 +90,9 @@ function SubtaskCard({
       </p>
       <p className="mt-1 text-xs text-slate-500">{subtask.rationale}</p>
       <p className="mt-2 text-xs text-slate-700">
-        {elapsed ? `${elapsed} · ` : ''}
+        {subtask.status === 'running' && subtask.startedAt ? (
+          <ElapsedTimer key={subtask.startedAt} startedAt={subtask.startedAt} />
+        ) : null}
         {subtask.lastStep}
       </p>
 
@@ -233,6 +230,19 @@ function SubtaskCard({
       <p className="mt-2 text-[11px] text-slate-400">Done when: {subtask.successCondition}</p>
     </div>
   );
+}
+
+function ElapsedTimer({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return <>{formatElapsed(now - startedAt)} · </>;
 }
 
 function ApprovalForm({

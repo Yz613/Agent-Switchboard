@@ -24,9 +24,20 @@ interface McpToolPayload {
   inputSchema?: { properties?: Record<string, { type?: string }> };
 }
 
+export function getNextMonitorDueAt(batches: PromptBatch[]): number | null {
+  let nextDueAt = Number.POSITIVE_INFINITY;
+  for (const batch of batches) {
+    for (const subtask of batch.subtasks) {
+      if (subtask.status !== 'monitoring' || !subtask.monitor?.lastCheckAt) continue;
+      const dueAt = subtask.monitor.lastCheckAt + subtask.monitor.intervalMs;
+      if (dueAt < nextDueAt) nextDueAt = dueAt;
+    }
+  }
+  return Number.isFinite(nextDueAt) ? nextDueAt : null;
+}
+
 export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null) {
   const [batches, setBatches] = useState<PromptBatch[]>([]);
-  const [now, setNow] = useState(() => Date.now());
   const [tokenEpoch, setTokenEpoch] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const batchesRef = useRef<PromptBatch[]>([]);
@@ -60,19 +71,35 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   }, [uid, hydrated, batches]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const stamp = Date.now();
-      setNow(stamp);
-      for (const batch of batchesRef.current) {
-        for (const subtask of batch.subtasks) {
-          if (subtask.status !== 'monitoring' || !subtask.monitor?.lastCheckAt) continue;
-          if (stamp - subtask.monitor.lastCheckAt < subtask.monitor.intervalMs) continue;
-          void runSubtask(batch.id, subtask.id);
+    let timer: number | undefined;
+
+    const scheduleNext = () => {
+      const nextDueAt = getNextMonitorDueAt(batchesRef.current);
+      if (nextDueAt === null) return;
+      const delay = Math.max(0, nextDueAt - Date.now());
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        const stamp = Date.now();
+        let triggered = false;
+        for (const batch of batchesRef.current) {
+          for (const subtask of batch.subtasks) {
+            if (subtask.status !== 'monitoring' || !subtask.monitor?.lastCheckAt) continue;
+            if (stamp - subtask.monitor.lastCheckAt < subtask.monitor.intervalMs) continue;
+            triggered = true;
+            void runSubtask(batch.id, subtask.id);
+          }
         }
-      }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+        if (!triggered) {
+          scheduleNext();
+        }
+      }, delay);
+    };
+
+    scheduleNext();
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [batches]);
 
   const commit = (next: PromptBatch[]) => {
     batchesRef.current = next;
@@ -339,7 +366,6 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
 
   return {
     batches,
-    now,
     tokenEpoch,
     start,
     saveToken,

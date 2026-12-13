@@ -140,12 +140,13 @@ export default function App() {
   }, []);
 
   const uid = user?.uid ?? null;
+  const rosterIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
 
   const runs = usePromptRuns(
     uid,
     uid
       ? {
-          rosterIds: new Set(agents.map((agent) => agent.id)),
+          rosterIds,
           onAssign: (subtask, priority) =>
             assignRoutedTask({
               uid,
@@ -777,7 +778,6 @@ export default function App() {
 
             <PromptBoard
               batches={runs.batches}
-              now={runs.now}
               tokenEpoch={runs.tokenEpoch}
               onApprove={runs.approve}
               onReconfirm={runs.reconfirm}

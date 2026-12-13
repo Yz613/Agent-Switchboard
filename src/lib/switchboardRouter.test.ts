@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STARTER_AGENTS } from './starterAgents';
 import { discoverMcpTools } from './mcpProxy';
+import {
+  clearMcpToken,
+  hasMcpToken,
+  mcpTokenKey,
+  readMcpToken,
+  resetMcpTokenCache,
+  saveMcpToken,
+} from './mcpTokens';
+import { getNextMonitorDueAt } from '../hooks/usePromptRuns';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
   applyMonitorItems,
@@ -285,4 +294,108 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('mcpTokens hydrates lazily once and serves subsequent reads from memory', () => {
+  const original = globalThis.sessionStorage;
+  const store = new Map<string, string>();
+  let getItemCalls = 0;
+  let setItemCalls = 0;
+  const key = mcpTokenKey('Fo', 'https://mcp.api.wajo.ai/fo');
+  store.set('switchboard.mcpTokens', JSON.stringify({ [key]: 'initial-secret' }));
+
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => {
+        getItemCalls += 1;
+        return store.get(k) ?? null;
+      },
+      setItem: (k: string, v: string) => {
+        setItemCalls += 1;
+        store.set(k, v);
+      },
+    },
+  });
+
+  try {
+    resetMcpTokenCache();
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(readMcpToken(key), 'initial-secret');
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(getItemCalls, 1);
+
+    saveMcpToken(key, '  updated-secret  ');
+    assert.equal(readMcpToken(key), 'updated-secret');
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(getItemCalls, 1);
+    assert.equal(setItemCalls, 1);
+    assert.equal(JSON.parse(store.get('switchboard.mcpTokens') || '{}')[key], 'updated-secret');
+
+    clearMcpToken(key);
+    assert.equal(hasMcpToken(key), false);
+    assert.equal(readMcpToken(key), null);
+    assert.equal(getItemCalls, 1);
+    assert.equal(setItemCalls, 2);
+    assert.equal(JSON.parse(store.get('switchboard.mcpTokens') || '{}')[key], undefined);
+  } finally {
+    resetMcpTokenCache();
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: original });
+  }
+});
+
+test('mcpTokens handles malformed or throwing sessionStorage without throwing', () => {
+  const original = globalThis.sessionStorage;
+  const key = mcpTokenKey('Fo', 'https://mcp.api.wajo.ai/fo');
+
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: () => '{not valid json',
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    },
+  });
+
+  try {
+    resetMcpTokenCache();
+    assert.equal(hasMcpToken(key), false);
+    assert.equal(readMcpToken(key), null);
+    saveMcpToken(key, 'in-memory-only');
+    assert.equal(hasMcpToken(key), true);
+    assert.equal(readMcpToken(key), 'in-memory-only');
+    clearMcpToken(key);
+    assert.equal(hasMcpToken(key), false);
+  } finally {
+    resetMcpTokenCache();
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: original });
+  }
+});
+
+test('getNextMonitorDueAt returns null when idle and earliest deadline across monitoring subtasks', () => {
+  const plan = buildPlan('Monitor news about AI', catalogAgents());
+  const idleBatch = createBatch(plan, 1_000, () => true);
+  assert.equal(getNextMonitorDueAt([idleBatch]), null);
+
+  const first = applyMonitorItems(idleBatch.subtasks[0], [{ id: '1', title: 'Item 1' }], 10_000);
+  const second = {
+    ...first,
+    id: 'monitor-2',
+    monitor: {
+      ...first.monitor!,
+      lastCheckAt: 12_000,
+      intervalMs: 60_000,
+    },
+  };
+  const batchA = { ...idleBatch, subtasks: [{ ...first, monitor: { ...first.monitor!, intervalMs: 15 * 60_000 } }] };
+  const batchB = { ...idleBatch, id: 'batch-2', subtasks: [second] };
+
+  assert.equal(getNextMonitorDueAt([batchA, batchB]), 12_000 + 60_000);
+
+  const shortenedA = {
+    ...batchA,
+    subtasks: [{ ...first, monitor: { ...first.monitor!, lastCheckAt: 10_000, intervalMs: 30_000 } }],
+  };
+  assert.equal(getNextMonitorDueAt([shortenedA, batchB]), 10_000 + 30_000);
 });
