@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
+import { createRunPersister } from './src/lib/runPersistence.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -120,11 +121,14 @@ const TERMINAL_RUN_STATUSES = new Set<RunExecutionStatus>([
 
 let runsFilePath = RUNS_FILE;
 let persistDebounceMs = PERSIST_DEBOUNCE_MS;
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let persistDirty = false;
-let persistInFlight: Promise<void> | null = null;
 
 const taskRuns = new Map<string, TaskRunRecord>();
+let runPersister = createRunPersister({
+  filePath: runsFilePath,
+  getRuns: () => taskRuns.values(),
+  debounceMs: persistDebounceMs,
+  maxRuns: MAX_TASK_RUNS,
+});
 const activeControllers = new Map<string, AbortController>();
 const runningCountByAgent = new Map<string, number>();
 const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
@@ -205,6 +209,13 @@ function configureRunPersistence(options: { filePath?: string; debounceMs?: numb
   if (options.debounceMs !== undefined) {
     persistDebounceMs = options.debounceMs;
   }
+  runPersister.dispose();
+  runPersister = createRunPersister({
+    filePath: runsFilePath,
+    getRuns: () => taskRuns.values(),
+    debounceMs: persistDebounceMs,
+    maxRuns: MAX_TASK_RUNS,
+  });
 }
 
 function loadPersistedRuns() {
@@ -231,51 +242,11 @@ function loadPersistedRuns() {
 }
 
 async function flushPersistedRuns(): Promise<void> {
-  if (persistTimer) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-
-  if (persistInFlight) {
-    await persistInFlight;
-    if (!persistDirty) return;
-  }
-
-  if (!persistDirty) return;
-
-  persistInFlight = (async () => {
-    while (persistDirty) {
-      persistDirty = false;
-      if (persistTimer) {
-        clearTimeout(persistTimer);
-        persistTimer = null;
-      }
-      try {
-        const items = getSortedRuns().slice(0, MAX_TASK_RUNS);
-        const tmpFile = `${runsFilePath}.tmp`;
-        await fs.promises.writeFile(tmpFile, JSON.stringify(items), 'utf8');
-        await fs.promises.rename(tmpFile, runsFilePath);
-      } catch (err) {
-        console.warn('Could not persist runs:', err);
-      }
-    }
-  })();
-
-  try {
-    await persistInFlight;
-  } finally {
-    persistInFlight = null;
-  }
+  await runPersister.flush();
 }
 
 function persistRuns() {
-  persistDirty = true;
-  if (persistTimer || persistInFlight) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    void flushPersistedRuns();
-  }, persistDebounceMs);
-  persistTimer.unref?.();
+  runPersister.schedule();
 }
 
 function updateRun(run: TaskRunRecord, logMessage?: string) {
@@ -1311,27 +1282,35 @@ async function startServer() {
   });
 
   let shuttingDown = false;
-  const handleShutdown = () => {
+  const handleShutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    for (const client of sseClients) {
-      try {
-        client.end();
-      } catch {
-        // Ignore already-closed SSE responses
+    console.log(`Received ${signal}, flushing persisted runs before shutdown...`);
+    try {
+      await flushPersistedRuns();
+    } finally {
+      runPersister.dispose();
+      for (const client of sseClients) {
+        try {
+          client.end();
+        } catch {
+          // Ignore already-closed SSE connections
+        }
       }
-    }
-    sseClients.clear();
-    void flushPersistedRuns().finally(() => {
+      sseClients.clear();
       server.close(() => {
         process.exit(0);
       });
-      setTimeout(() => process.exit(0), 1000).unref();
-    });
+      setTimeout(() => process.exit(0), 3000).unref();
+    }
   };
 
-  process.on('SIGINT', handleShutdown);
-  process.on('SIGTERM', handleShutdown);
+  process.once('SIGINT', () => {
+    void handleShutdown('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
+  });
 }
 
 const isDirectRun =
