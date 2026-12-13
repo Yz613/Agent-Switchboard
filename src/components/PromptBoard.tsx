@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
 
@@ -289,7 +290,7 @@ function ApprovalForm({
           </label>
         </>
       )}
-      {approval.notice && <p className="text-xs text-red-700">{approval.notice}</p>}
+      <InlineFeedback variant="error" layout="text" message={approval.notice} />
       <div className="flex flex-wrap gap-2">
         <button type="submit" className="h-8 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer">
           Approve

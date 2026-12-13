@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, ExternalLink, Link2, Plus, Send, Zap } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import {
   ConnectorPreset,
   ONE_CLICK_CONNECTORS,
@@ -444,19 +445,17 @@ export function QuickConnectView({
             </div>
           </div>
 
-          {customFeedback && (
-            <div
-              role="status"
-              className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
-                customFeedback.type === 'success'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-red-200 bg-red-50 text-red-800'
-              }`}
-            >
-              {customFeedback.type === 'success' && <Check className="w-3.5 h-3.5 shrink-0" />}
-              <span>{customFeedback.text}</span>
-            </div>
-          )}
+          <InlineFeedback
+            variant="error"
+            layout="banner"
+            message={customFeedback?.type === 'error' ? customFeedback.text : null}
+          />
+          <InlineFeedback
+            variant="status"
+            layout="banner"
+            message={customFeedback?.type === 'success' ? customFeedback.text : null}
+            icon={<Check className="w-3.5 h-3.5 shrink-0" />}
+          />
 
           <div className="flex flex-wrap items-center justify-end gap-2.5">
             {customMode === 'webhook' && (

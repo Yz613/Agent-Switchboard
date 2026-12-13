@@ -1,4 +1,6 @@
 import { ArrowRight, Layers, Search, ShieldCheck } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
+import { SkipLink } from './SkipLink';
 
 interface SignInScreenProps {
   onSignIn: () => Promise<void>;
@@ -9,6 +11,7 @@ interface SignInScreenProps {
 export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenProps) {
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
+      <SkipLink />
       <header className="w-full max-w-6xl mx-auto px-6 py-6 flex items-center justify-between">
         <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
           Switchboard
@@ -23,7 +26,11 @@ export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenPro
         </button>
       </header>
 
-      <main className="w-full max-w-6xl mx-auto px-6 py-12 lg:py-20">
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="w-full max-w-6xl mx-auto px-6 py-12 lg:py-20 focus:outline-none"
+      >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
           <div className="lg:col-span-7">
             <p className="text-xs font-medium text-blue-700 tracking-wide">
@@ -53,14 +60,12 @@ export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenPro
               </span>
             </div>
 
-            {authError && (
-              <div
-                role="alert"
-                className="mt-5 p-3.5 rounded-lg border border-red-200 bg-red-50 text-sm text-red-800 max-w-xl"
-              >
-                {authError}
-              </div>
-            )}
+            <InlineFeedback
+              variant="error"
+              layout="banner"
+              message={authError}
+              className="mt-5 p-3.5 text-sm max-w-xl"
+            />
 
             <div className="mt-12 pt-8 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-6 max-w-2xl">
               <div>
