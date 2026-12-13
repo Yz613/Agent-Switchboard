@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { parsePublicHttpsUrl, redactSecrets } from './publicUrl.ts';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { Agent, fetch as undiciFetch } from 'undici';
+import {
+  PRIVATE_NETWORK_ERROR,
+  isNonPublicIp,
+  parsePublicHttpsUrl,
+  redactSecrets,
+} from './publicUrl.ts';
 
 export interface McpTool {
   name: string;
@@ -18,6 +26,13 @@ export interface McpCacheConfig {
 
 type FetchImpl = typeof fetch;
 
+export interface LookupAddress {
+  address: string;
+  family: number;
+}
+
+export type LookupImpl = (hostname: string) => Promise<LookupAddress[]>;
+
 interface RpcOk {
   ok: true;
   payload: unknown;
@@ -29,6 +44,7 @@ interface RpcFail {
   error: string;
   sessionId: string | null;
   status?: number;
+  fatal?: boolean;
 }
 
 interface McpCacheEntry {
@@ -42,6 +58,8 @@ const PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
 const DEFAULT_MAX_CACHE_ENTRIES = 200;
 const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_TOOLS_TTL_MS = 5 * 60 * 1000;
+
+const defaultLookup: LookupImpl = (hostname) => dnsLookup(hostname, { all: true });
 
 let cacheConfig: Required<McpCacheConfig> = {
   maxEntries: DEFAULT_MAX_CACHE_ENTRIES,
@@ -123,6 +141,7 @@ function evictSession(key: string): void {
 
 function isSessionRejection(result: RpcOk | RpcFail, token: string | undefined): boolean {
   if (!result.ok) {
+    if (result.fatal) return false;
     return result.status === 400 || result.status === 401 || result.status === 404;
   }
   const rpcErr = rpcErrorMessage(result.payload, token);
@@ -132,7 +151,8 @@ function isSessionRejection(result: RpcOk | RpcFail, token: string | undefined):
 
 async function ensureSession(params: {
   cacheKey: string;
-  fetchImpl: FetchImpl;
+  fetchImpl?: FetchImpl;
+  lookupImpl?: LookupImpl;
   url: URL;
   token: string | undefined;
   forceNew?: boolean;
@@ -147,17 +167,25 @@ async function ensureSession(params: {
 
   let lastError = 'The MCP server did not accept the connection.';
   for (const protocolVersion of PROTOCOL_VERSIONS) {
-    const init = await rpc(params.fetchImpl, params.url, params.token, null, {
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion,
-        capabilities: {},
-        clientInfo: { name: 'switchboard', version: '1.0.0' },
+    const init = await rpc(
+      params.fetchImpl,
+      params.lookupImpl,
+      params.url,
+      params.token,
+      null,
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion,
+          capabilities: {},
+          clientInfo: { name: 'switchboard', version: '1.0.0' },
+        },
       },
-    });
+    );
     if (!init.ok) {
+      if (init.fatal) return { ok: false, error: init.error };
       lastError = init.error;
       continue;
     }
@@ -167,10 +195,17 @@ async function ensureSession(params: {
       continue;
     }
 
-    const initialized = await rpc(params.fetchImpl, params.url, params.token, init.sessionId, {
-      jsonrpc: '2.0',
-      method: 'notifications/initialized',
-    });
+    const initialized = await rpc(
+      params.fetchImpl,
+      params.lookupImpl,
+      params.url,
+      params.token,
+      init.sessionId,
+      {
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+      },
+    );
     const sessionId = initialized.sessionId ?? init.sessionId;
     saveSession(params.cacheKey, sessionId);
     return { ok: true, sessionId, reused: false };
@@ -184,10 +219,10 @@ export async function discoverMcpTools(params: {
   token?: string;
   forceRefresh?: boolean;
   fetchImpl?: FetchImpl;
+  lookupImpl?: LookupImpl;
 }): Promise<{ ok: true; tools: McpTool[] } | { ok: false; error: string }> {
   const checked = parsePublicHttpsUrl(params.endpointUrl);
   if (!checked.ok) return checked;
-  const fetchImpl = params.fetchImpl ?? fetch;
   const token = params.token?.trim() || undefined;
   const cacheKey = buildCacheKey(checked.url, token);
 
@@ -200,13 +235,14 @@ export async function discoverMcpTools(params: {
 
   let session = await ensureSession({
     cacheKey,
-    fetchImpl,
+    fetchImpl: params.fetchImpl,
+    lookupImpl: params.lookupImpl,
     url: checked.url,
     token,
   });
   if (!session.ok) return { ok: false, error: session.error };
 
-  let listed = await rpc(fetchImpl, checked.url, token, session.sessionId, {
+  let listed = await rpc(params.fetchImpl, params.lookupImpl, checked.url, token, session.sessionId, {
     jsonrpc: '2.0',
     id: 2,
     method: 'tools/list',
@@ -217,13 +253,14 @@ export async function discoverMcpTools(params: {
     evictSession(cacheKey);
     session = await ensureSession({
       cacheKey,
-      fetchImpl,
+      fetchImpl: params.fetchImpl,
+      lookupImpl: params.lookupImpl,
       url: checked.url,
       token,
       forceNew: true,
     });
     if (!session.ok) return { ok: false, error: session.error };
-    listed = await rpc(fetchImpl, checked.url, token, session.sessionId, {
+    listed = await rpc(params.fetchImpl, params.lookupImpl, checked.url, token, session.sessionId, {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/list',
@@ -246,6 +283,7 @@ export async function callMcpTool(params: {
   toolName: string;
   arguments: Record<string, unknown>;
   fetchImpl?: FetchImpl;
+  lookupImpl?: LookupImpl;
 }): Promise<
   { ok: true; text: string; links: string[]; isError: boolean } | { ok: false; error: string }
 > {
@@ -254,19 +292,19 @@ export async function callMcpTool(params: {
   const toolName = params.toolName.trim().slice(0, 120);
   if (!toolName) return { ok: false, error: 'Choose a tool before calling the server.' };
 
-  const fetchImpl = params.fetchImpl ?? fetch;
   const token = params.token?.trim() || undefined;
   const cacheKey = buildCacheKey(checked.url, token);
 
   let session = await ensureSession({
     cacheKey,
-    fetchImpl,
+    fetchImpl: params.fetchImpl,
+    lookupImpl: params.lookupImpl,
     url: checked.url,
     token,
   });
   if (!session.ok) return { ok: false, error: session.error };
 
-  let called = await rpc(fetchImpl, checked.url, token, session.sessionId, {
+  let called = await rpc(params.fetchImpl, params.lookupImpl, checked.url, token, session.sessionId, {
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
@@ -280,13 +318,14 @@ export async function callMcpTool(params: {
     evictSession(cacheKey);
     session = await ensureSession({
       cacheKey,
-      fetchImpl,
+      fetchImpl: params.fetchImpl,
+      lookupImpl: params.lookupImpl,
       url: checked.url,
       token,
       forceNew: true,
     });
     if (!session.ok) return { ok: false, error: session.error };
-    called = await rpc(fetchImpl, checked.url, token, session.sessionId, {
+    called = await rpc(params.fetchImpl, params.lookupImpl, checked.url, token, session.sessionId, {
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
@@ -307,7 +346,7 @@ export async function callMcpTool(params: {
 
   const result = unwrapResult(called.payload);
   const isError = Boolean(result && typeof result === 'object' && (result as { isError?: boolean }).isError);
-  const text = redactResultText(textFromResult(result), token);
+  const text = redactSecrets(textFromResult(result), token, 12000);
   return { ok: true, text, links: extractUrls(text).slice(0, 20), isError };
 }
 
@@ -321,8 +360,57 @@ export function extractUrls(text: string): string[] {
   return unique;
 }
 
+async function resolvePublicAddresses(
+  url: URL,
+  lookupImpl: LookupImpl,
+): Promise<{ ok: true; addresses: LookupAddress[] } | { ok: false; error: string; fatal: boolean }> {
+  const host = url.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  const literalFamily = isIP(host);
+  if (literalFamily === 4 || literalFamily === 6) {
+    if (isNonPublicIp(host)) {
+      return { ok: false, error: PRIVATE_NETWORK_ERROR, fatal: true };
+    }
+    return { ok: true, addresses: [{ address: host, family: literalFamily }] };
+  }
+
+  const resolved = await lookupImpl(host);
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    return { ok: false, error: 'Could not resolve the MCP server hostname.', fatal: false };
+  }
+
+  for (const entry of resolved) {
+    if (!entry?.address || isIP(entry.address) === 0 || isNonPublicIp(entry.address)) {
+      return { ok: false, error: PRIVATE_NETWORK_ERROR, fatal: true };
+    }
+  }
+
+  return { ok: true, addresses: resolved };
+}
+
+function createPinnedAgent(addresses: LookupAddress[]): Agent {
+  return new Agent({
+    connect: {
+      lookup: (_hostname, options, callback) => {
+        const opts = typeof options === 'object' && options !== null ? options : {};
+        const family = typeof opts.family === 'number' ? opts.family : 0;
+        if (opts.all) {
+          const matching = family ? addresses.filter((entry) => entry.family === family) : addresses;
+          callback(null, matching.length > 0 ? matching : addresses);
+          return;
+        }
+        const chosen = (family ? addresses.find((entry) => entry.family === family) : undefined) ?? addresses[0];
+        callback(null, chosen.address, chosen.family);
+      },
+    },
+  });
+}
+
 async function rpc(
-  fetchImpl: FetchImpl,
+  fetchImpl: FetchImpl | undefined,
+  lookupImpl: LookupImpl | undefined,
   url: URL,
   token: string | undefined,
   sessionId: string | null,
@@ -336,14 +424,42 @@ async function rpc(
   if (token) headers.Authorization = `Bearer ${token}`;
   if (sessionId) headers['mcp-session-id'] = sessionId;
 
+  let agent: Agent | null = null;
   try {
-    const response = await fetchImpl(url.toString(), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(message),
-      redirect: 'error',
-      signal: AbortSignal.timeout(25000),
-    });
+    let resolvedAddresses: LookupAddress[] | null = null;
+    if (!fetchImpl || lookupImpl) {
+      const checked = await resolvePublicAddresses(url, lookupImpl ?? defaultLookup);
+      if (!checked.ok) {
+        return {
+          ok: false,
+          error: checked.error,
+          sessionId,
+          fatal: checked.fatal,
+        };
+      }
+      resolvedAddresses = checked.addresses;
+    }
+
+    let response: { ok: boolean; status: number; headers: { get(name: string): string | null }; text(): Promise<string> };
+    if (fetchImpl) {
+      response = await fetchImpl(url.toString(), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(message),
+        redirect: 'error',
+        signal: AbortSignal.timeout(25000),
+      });
+    } else {
+      agent = createPinnedAgent(resolvedAddresses!);
+      response = await undiciFetch(url.toString(), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(message),
+        redirect: 'error',
+        signal: AbortSignal.timeout(25000),
+        dispatcher: agent,
+      });
+    }
     const nextSession = response.headers.get('mcp-session-id') || sessionId;
     const body = await response.text();
     if (!response.ok) {
@@ -368,6 +484,10 @@ async function rpc(
       error: redactSecrets(`Could not reach the MCP server: ${detail}`, token),
       sessionId,
     };
+  } finally {
+    if (agent) {
+      await agent.close();
+    }
   }
 }
 
@@ -404,14 +524,6 @@ function rpcErrorMessage(payload: unknown, token?: string): string | null {
   if (typeof error === 'string') return redactSecrets(error, token);
   if (error && typeof error.message === 'string') return redactSecrets(error.message, token);
   return 'The MCP server returned an error.';
-}
-
-function redactResultText(text: string, secret?: string): string {
-  let out = text;
-  if (secret && secret.length > 0) {
-    out = out.split(secret).join('[token]');
-  }
-  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, 12000);
 }
 
 function readTools(payload: unknown): McpTool[] {

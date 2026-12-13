@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { McpTool } from '../lib/mcpProxy';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
+import { createMonitorSchedule } from '../lib/monitorScheduler';
 import { buildToolArguments, extractFeedItems, pickTool, type RoutePlan } from '../lib/switchboardRouter';
 import {
   applyMonitorItems,
   attemptSpendApproval,
   createBatch,
+  guardMcpSubtaskForRoster,
   reconfirmSpend,
   resettleBatch,
   type LiveSubtask,
@@ -34,7 +36,6 @@ const CLIENT_TOOLS_TTL_MS = 5 * 60 * 1000;
 
 export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null) {
   const [batches, setBatches] = useState<PromptBatch[]>([]);
-  const [now, setNow] = useState(() => Date.now());
   const [tokenEpoch, setTokenEpoch] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const batchesRef = useRef<PromptBatch[]>([]);
@@ -42,8 +43,11 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   const toolCacheRef = useRef(new Map<string, ClientToolCacheEntry>());
   const mirrorRef = useRef(mirror);
   mirrorRef.current = mirror;
+  const uidRef = useRef(uid);
+  uidRef.current = uid;
 
   useEffect(() => {
+    toolCacheRef.current.clear();
     if (!uid) {
       batchesRef.current = [];
       setBatches([]);
@@ -69,19 +73,13 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   }, [uid, hydrated, batches]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const stamp = Date.now();
-      setNow(stamp);
-      for (const batch of batchesRef.current) {
-        for (const subtask of batch.subtasks) {
-          if (subtask.status !== 'monitoring' || !subtask.monitor?.lastCheckAt) continue;
-          if (stamp - subtask.monitor.lastCheckAt < subtask.monitor.intervalMs) continue;
-          void runSubtask(batch.id, subtask.id);
-        }
-      }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+    return createMonitorSchedule({
+      getBatches: () => batchesRef.current,
+      onDue: (batchId, subtaskId) => {
+        void runSubtask(batchId, subtaskId);
+      },
+    });
+  }, [batches]);
 
   const commit = (next: PromptBatch[]) => {
     batchesRef.current = next;
@@ -92,7 +90,11 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     commit(batchesRef.current.map((item) => (item.id === batchId ? batch : item)));
   };
 
-  const tokenFor = (subtask: LiveSubtask) => hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
+  const tokenFor = (subtask: LiveSubtask) => {
+    const activeUid = uidRef.current;
+    if (!activeUid) return false;
+    return hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl, activeUid));
+  };
 
   const refreshBatch = (batchId: string) => {
     const current = batchesRef.current.find((batch) => batch.id === batchId);
@@ -101,8 +103,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   };
 
   const start = (plan: RoutePlan) => {
+    const activeUid = uidRef.current;
     const batch = createBatch(plan, Date.now(), (agentName, endpointUrl) =>
-      hasMcpToken(mcpTokenKey(agentName, endpointUrl)),
+      activeUid ? hasMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid)) : false,
     );
     commit([batch, ...batchesRef.current].slice(0, 15));
     void pump(batch.id);
@@ -115,7 +118,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   };
 
   const saveToken = (agentName: string, endpointUrl: string, token: string) => {
-    const key = mcpTokenKey(agentName, endpointUrl);
+    const activeUid = uidRef.current;
+    if (!activeUid) return;
+    const key = mcpTokenKey(agentName, endpointUrl, activeUid);
     if (token.trim()) saveMcpToken(key, token);
     clearClientTools(endpointUrl);
     setTokenEpoch((value) => value + 1);
@@ -124,7 +129,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   };
 
   const removeToken = (agentName: string, endpointUrl: string) => {
-    clearMcpToken(mcpTokenKey(agentName, endpointUrl));
+    const activeUid = uidRef.current;
+    if (!activeUid) return;
+    clearMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid));
     clearClientTools(endpointUrl);
     setTokenEpoch((value) => value + 1);
     commit(batchesRef.current.map((batch) => resettleBatch(batch, tokenFor)));
@@ -213,6 +220,12 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     const initial = findSubtask(batchId, subtaskId);
     if (!initial || initial.mode !== 'mcp' || inFlight.current.has(subtaskId)) return;
     if (initial.status !== 'queued' && initial.status !== 'monitoring') return;
+    const guard = guardMcpSubtaskForRoster(initial, mirrorRef.current?.rosterIds);
+    if (!guard.allowed) {
+      writeSubtask(batchId, guard.blockedSubtask);
+      refreshBatch(batchId);
+      return;
+    }
     inFlight.current.add(subtaskId);
     const startedAt = initial.startedAt ?? Date.now();
     writeSubtask(batchId, {
@@ -226,7 +239,10 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     try {
       await mirrorStart(batchId, subtaskId);
       const latest = findSubtask(batchId, subtaskId) || initial;
-      const token = readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl)) || undefined;
+      const activeUid = uidRef.current;
+      const token = activeUid
+        ? readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl, activeUid)) || undefined
+        : undefined;
       const cacheKey = clientToolCacheKey(latest.endpointUrl, Boolean(token));
       const cached = toolCacheRef.current.get(cacheKey);
       let tools: McpTool[];
@@ -333,7 +349,16 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   async function discover(batchId: string, subtaskId: string) {
     const subtask = findSubtask(batchId, subtaskId);
     if (!subtask) return;
-    const token = readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl)) || undefined;
+    const guard = guardMcpSubtaskForRoster(subtask, mirrorRef.current?.rosterIds);
+    if (!guard.allowed) {
+      writeSubtask(batchId, guard.blockedSubtask);
+      refreshBatch(batchId);
+      return;
+    }
+    const activeUid = uidRef.current;
+    const token = activeUid
+      ? readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl, activeUid)) || undefined
+      : undefined;
     writeSubtask(batchId, { ...subtask, lastStep: 'Discovering tools.' });
     const discovered = await postMcp('/api/mcp/discover', {
       endpointUrl: subtask.endpointUrl,
@@ -402,7 +427,6 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
 
   return {
     batches,
-    now,
     tokenEpoch,
     start,
     saveToken,
@@ -418,7 +442,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     checkNow: runSubtask,
     hasToken: (agentName: string, endpointUrl: string) => {
       void tokenEpoch;
-      return hasMcpToken(mcpTokenKey(agentName, endpointUrl));
+      const activeUid = uidRef.current;
+      if (!activeUid) return false;
+      return hasMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid));
     },
   };
 }
