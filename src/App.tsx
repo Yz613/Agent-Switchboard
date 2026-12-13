@@ -58,6 +58,7 @@ import {
   updateTaskStatus,
 } from './lib/firestoreService';
 import { usePromptRuns } from './hooks/usePromptRuns';
+import { clearAllMcpTokens } from './lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
 import {
   AgentConnectionType,
@@ -126,6 +127,7 @@ export default function App() {
       setUser(firebaseUser);
       setAuthReady(true);
       if (!firebaseUser) {
+        clearAllMcpTokens();
         setProfileReady(false);
         setAgents([]);
         setTasks([]);
@@ -344,6 +346,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    clearAllMcpTokens();
     await signOut(auth);
   };
 
@@ -743,6 +746,7 @@ export default function App() {
         {section === 'dashboard' && selectedAgent && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading agent...</div>}>
             <AgentDetailView
+              uid={user.uid}
               agent={selectedAgent}
               allAgents={agents}
               tasks={tasks}
@@ -788,6 +792,7 @@ export default function App() {
               onCheckNow={(batchId, subtaskId) => void runs.checkNow(batchId, subtaskId)}
               onInterval={runs.setMonitorInterval}
               onDismiss={runs.dismissBatch}
+              hasToken={runs.hasToken}
               onSaveToken={runs.saveToken}
               onRemoveToken={runs.removeToken}
             />
