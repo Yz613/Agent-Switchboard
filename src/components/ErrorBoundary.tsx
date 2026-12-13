@@ -39,7 +39,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       }
 
       return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <main
+          id="main-content"
+          className="min-h-screen bg-slate-50 flex items-center justify-center p-6"
+        >
           <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-8">
             <h1 className="text-xl font-semibold text-slate-900">Something went wrong</h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">{friendlyMessage}</p>
@@ -53,7 +56,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               </button>
             </div>
           </div>
-        </div>
+        </main>
       );
     }
 

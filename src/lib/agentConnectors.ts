@@ -510,10 +510,121 @@ export function parseMcpConfigSnippet(
   }
 }
 
-export function findMatchingAgentForPreset(
+export type RecommendationSubtaskKind =
+  | 'jobs'
+  | 'news'
+  | 'purchase'
+  | 'message'
+  | 'writing'
+  | 'general';
+
+export interface PresetRecommendation {
+  preset: ConnectorPreset;
+  score: number;
+  matchedCapabilities: string[];
+  protocolLabel: 'MCP' | 'Launch link';
+  host: string;
+  reason: string;
+}
+
+type RecommendationDomain =
+  | 'jobs'
+  | 'news'
+  | 'purchase'
+  | 'errand'
+  | 'writing'
+  | 'research'
+  | 'general';
+
+interface PresetRoutingProfile {
+  domains: RecommendationDomain[];
+  secondaryKinds?: RecommendationSubtaskKind[];
+  preference?: Partial<Record<RecommendationSubtaskKind, number>>;
+}
+
+const PRESET_ROUTING_PROFILES: Record<string, PresetRoutingProfile> = {
+  fo: {
+    domains: ['purchase', 'errand'],
+    preference: { purchase: 30, message: 30 },
+  },
+  himalayas: {
+    domains: ['jobs'],
+    preference: { jobs: 25 },
+  },
+  'rss-news': {
+    domains: ['news'],
+    preference: { news: 25 },
+  },
+  zinc: {
+    domains: ['purchase'],
+    preference: { purchase: 10 },
+  },
+  muse: {
+    domains: ['writing', 'research'],
+    secondaryKinds: ['message'],
+    preference: { writing: 25, general: 5 },
+  },
+  grok: {
+    domains: ['research', 'general'],
+    secondaryKinds: ['news'],
+    preference: { general: 20, writing: 5 },
+  },
+  chatgpt: {
+    domains: ['general', 'writing', 'research'],
+    secondaryKinds: ['message', 'jobs'],
+    preference: { general: 16, writing: 10 },
+  },
+  claude: {
+    domains: ['writing', 'research', 'general'],
+    secondaryKinds: ['message'],
+    preference: { writing: 18, general: 8 },
+  },
+  gemini: {
+    domains: ['research', 'general'],
+    secondaryKinds: ['news'],
+    preference: { general: 12 },
+  },
+  perplexity: {
+    domains: ['research', 'general'],
+    secondaryKinds: ['jobs', 'news', 'purchase'],
+    preference: { jobs: 10, news: 12, purchase: 6, general: 10 },
+  },
+  copilot: {
+    domains: ['general'],
+    preference: { general: 4 },
+  },
+  notion: {
+    domains: ['writing', 'general'],
+    preference: { writing: 6, general: 4 },
+  },
+  linear: {
+    domains: ['general'],
+    preference: { general: 2 },
+  },
+};
+
+const RECOMMENDATION_KIND_DOMAIN: Record<RecommendationSubtaskKind, RecommendationDomain> = {
+  jobs: 'jobs',
+  news: 'news',
+  purchase: 'purchase',
+  message: 'errand',
+  writing: 'writing',
+  general: 'general',
+};
+
+const CAPABILITY_KIND_PATTERNS: Record<RecommendationSubtaskKind, RegExp> = {
+  jobs: /job|remote|role|listing|career|research|discovery/i,
+  news: /news|rss|feed|research|summary|fact/i,
+  purchase: /purchase|order|amazon|price|cap|vendor|comparison/i,
+  message: /email|phone|call|book|errand|draft/i,
+  writing: /writ|draft|editorial|doc|synth|memo|advice|summary/i,
+  general: /reason|answer|brainstorm|research|analysis|plan|second opinion/i,
+};
+
+export function findMatchingAgentForPreset<T extends Pick<AgentRecord, 'id' | 'name'>>(
   preset: ConnectorPreset,
-  agents: AgentRecord[],
-): AgentRecord | undefined {
+  agents: T[],
+): T | undefined {
   return agents.find((agent) => {
     const lowerName = agent.name.trim().toLowerCase();
     const lowerId = agent.id.trim().toLowerCase();
@@ -523,6 +634,96 @@ export function findMatchingAgentForPreset(
       preset.matchNames.includes(lowerId)
     );
   });
+}
+
+export function recommendPresetsForSubtask(
+  kind: RecommendationSubtaskKind,
+  instruction: string,
+  connectedAgents: Array<{
+    id: string;
+    name: string;
+    endpointUrl?: string;
+    connectionType?: AgentConnectionType;
+  }>,
+  limit = 3,
+): PresetRecommendation[] {
+  const domain = RECOMMENDATION_KIND_DOMAIN[kind];
+  const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
+  const instructionTokens = instruction
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3);
+
+  const scored: PresetRecommendation[] = [];
+
+  for (const preset of ONE_CLICK_CONNECTORS) {
+    const existing = findMatchingAgentForPreset(preset, connectedAgents);
+    if (
+      existing &&
+      resolveConnectionType({
+        endpointUrl: existing.endpointUrl || '',
+        connectionType: existing.connectionType,
+      }) !== 'none'
+    ) {
+      continue;
+    }
+
+    const profile = PRESET_ROUTING_PROFILES[preset.id] ?? { domains: ['general'] };
+    const directDomainHit =
+      profile.domains.includes(domain) ||
+      (kind === 'general' && (profile.domains.includes('general') || profile.domains.includes('research')));
+    const secondaryHit = Boolean(profile.secondaryKinds?.includes(kind));
+
+    if (!directDomainHit && !secondaryHit) {
+      continue;
+    }
+
+    let score = directDomainHit ? 60 : 20;
+    const isMcp = preset.agent.connectionType === 'mcp';
+    const isLaunch = preset.agent.connectionType === 'web_launch';
+
+    if (toolKind) {
+      if (isMcp) score += 30;
+      else if (!directDomainHit) score -= 5;
+    } else {
+      if (isLaunch) score += 20;
+    }
+
+    score += profile.preference?.[kind] ?? 0;
+
+    const searchable = `${preset.agent.name} ${preset.agent.tagline} ${preset.agent.description} ${preset.agent.capabilities.join(' ')}`.toLowerCase();
+    let keywordBonus = 0;
+    for (const token of instructionTokens) {
+      if (searchable.includes(token)) {
+        keywordBonus += 2;
+        if (keywordBonus >= 8) break;
+      }
+    }
+    score += keywordBonus;
+
+    if (score <= 0) continue;
+
+    const pattern = CAPABILITY_KIND_PATTERNS[kind];
+    const matched = preset.agent.capabilities.filter((cap) => pattern.test(cap));
+    const matchedCapabilities = (matched.length > 0 ? matched : preset.agent.capabilities).slice(0, 2);
+
+    scored.push({
+      preset,
+      score,
+      matchedCapabilities,
+      protocolLabel: isMcp ? 'MCP' : 'Launch link',
+      host: getHostDisplay(preset.agent.endpointUrl),
+      reason: directDomainHit
+        ? isMcp
+          ? `Runs ${kind} subtasks directly via MCP.`
+          : `Covers ${kind} subtasks via launch link.`
+        : `Helpful fallback for ${kind} discovery.`,
+    });
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || a.preset.agent.name.localeCompare(b.preset.agent.name))
+    .slice(0, limit);
 }
 
 const DEFAULT_PROVIDERS: ProviderStatusMap = {
@@ -755,6 +956,19 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
     runs: Array.isArray(data.runs) ? data.runs : [],
     hasGeminiKey: Boolean(data.hasGeminiKey),
   };
+}
+
+export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const headers = await getRunAuthHeaders();
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`, { headers });
+  if (response.status === 404) {
+    return null;
+  }
+  const data = (await response.json()) as { run?: TaskRunRecord; error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || 'Failed to fetch task run details.');
+  }
+  return data.run ?? null;
 }
 
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {

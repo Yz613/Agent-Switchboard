@@ -4,7 +4,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createApp, VerifiedUserToken } from './server.ts';
+import {
+  MAX_TASK_RUNS,
+  RunExecutionStatus,
+  TaskRunRecord,
+  VerifiedUserToken,
+  compareRunsByStartedAtDesc,
+  createApp,
+  createRunStore,
+  runKey,
+  toRunSummary,
+} from './server.ts';
 
 const MOCK_TOKENS: Record<string, VerifiedUserToken> = {
   'user-a-canary-token': { uid: 'uid-a', email_verified: true },
@@ -20,10 +30,34 @@ async function mockVerifyIdToken(token: string): Promise<VerifiedUserToken> {
   return user;
 }
 
-async function startTestServer(runsFile: string) {
+function makeRun(
+  taskId: string,
+  overrides: Partial<TaskRunRecord> = {},
+): TaskRunRecord {
+  return {
+    taskId,
+    ownerId: 'uid-a',
+    agentId: 'agent-1',
+    agentName: 'Researcher',
+    taskTitle: `Task ${taskId}`,
+    prompt: `Prompt for ${taskId}`,
+    priority: 'medium',
+    connectionType: 'none',
+    endpointUrl: '',
+    status: 'completed',
+    mode: 'local',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    output: `Output for ${taskId}`,
+    logs: [{ at: '2026-01-01T00:00:00.000Z', message: 'Started' }],
+    ...overrides,
+  };
+}
+
+async function startTestServer(runsFile: string, persistDebounceMs = 40) {
+  const store = createRunStore({ runsFile, persistDebounceMs });
   const app = await createApp({
+    store,
     verifyIdToken: mockVerifyIdToken,
-    runsFile,
     enableVite: false,
   });
 
@@ -37,10 +71,14 @@ async function startTestServer(runsFile: string) {
 
   return {
     baseUrl,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
+    store,
+    close: async () => {
+      store.closeAllSseClients();
+      await store.flushPersistedRuns();
+      await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
-      }),
+      });
+    },
   };
 }
 
@@ -490,6 +528,257 @@ test('ignores legacy persisted runs lacking a valid ownerId', async () => {
       headers: { Authorization: 'Bearer user-b-canary-token' },
     });
     assert.equal(legacyLookupB.status, 404);
+  } finally {
+    await close();
+    fs.rmSync(path.dirname(runsFile), { recursive: true, force: true });
+  }
+});
+
+test('debounced atomic writes coalesce rapid updates and write compact JSON', async () => {
+  const tempRunsFile = makeTempRunsFile('.switchboard-runs.json');
+  const store = createRunStore({ runsFile: tempRunsFile, persistDebounceMs: 40 });
+
+  try {
+    for (let i = 0; i < 5; i++) {
+      const startedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+      store.updateRun(makeRun(`task-${i}`, { startedAt, output: `payload-${i}` }));
+    }
+
+    // Should not have written synchronously before the debounce window
+    assert.equal(fs.existsSync(tempRunsFile), false);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await store.flushPersistedRuns();
+
+    assert.equal(fs.existsSync(tempRunsFile), true);
+    assert.equal(fs.existsSync(`${tempRunsFile}.tmp`), false);
+
+    const raw = await fs.promises.readFile(tempRunsFile, 'utf8');
+    assert.equal(raw.includes('\n  '), false, 'persisted JSON should be compact without indentation');
+
+    const parsed = JSON.parse(raw) as TaskRunRecord[];
+    assert.equal(parsed.length, 5);
+    assert.equal(parsed[0].taskId, 'task-4');
+    assert.equal(parsed[4].taskId, 'task-0');
+  } finally {
+    await store.flushPersistedRuns();
+    fs.rmSync(path.dirname(tempRunsFile), { recursive: true, force: true });
+  }
+});
+
+test('overlapping flushes queue cleanly and persist the latest mutation', async () => {
+  const tempRunsFile = makeTempRunsFile('.switchboard-runs.json');
+  const store = createRunStore({ runsFile: tempRunsFile, persistDebounceMs: 40 });
+
+  try {
+    store.taskRuns.set(
+      runKey('uid-a', 'task-a'),
+      makeRun('task-a', { startedAt: '2026-01-01T00:00:01.000Z', output: 'v1' }),
+    );
+    store.persistRuns();
+
+    const firstFlush = store.flushPersistedRuns();
+    // Mutate while the first flush is in flight
+    store.taskRuns.set(
+      runKey('uid-a', 'task-a'),
+      makeRun('task-a', { startedAt: '2026-01-01T00:00:01.000Z', output: 'v2' }),
+    );
+    store.taskRuns.set(
+      runKey('uid-a', 'task-b'),
+      makeRun('task-b', { startedAt: '2026-01-01T00:00:02.000Z', output: 'new' }),
+    );
+    store.persistRuns();
+
+    await firstFlush;
+    await store.flushPersistedRuns();
+
+    const parsed = JSON.parse(await fs.promises.readFile(tempRunsFile, 'utf8')) as TaskRunRecord[];
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].taskId, 'task-b');
+    assert.equal(parsed[1].taskId, 'task-a');
+    assert.equal(parsed[1].output, 'v2');
+  } finally {
+    await store.flushPersistedRuns();
+    fs.rmSync(path.dirname(tempRunsFile), { recursive: true, force: true });
+  }
+});
+
+test('pruneTaskRuns caps at 200 entries and evicts oldest terminal runs while preserving active runs', () => {
+  const tempRunsFile = makeTempRunsFile('.switchboard-runs.json');
+  const store = createRunStore({ runsFile: tempRunsFile, persistDebounceMs: 40 });
+
+  try {
+    const activeStatuses: RunExecutionStatus[] = ['running', 'queued', 'running', 'queued', 'running'];
+    for (let i = 0; i < activeStatuses.length; i++) {
+      const startedAt = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+      store.taskRuns.set(
+        runKey('uid-a', `active-${i}`),
+        makeRun(`active-${i}`, { status: activeStatuses[i], startedAt }),
+      );
+    }
+
+    const terminalStatuses: RunExecutionStatus[] = ['completed', 'failed', 'cancelled', 'launched'];
+    for (let i = 0; i < 205; i++) {
+      const startedAt = new Date(Date.UTC(2026, 0, 1, 1, 0, i)).toISOString();
+      const status = terminalStatuses[i % terminalStatuses.length];
+      store.taskRuns.set(
+        runKey('uid-a', `term-${i}`),
+        makeRun(`term-${i}`, { status, startedAt }),
+      );
+    }
+
+    assert.equal(store.taskRuns.size, 210);
+    store.pruneTaskRuns(MAX_TASK_RUNS);
+    assert.equal(store.taskRuns.size, MAX_TASK_RUNS);
+
+    // All 5 active runs remain even though their startedAt is older than all terminal runs
+    for (let i = 0; i < activeStatuses.length; i++) {
+      assert.equal(
+        store.taskRuns.has(runKey('uid-a', `active-${i}`)),
+        true,
+        `active-${i} should be preserved`,
+      );
+    }
+
+    // The 10 oldest terminal runs (term-0 .. term-9) should be evicted
+    for (let i = 0; i < 10; i++) {
+      assert.equal(
+        store.taskRuns.has(runKey('uid-a', `term-${i}`)),
+        false,
+        `term-${i} should be evicted`,
+      );
+    }
+
+    // The remaining 195 newest terminal runs (term-10 .. term-204) should be retained
+    for (let i = 10; i < 205; i++) {
+      assert.equal(
+        store.taskRuns.has(runKey('uid-a', `term-${i}`)),
+        true,
+        `term-${i} should be retained`,
+      );
+    }
+  } finally {
+    fs.rmSync(path.dirname(tempRunsFile), { recursive: true, force: true });
+  }
+});
+
+test('compareRunsByStartedAtDesc and toRunSummary handle ISO timestamps and omit output', () => {
+  const older = makeRun('older', { startedAt: '2026-01-01T00:00:00.000Z', output: 'hello' });
+  const newer = makeRun('newer', { startedAt: '2026-01-01T00:05:00.000Z', output: 'world' });
+  const sorted = [older, newer].sort(compareRunsByStartedAtDesc);
+  assert.deepEqual(
+    sorted.map((r) => r.taskId),
+    ['newer', 'older'],
+  );
+
+  const summary = toRunSummary(newer);
+  assert.equal('output' in summary, false);
+  assert.equal(summary.taskId, 'newer');
+  assert.equal(newer.output, 'world');
+});
+
+test('GET /api/runs and SSE snapshot omit output while GET /api/runs/:taskId and run_update include it', async () => {
+  const runsFile = makeTempRunsFile('summary.json');
+  const { baseUrl, store, close } = await startTestServer(runsFile);
+
+  const largeOutput = 'x'.repeat(12_000);
+  store.taskRuns.set(
+    runKey('uid-a', 'run-old'),
+    makeRun('run-old', { startedAt: '2026-01-01T00:00:01.000Z', output: largeOutput }),
+  );
+  store.taskRuns.set(
+    runKey('uid-a', 'run-new'),
+    makeRun('run-new', { startedAt: '2026-01-01T00:00:02.000Z', output: largeOutput }),
+  );
+
+  try {
+    // 1. GET /api/runs omits output and sorts newest-first
+    const listRes = await fetch(`${baseUrl}/api/runs`, {
+      headers: { Authorization: 'Bearer user-a-canary-token' },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { runs: TaskRunRecord[] };
+    assert.deepEqual(
+      listJson.runs.map((r) => r.taskId),
+      ['run-new', 'run-old'],
+    );
+    for (const run of listJson.runs) {
+      assert.equal('output' in run, false, 'GET /api/runs should omit output');
+    }
+
+    // 2. GET /api/runs/:taskId returns full output
+    const detailRes = await fetch(`${baseUrl}/api/runs/run-new`, {
+      headers: { Authorization: 'Bearer user-a-canary-token' },
+    });
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as { run: TaskRunRecord };
+    assert.equal(detailJson.run.taskId, 'run-new');
+    assert.equal(detailJson.run.output, largeOutput);
+
+    // 3. GET /api/runs/:unknown returns 404
+    const missingRes = await fetch(`${baseUrl}/api/runs/does-not-exist`, {
+      headers: { Authorization: 'Bearer user-a-canary-token' },
+    });
+    assert.equal(missingRes.status, 404);
+
+    // 4. GET /api/runs/stream emits snapshot without output, and run_update with full output
+    const controller = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/runs/stream`, {
+      headers: { Authorization: 'Bearer user-a-canary-token' },
+      signal: controller.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.ok(sseRes.body);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    let buffer = '';
+    const readNextFrame = async (): Promise<{ event: string; data: unknown }> => {
+      while (true) {
+        const idx = buffer.indexOf('\n\n');
+        if (idx !== -1) {
+          const rawFrame = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          let event = '';
+          let dataStr = '';
+          for (const line of rawFrame.split('\n')) {
+            if (line.startsWith('event: ')) event = line.slice(7).trim();
+            if (line.startsWith('data: ')) dataStr += line.slice(6);
+          }
+          if (event) {
+            return { event, data: JSON.parse(dataStr) };
+          }
+          continue;
+        }
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error('SSE stream closed before expected frame');
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+
+    const snapshotFrame = await readNextFrame();
+    assert.equal(snapshotFrame.event, 'snapshot');
+    const snapshotData = snapshotFrame.data as { runs: TaskRunRecord[] };
+    assert.equal(snapshotData.runs.length, 2);
+    for (const run of snapshotData.runs) {
+      assert.equal('output' in run, false, 'SSE snapshot should omit output');
+    }
+
+    const updated = makeRun('run-live', {
+      startedAt: '2026-01-01T00:00:03.000Z',
+      status: 'completed',
+      output: 'live full output',
+    });
+    store.updateRun(updated, 'Finished');
+
+    const updateFrame = await readNextFrame();
+    assert.equal(updateFrame.event, 'run_update');
+    const updateData = updateFrame.data as { run: TaskRunRecord };
+    assert.equal(updateData.run.taskId, 'run-live');
+    assert.equal(updateData.run.output, 'live full output');
+
+    controller.abort();
+    await reader.cancel().catch(() => {});
   } finally {
     await close();
     fs.rmSync(path.dirname(runsFile), { recursive: true, force: true });
