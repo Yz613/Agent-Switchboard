@@ -112,6 +112,7 @@ export default function App() {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [quickConnectingId, setQuickConnectingId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; id: number } | null>(null);
@@ -805,6 +806,7 @@ export default function App() {
       </header>
 
       <main
+        ref={mainRef}
         id="main-content"
         tabIndex={-1}
         className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8 focus:outline-none"
@@ -1229,6 +1231,7 @@ export default function App() {
         isOpen={modalOpen}
         editingAgent={editingAgent}
         activeTaskCount={editingAgent ? activeTaskCountByAgent[editingAgent.id] || 0 : 0}
+        fallbackFocusRef={mainRef}
         onClose={() => setModalOpen(false)}
         onSave={handleSaveAgent}
         onDelete={handleDeleteAgent}

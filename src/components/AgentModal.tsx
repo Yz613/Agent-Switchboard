@@ -1,6 +1,7 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Check, Plus, Send, Trash2, X } from 'lucide-react';
 import { InlineFeedback } from './InlineFeedback';
+import { ModalDialog } from './ModalDialog';
 import {
   ONE_CLICK_CONNECTORS,
   dispatchToAgentWebhook,
@@ -20,6 +21,7 @@ interface AgentModalProps {
   isOpen: boolean;
   editingAgent: AgentRecord | null;
   activeTaskCount: number;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
   onClose: () => void;
   onSave: (values: AgentFormValues, editingId?: string) => Promise<void>;
   onDelete?: (agentId: string) => Promise<void>;
@@ -43,6 +45,7 @@ export function AgentModal({
   isOpen,
   editingAgent,
   activeTaskCount,
+  fallbackFocusRef,
   onClose,
   onSave,
   onDelete,
@@ -56,6 +59,11 @@ export function AgentModal({
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [testNotice, setTestNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const confirmDeleteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const removeAgentButtonRef = useRef<HTMLButtonElement | null>(null);
+  const didToggleConfirmDeleteRef = useRef(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -75,12 +83,21 @@ export function AgentModal({
       setForm(DEFAULT_VALUES);
     }
     setCapabilityInput('');
+    didToggleConfirmDeleteRef.current = false;
     setConfirmDelete(false);
     setTestNotice(null);
     setError(null);
   }, [isOpen, editingAgent]);
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    if (!isOpen || !didToggleConfirmDeleteRef.current) return;
+    didToggleConfirmDeleteRef.current = false;
+    if (confirmDelete) {
+      confirmDeleteButtonRef.current?.focus();
+    } else {
+      removeAgentButtonRef.current?.focus();
+    }
+  }, [isOpen, confirmDelete]);
 
   const addCapability = () => {
     const cleaned = capabilityInput.trim().slice(0, 40);
@@ -209,32 +226,36 @@ export function AgentModal({
     }
   };
 
+  const isBusy = saving || deleting;
+
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="agent-modal-title"
+    <ModalDialog
+      isOpen={isOpen}
+      onClose={onClose}
+      labelledBy="agent-modal-title"
+      initialFocusRef={nameInputRef}
+      fallbackFocusRef={fallbackFocusRef}
+      disableDismiss={isBusy}
     >
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl my-8 overflow-hidden shadow-lg">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <div>
-            <h2 id="agent-modal-title" className="text-lg font-bold text-slate-950">
-              {editingAgent ? `Edit ${editingAgent.name}` : 'Connect Assistant Agent'}
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Pick a preset or configure a custom agent URL, webhook, and capabilities.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close modal"
-            className="p-2 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+      <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div>
+          <h2 id="agent-modal-title" className="text-lg font-bold text-slate-950">
+            {editingAgent ? `Edit ${editingAgent.name}` : 'Connect Assistant Agent'}
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Pick a preset or configure a custom agent URL, webhook, and capabilities.
+          </p>
         </div>
+        <button
+          type="button"
+          onClick={onClose}
+          disabled={isBusy}
+          aria-label="Close modal"
+          className="p-2 text-slate-400 hover:text-slate-700 disabled:opacity-50 rounded-lg cursor-pointer"
+        >
+          <X className="w-5 h-5" />
+        </button>
+      </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
           {!editingAgent && (
@@ -276,6 +297,7 @@ export function AgentModal({
                 Agent name
               </label>
               <input
+                ref={nameInputRef}
                 id="agent-name"
                 type="text"
                 required
@@ -524,6 +546,7 @@ export function AgentModal({
                 ) : confirmDelete ? (
                   <div className="flex items-center gap-2">
                     <button
+                      ref={confirmDeleteButtonRef}
                       type="button"
                       disabled={deleting}
                       onClick={() => void handleDelete()}
@@ -533,17 +556,26 @@ export function AgentModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmDelete(false)}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      disabled={deleting}
+                      onClick={() => {
+                        didToggleConfirmDeleteRef.current = true;
+                        setConfirmDelete(false);
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 disabled:opacity-60 cursor-pointer"
                     >
                       Cancel
                     </button>
                   </div>
                 ) : (
                   <button
+                    ref={removeAgentButtonRef}
                     type="button"
-                    onClick={() => setConfirmDelete(true)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer"
+                    disabled={saving}
+                    onClick={() => {
+                      didToggleConfirmDeleteRef.current = true;
+                      setConfirmDelete(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 hover:text-red-800 disabled:opacity-60 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Remove agent</span>
@@ -558,13 +590,14 @@ export function AgentModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 text-sm font-medium text-slate-700 hover:text-slate-950 rounded-lg cursor-pointer"
+                disabled={isBusy}
+                className="px-4 py-2 text-sm font-medium text-slate-700 hover:text-slate-950 disabled:opacity-50 rounded-lg cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={saving}
+                disabled={isBusy}
                 className="px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
               >
                 {saving ? 'Saving...' : editingAgent ? 'Save Changes' : 'Connect Agent'}
@@ -572,7 +605,6 @@ export function AgentModal({
             </div>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalDialog>
   );
 }
