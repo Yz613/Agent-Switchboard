@@ -676,6 +676,7 @@ test('PromptBoard only renders https links in resultLinks anchors', () => {
       onCheckNow: noop,
       onInterval: noop,
       onDismiss: noop,
+      hasToken: () => false,
       onSaveToken: noop,
       onRemoveToken: noop,
     }),
