@@ -1,13 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
-import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
+import { InlineFeedback } from './InlineFeedback';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
-import type { AgentAlternative } from '../lib/switchboardRouter';
+import { sanitizeHttpsUrl, type AgentAlternative } from '../lib/switchboardRouter';
 import { AgentSwitcherStrip, FitSignalChips, formatAgentMetaLine } from './RoutingSignalsStrip';
 
 interface PromptBoardProps {
   batches: PromptBatch[];
-  now: number;
   tokenEpoch: number;
   onApprove: (
     batchId: string,
@@ -22,7 +21,8 @@ interface PromptBoardProps {
   onCheckNow: (batchId: string, subtaskId: string) => void;
   onInterval: (batchId: string, subtaskId: string, intervalMs: number) => void;
   onDismiss: (batchId: string) => void;
-  onReassign: (batchId: string, subtaskId: string, alternative: AgentAlternative) => void;
+  onReassign?: (batchId: string, subtaskId: string, alternative: AgentAlternative) => void;
+  hasToken: (agentName: string, endpointUrl: string) => boolean;
   onSaveToken: (agentName: string, endpointUrl: string, token: string) => void;
   onRemoveToken: (agentName: string, endpointUrl: string) => void;
 }
@@ -61,10 +61,49 @@ export function PromptBoard(props: PromptBoardProps) {
   );
 }
 
+export function ElapsedTime({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNow(Date.now());
+    let timer: number | null = null;
+
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(() => {
+        setNow(Date.now());
+      }, 1000);
+    };
+
+    const stop = () => {
+      if (timer === null) return;
+      window.clearInterval(timer);
+      timer = null;
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNow(Date.now());
+        start();
+      }
+    };
+
+    start();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [startedAt]);
+
+  return <>{formatElapsed(now - startedAt)}</>;
+}
+
 function SubtaskCard({
   batchId,
   subtask,
-  now,
   tokenEpoch,
   onApprove,
   onReconfirm,
@@ -75,20 +114,25 @@ function SubtaskCard({
   onCheckNow,
   onInterval,
   onReassign,
+  hasToken,
   onSaveToken,
   onRemoveToken,
 }: PromptBoardProps & { batchId: string; subtask: LiveSubtask }) {
   const label = statusLabel(subtask);
-  const elapsed = subtask.startedAt && subtask.status === 'running'
-    ? formatElapsed(now - subtask.startedAt)
-    : null;
-  const savedToken = tokenEpoch >= 0 && hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
+  const savedToken = tokenEpoch >= 0 && hasToken(subtask.agentName, subtask.endpointUrl);
   const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
   const alternatives = Array.isArray(subtask.alternatives) ? subtask.alternatives : [];
   const overriddenFrom =
     subtask.recommendedAgentId && subtask.recommendedAgentId !== subtask.agentId
       ? subtask.recommendedAgentName
       : null;
+  const safeResultLinks = Array.from(
+    new Set(
+      subtask.resultLinks
+        .map((link) => sanitizeHttpsUrl(link))
+        .filter((link): link is string => Boolean(link)),
+    ),
+  );
 
   return (
     <div className="border border-slate-200 rounded-xl p-4 sm:p-5">
@@ -110,14 +154,21 @@ function SubtaskCard({
       </p>
       <FitSignalChips signals={subtask.rationaleSignals} overriddenFrom={overriddenFrom} />
       <p className="mt-2 text-xs text-slate-600">{subtask.rationale}</p>
-      <AgentSwitcherStrip
-        currentAgentName={subtask.agentName}
-        currentScore={subtask.score}
-        alternatives={alternatives}
-        onSelect={(alternative) => onReassign(batchId, subtask.id, alternative)}
-      />
+      {onReassign && (
+        <AgentSwitcherStrip
+          currentAgentName={subtask.agentName}
+          currentScore={subtask.score}
+          alternatives={alternatives}
+          onSelect={(alternative) => onReassign(batchId, subtask.id, alternative)}
+        />
+      )}
       <p className="mt-2.5 text-xs text-slate-700">
-        {elapsed ? `${elapsed} · ` : ''}
+        {subtask.startedAt != null && subtask.status === 'running' && (
+          <>
+            <ElapsedTime startedAt={subtask.startedAt} />
+            {' · '}
+          </>
+        )}
         {subtask.lastStep}
       </p>
 
@@ -239,9 +290,9 @@ function SubtaskCard({
         <div className="mt-3 rounded-lg bg-slate-50 border border-slate-200 p-3">
           <p className="text-xs font-semibold text-slate-500">Result</p>
           <p className="mt-1 text-sm text-slate-900 whitespace-pre-wrap break-words">{subtask.resultText}</p>
-          {subtask.resultLinks.length > 0 && (
+          {safeResultLinks.length > 0 && (
             <ul className="mt-2 space-y-1">
-              {subtask.resultLinks.map((link) => (
+              {safeResultLinks.map((link) => (
                 <li key={link}>
                   <a href={link} target="_blank" rel="noopener noreferrer" className="text-xs font-medium text-blue-700 hover:text-blue-800 break-all">
                     {link}
@@ -311,7 +362,7 @@ function ApprovalForm({
           </label>
         </>
       )}
-      {approval.notice && <p className="text-xs text-red-700">{approval.notice}</p>}
+      <InlineFeedback variant="error" layout="text" message={approval.notice} />
       <div className="flex flex-wrap gap-2">
         <button type="submit" className="h-8 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer">
           Approve

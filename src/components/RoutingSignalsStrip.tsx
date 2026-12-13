@@ -7,7 +7,14 @@ export function formatAgentMetaLine(params: {
   signals?: RationaleSignals;
 }): string {
   const { agentName, mode, score, signals } = params;
-  const modeLabel = mode === 'mcp' ? 'MCP executor' : mode === 'launch' ? 'Launch link' : 'No executor';
+  const modeLabel =
+    mode === 'mcp'
+      ? 'MCP executor'
+      : mode === 'launch'
+        ? 'Launch link'
+        : mode === 'capability_gap'
+          ? 'Capability gap'
+          : 'No executor';
   const lead = signals?.scoreLead != null && signals.scoreLead > 0 ? ` (+${signals.scoreLead} lead)` : '';
   return `${agentName} · ${modeLabel} · Score ${score}${lead}`;
 }

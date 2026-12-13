@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STARTER_AGENTS } from './starterAgents';
-import { discoverMcpTools } from './mcpProxy';
-import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { PromptBoard } from '../components/PromptBoard';
+import { EXAMPLE_ROUTING_PROMPTS, STARTER_AGENTS } from './starterAgents';
+import { callMcpTool, discoverMcpTools } from './mcpProxy';
+import { isNonPublicIp, parsePublicHttpsUrl, redactSecrets } from './publicUrl';
+import { ONE_CLICK_CONNECTORS, recommendPresetsForSubtask } from './agentConnectors';
 import {
   applyMonitorItems,
   applySubtaskReassignment,
   attemptSpendApproval,
   createBatch,
+  filterPlanToCoveredSubtasks,
+  guardMcpSubtaskForRoster,
   reconfirmSpend,
   resettleBatch,
   settleSubtask,
@@ -22,6 +28,7 @@ import {
   extractFeedItems,
   pickTool,
   rosterForRouting,
+  sanitizeHttpsUrl,
   swapPlannedSubtaskAgent,
 } from './switchboardRouter';
 
@@ -87,9 +94,9 @@ test('does not treat a launch link as running when no MCP executor exists', () =
   const muse = catalogAgents().filter((agent) => agent.name === 'Muse');
   const plan = buildPlan('Find me a new job', muse);
   const subtask = plan.subtasks[0];
-  assert.equal(subtask.assignment.mode, 'unassigned');
-  assert.match(subtask.assignment.rationale, /No MCP executor/);
-  assert.match(subtask.assignment.rationale, /Muse/);
+  assert.equal(subtask.assignment.mode, 'capability_gap');
+  assert.equal(subtask.assignment.launchUrl, null);
+  assert.match(subtask.assignment.rationale, /No connected MCP executor/);
   const batch = createBatch(plan);
   assert.equal(batch.subtasks[0].status, 'blocked');
   assert.equal(batch.subtasks[0].blockKind, 'no_executor');
@@ -324,9 +331,9 @@ test('createBatch preserves alternatives, recommendedAgent, and rationaleSignals
   assert.equal(subtask.agentName, 'Fo');
   assert.ok(subtask.rationaleSignals);
   assert.equal(subtask.rationaleSignals.matchedDomain, 'Purchase');
-  assert.ok(subtask.alternatives.length > 0);
+  assert.ok((subtask.alternatives?.length ?? 0) > 0);
 
-  const zinc = subtask.alternatives.find((alt) => alt.agentName === 'Zinc');
+  const zinc = subtask.alternatives?.find((alt) => alt.agentName === 'Zinc');
   assert.ok(zinc);
 
   const inProgress = {
@@ -350,7 +357,7 @@ test('createBatch preserves alternatives, recommendedAgent, and rationaleSignals
   assert.equal(reassigned.resultText, '');
   assert.deepEqual(reassigned.resultLinks, []);
   assert.deepEqual(reassigned.tools, []);
-  assert.ok(reassigned.alternatives.some((alt) => alt.agentName === 'Fo'));
+  assert.ok(reassigned.alternatives?.some((alt) => alt.agentName === 'Fo'));
 
   const resettled = settleSubtask(reassigned, [reassigned], false);
   assert.equal(resettled.status, 'waiting_approval');
@@ -417,4 +424,857 @@ test('overrideHints applies a bounded +15 domain-scoped boost and never override
   ]);
   assert.equal(crossDomain.subtasks[0].assignment.agentName, 'RSS News');
   assert.equal(crossDomain.subtasks[0].assignment.rationaleSignals.overrideBoost, 0);
+});
+
+test('routes all built-in example prompts without false approvals or bogus splits', () => {
+  const agents = catalogAgents();
+  const byLabel = Object.fromEntries(EXAMPLE_ROUTING_PROMPTS.map((entry) => [entry.label, entry]));
+
+  const multi = buildPlan(byLabel['Job, news, and an order'].prompt, agents, 'high');
+  assert.equal(multi.subtasks.length, 3);
+  assert.deepEqual(multi.subtasks.map((subtask) => subtask.kind), ['jobs', 'news', 'purchase']);
+  assert.equal(multi.needsConfirm, true);
+
+  const letter = buildPlan(byLabel['Draft a cover letter'].prompt, agents, 'medium');
+  assert.equal(letter.subtasks.length, 1);
+  assert.equal(letter.subtasks[0].kind, 'writing');
+  assert.equal(letter.needsConfirm, false);
+
+  const outage = buildPlan(byLabel['Escalate checkout outage'].prompt, agents, 'urgent');
+  assert.equal(outage.subtasks.length, 1);
+  assert.equal(outage.subtasks[0].kind, 'general');
+  assert.equal(outage.subtasks[0].requiresApproval, false);
+  assert.equal(outage.subtasks[0].approvalReason, null);
+  assert.equal(outage.needsConfirm, false);
+  assert.equal(outage.subtasks[0].instruction, byLabel['Escalate checkout outage'].prompt);
+
+  const audit = buildPlan(byLabel['Q4 vendor spend audit'].prompt, agents, 'medium');
+  assert.equal(audit.subtasks.length, 1);
+  assert.equal(audit.subtasks[0].kind, 'general');
+  assert.equal(audit.subtasks[0].requiresApproval, false);
+  assert.equal(audit.needsConfirm, false);
+  assert.equal(audit.subtasks[0].instruction, byLabel['Q4 vendor spend audit'].prompt);
+});
+
+test('does not trigger spend or contact approvals for non-transactional keyword collisions', () => {
+  const agents = catalogAgents();
+  const nonTransactionalPrompts = [
+    'Sort these metrics in ascending order',
+    'In order to reduce latency, explain connection pooling',
+    'Investigate checkout webhook failures and latency spikes',
+    'Give me a book summary of Designing Data-Intensive Applications',
+    'Debug why the API call to Stripe returned 500',
+    'Inspect the call stack for the parser crash',
+    'Convert this markdown document to plain text',
+    'Review the login error message for clarity',
+  ];
+
+  for (const prompt of nonTransactionalPrompts) {
+    const plan = buildPlan(prompt, agents);
+    assert.equal(plan.subtasks.length, 1, `Expected 1 subtask for: ${prompt}`);
+    assert.notEqual(plan.subtasks[0].kind, 'purchase', `Unexpected purchase kind for: ${prompt}`);
+    assert.notEqual(plan.subtasks[0].kind, 'message', `Unexpected message kind for: ${prompt}`);
+    assert.equal(plan.subtasks[0].requiresApproval, false, `Unexpected approval for: ${prompt}`);
+    assert.equal(plan.needsConfirm, false, `Unexpected confirm gate for: ${prompt}`);
+  }
+});
+
+test('still triggers purchase and message approvals for genuine transactional verbs', () => {
+  const agents = catalogAgents();
+
+  const bookOrder = buildPlan('Order a book on Amazon', agents);
+  assert.equal(bookOrder.subtasks.length, 1);
+  assert.equal(bookOrder.subtasks[0].kind, 'purchase');
+  assert.equal(bookOrder.subtasks[0].approvalReason, 'spend');
+  assert.equal(bookOrder.needsConfirm, true);
+
+  const travel = buildPlan('Book a flight and call the hotel', agents);
+  assert.equal(travel.subtasks.length, 2);
+  assert.deepEqual(travel.subtasks.map((subtask) => subtask.kind), ['message', 'message']);
+  assert.deepEqual(travel.subtasks.map((subtask) => subtask.approvalReason), ['contact', 'contact']);
+  assert.equal(travel.needsConfirm, true);
+
+  const textMsg = buildPlan('Text Alex that I am running 10 minutes late', agents);
+  assert.equal(textMsg.subtasks.length, 1);
+  assert.equal(textMsg.subtasks[0].kind, 'message');
+  assert.equal(textMsg.subtasks[0].approvalReason, 'message');
+  assert.equal(textMsg.needsConfirm, true);
+
+  const cartCheckout = buildPlan('Checkout my cart on Target', agents);
+  assert.equal(cartCheckout.subtasks.length, 1);
+  assert.equal(cartCheckout.subtasks[0].kind, 'purchase');
+  assert.equal(cartCheckout.subtasks[0].approvalReason, 'spend');
+  assert.equal(cartCheckout.needsConfirm, true);
+});
+
+test('keeps comma-separated item lists and adjacent general and-clauses unified with original punctuation', () => {
+  const agents = catalogAgents();
+
+  const cloudList = buildPlan('Compare AWS, GCP, and Azure pricing', agents);
+  assert.equal(cloudList.subtasks.length, 1);
+  assert.equal(cloudList.subtasks[0].instruction, 'Compare AWS, GCP, and Azure pricing');
+  assert.equal(cloudList.subtasks[0].kind, 'general');
+
+  const fruitOrder = buildPlan('Order apples, oranges, and bananas on Amazon', agents);
+  assert.equal(fruitOrder.subtasks.length, 1);
+  assert.equal(fruitOrder.subtasks[0].instruction, 'Order apples, oranges, and bananas on Amazon');
+  assert.equal(fruitOrder.subtasks[0].kind, 'purchase');
+  assert.equal(fruitOrder.needsConfirm, true);
+
+  const formatList = buildPlan('Compare markdown, HTML, and text files', agents);
+  assert.equal(formatList.subtasks.length, 1);
+  assert.equal(formatList.subtasks[0].instruction, 'Compare markdown, HTML, and text files');
+  assert.equal(formatList.subtasks[0].kind, 'general');
+  assert.equal(formatList.needsConfirm, false);
+
+  const generalAnd = buildPlan('Check server logs and check error rates', agents);
+  assert.equal(generalAnd.subtasks.length, 1);
+  assert.equal(generalAnd.subtasks[0].instruction, 'Check server logs and check error rates');
+  assert.equal(generalAnd.subtasks[0].kind, 'general');
+});
+
+test('keeps multi-line, semicolon-delimited, and then-chained general tasks separate', () => {
+  const agents = catalogAgents();
+
+  const multiLine = buildPlan('Vendor audit\nSecurity review', agents);
+  assert.equal(multiLine.subtasks.length, 2);
+  assert.deepEqual(multiLine.subtasks.map((subtask) => subtask.instruction), ['Vendor audit', 'Security review']);
+  assert.deepEqual(multiLine.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+
+  const semicolons = buildPlan('Compare vendor pricing; review security posture', agents);
+  assert.equal(semicolons.subtasks.length, 2);
+  assert.deepEqual(semicolons.subtasks.map((subtask) => subtask.instruction), [
+    'Compare vendor pricing',
+    'review security posture',
+  ]);
+  assert.deepEqual(semicolons.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+
+  const thenChained = buildPlan('Audit Q4 SaaS renewals then review security posture', agents);
+  assert.equal(thenChained.subtasks.length, 2);
+  assert.deepEqual(thenChained.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+  assert.equal(thenChained.subtasks[0].dependsOnPrevious, false);
+  assert.equal(thenChained.subtasks[1].dependsOnPrevious, true);
+});
+
+test('skips offline agents for writing and general tasks and excludes offline and selected agents from alternatives', () => {
+  const writingRoster = catalogAgents().map((agent) =>
+    agent.name === 'Muse' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const writingPlan = buildPlan('Draft me a cover letter for a staff product role.', writingRoster);
+  assert.equal(writingPlan.subtasks[0].assignment.agentName, 'No connected agent');
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Muse'), false);
+
+  const generalRoster = catalogAgents().map((agent) =>
+    agent.name === 'Grokbot' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const generalPlan = buildPlan('Compare cloud database pricing tradeoffs', generalRoster);
+  assert.equal(generalPlan.subtasks[0].assignment.agentName, 'Muse');
+  assert.equal(generalPlan.subtasks[0].assignment.mode, 'launch');
+  assert.equal(generalPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Grokbot'), false);
+  assert.equal(generalPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Muse'), false);
+});
+
+test('falls back to unassigned with empty agentId when all agents are offline', () => {
+  const allOffline = catalogAgents().map((agent) => ({ ...agent, availability: 'offline' as const }));
+
+  const writingPlan = buildPlan('Draft me a cover letter', allOffline);
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(writingPlan.subtasks[0].assignment.launchUrl, null);
+  assert.deepEqual(writingPlan.subtasks[0].alternatives, []);
+
+  const jobsPlan = buildPlan('Find me a new job', allOffline);
+  assert.equal(jobsPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(jobsPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(jobsPlan.subtasks[0].assignment.launchUrl, null);
+  assert.deepEqual(jobsPlan.subtasks[0].alternatives, []);
+});
+
+test('penalizes busy agents and breaks score ties by availability and lower load before agent name', () => {
+  const busyVsAvailable = [
+    {
+      id: 'writer-alpha',
+      name: 'Alpha Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://alpha.example/?q={{prompt}}',
+      availability: 'busy' as const,
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['alpha writer'],
+    },
+    {
+      id: 'writer-zeta',
+      name: 'Zeta Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://zeta.example/?q={{prompt}}',
+      availability: 'available' as const,
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['zeta writer'],
+    },
+  ];
+  const busyPlan = buildPlan('Draft a product launch memo', busyVsAvailable);
+  assert.equal(busyPlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.ok(busyPlan.subtasks[0].assignment.score > busyPlan.subtasks[0].alternatives[0].score);
+
+  // Exact score tie: Alpha has +12 preference offset against its -12 busy penalty,
+  // tying Zeta's available score; tie-breaker must prefer available Zeta over Alpha.
+  const availabilityTie = [
+    { ...busyVsAvailable[0], preference: { writing: 22 } },
+    busyVsAvailable[1],
+  ];
+  const availabilityTiePlan = buildPlan('Draft a product launch memo', availabilityTie);
+  assert.equal(availabilityTiePlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.equal(
+    availabilityTiePlan.subtasks[0].assignment.score,
+    availabilityTiePlan.subtasks[0].alternatives[0].score,
+  );
+
+  // Exact score tie between two available agents with different load ratios (1/100 rounds to 0 penalty):
+  // tie-breaker must prefer lower load Zeta over alphabetically earlier Alpha.
+  const loadTie = [
+    { ...busyVsAvailable[0], availability: 'available' as const, activeTaskCount: 1, maxConcurrentTasks: 100 },
+    { ...busyVsAvailable[1], availability: 'available' as const, activeTaskCount: 0, maxConcurrentTasks: 100 },
+  ];
+  const loadTiePlan = buildPlan('Draft a product launch memo', loadTie);
+  assert.equal(loadTiePlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.equal(
+    loadTiePlan.subtasks[0].assignment.score,
+    loadTiePlan.subtasks[0].alternatives[0].score,
+  );
+});
+
+test('penalizes saturated agents via rosterForRouting and safely clamps zero or missing maxConcurrentTasks', () => {
+  const roster = rosterForRouting([
+    {
+      id: 'fo-saturated',
+      name: 'Fo',
+      description: ROUTING_GUIDANCE.fo,
+      capabilities: ['Purchases'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      availability: 'available',
+      activeTaskCount: 2,
+      maxConcurrentTasks: 2,
+    },
+    {
+      id: 'zinc-free',
+      name: 'Zinc',
+      description: ROUTING_GUIDANCE.purchase,
+      capabilities: ['Amazon Orders'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.zinc.com/mcp',
+      availability: 'available',
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+    },
+  ]);
+  const foEntry = roster.find((agent) => agent.id === 'fo-saturated');
+  assert.equal(foEntry?.activeTaskCount, 2);
+  assert.equal(foEntry?.maxConcurrentTasks, 2);
+
+  const plan = buildPlan('Order Y on Amazon', roster);
+  assert.equal(plan.subtasks[0].assignment.agentId, 'zinc-free');
+  assert.equal(plan.subtasks[0].assignment.mode, 'mcp');
+
+  // Edge case: maxConcurrentTasks = 0 and missing activeTaskCount must not produce NaN or false saturation.
+  const zeroCapacityRoster = [
+    {
+      id: 'zero-cap',
+      name: 'Zero Cap Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://zero.example/?q={{prompt}}',
+      availability: 'available' as const,
+      maxConcurrentTasks: 0,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['zero cap writer'],
+    },
+    {
+      id: 'overloaded',
+      name: 'Overloaded Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://overloaded.example/?q={{prompt}}',
+      availability: 'available' as const,
+      activeTaskCount: 2,
+      maxConcurrentTasks: 0,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['overloaded writer'],
+    },
+  ];
+  const zeroCapPlan = buildPlan('Draft a summary', zeroCapacityRoster);
+  assert.equal(zeroCapPlan.subtasks[0].assignment.agentId, 'zero-cap');
+  assert.equal(Number.isFinite(zeroCapPlan.subtasks[0].assignment.score), true);
+  assert.ok(zeroCapPlan.subtasks[0].assignment.score > zeroCapPlan.subtasks[0].alternatives[0].score);
+});
+
+test('sanitizeHttpsUrl allows only valid https URLs', () => {
+  assert.equal(sanitizeHttpsUrl('  https://news.example/safe  '), 'https://news.example/safe');
+  assert.equal(sanitizeHttpsUrl('http://news.example/insecure'), undefined);
+  assert.equal(sanitizeHttpsUrl('javascript:alert(1)'), undefined);
+  assert.equal(sanitizeHttpsUrl('data:text/plain,canary'), undefined);
+  assert.equal(sanitizeHttpsUrl('file:///etc/passwd'), undefined);
+  assert.equal(sanitizeHttpsUrl('custom-scheme:canary'), undefined);
+  assert.equal(sanitizeHttpsUrl('not a url'), undefined);
+  assert.equal(sanitizeHttpsUrl(''), undefined);
+  assert.equal(sanitizeHttpsUrl(null), undefined);
+});
+
+test('extractFeedItems and applyMonitorItems allowlist https URLs and drop title-less rejected items', () => {
+  const mcpToolJson = JSON.stringify([
+    { id: 'item-1', title: 'Canary custom scheme', url: 'custom-scheme:canary' },
+    { id: 'item-2', title: 'Canary data scheme', link: 'data:text/plain,canary' },
+    { id: 'item-3', title: 'Valid HTTPS item', url: 'https://news.example/safe' },
+    { title: 'File scheme item', url: 'file:///etc/passwd' },
+    { title: 'HTTP scheme item', link: 'http://news.example/http-only' },
+    { title: 'JavaScript scheme item', url: 'javascript:alert(1)' },
+    { url: 'javascript:alert(2)' },
+    { link: 'custom-scheme:no-title' },
+  ]);
+
+  const items = extractFeedItems(mcpToolJson);
+  assert.equal(items.length, 6);
+  assert.deepEqual(
+    items.map((item) => ({ title: item.title, url: item.url })),
+    [
+      { title: 'Canary custom scheme', url: undefined },
+      { title: 'Canary data scheme', url: undefined },
+      { title: 'Valid HTTPS item', url: 'https://news.example/safe' },
+      { title: 'File scheme item', url: undefined },
+      { title: 'HTTP scheme item', url: undefined },
+      { title: 'JavaScript scheme item', url: undefined },
+    ],
+  );
+  // Entries without an explicit id and with a rejected url fall back to stableId(title)
+  assert.match(items[3].id, /^h[0-9a-f]+$/);
+  assert.match(items[4].id, /^h[0-9a-f]+$/);
+  assert.match(items[5].id, /^h[0-9a-f]+$/);
+
+  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const batch = createBatch(plan);
+  const updated = applyMonitorItems(batch.subtasks[0], items, 1_700_000_001_000);
+  assert.deepEqual(updated.resultLinks, ['https://news.example/safe']);
+  assert.doesNotMatch(updated.resultText, /custom-scheme:|data:|file:|http:\/\/|javascript:/);
+
+  // A JSON array containing only title-less rejected URLs drops all entries instead of rendering raw JSON
+  const onlyRejected = extractFeedItems(JSON.stringify([{ url: 'javascript:alert(1)' }, { link: 'data:text/plain,x' }]));
+  assert.deepEqual(onlyRejected, []);
+});
+
+test('PromptBoard only renders https links in resultLinks anchors', () => {
+  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const batch = createBatch(plan);
+  const subtask = {
+    ...batch.subtasks[0],
+    resultText: 'Results received',
+    resultLinks: [
+      'custom-scheme:canary',
+      'data:text/plain,canary',
+      'file:///etc/passwd',
+      'http://news.example/insecure',
+      'javascript:alert(1)',
+      'https://news.example/safe',
+    ],
+  };
+
+  const noop = () => {};
+  const html = renderToStaticMarkup(
+    createElement(PromptBoard, {
+      batches: [{ ...batch, subtasks: [subtask] }],
+      tokenEpoch: 0,
+      onApprove: noop,
+      onReconfirm: noop,
+      onOpenLaunch: noop,
+      onRetry: noop,
+      onContinue: noop,
+      onDiscover: noop,
+      onCheckNow: noop,
+      onInterval: noop,
+      onDismiss: noop,
+      hasToken: () => false,
+      onSaveToken: noop,
+      onRemoveToken: noop,
+    }),
+  );
+
+  assert.match(html, /href="https:\/\/news\.example\/safe"/);
+  assert.doesNotMatch(html, /href="custom-scheme:/);
+  assert.doesNotMatch(html, /href="data:/);
+  assert.doesNotMatch(html, /href="file:/);
+  assert.doesNotMatch(html, /href="http:/);
+  assert.doesNotMatch(html, /href="javascript:/);
+});
+
+test('redactSecrets supports configurable maxLength and empty/undefined secrets', () => {
+  const longText = `${'a'.repeat(500)} secret-123 Bearer auth-456`;
+  assert.equal(redactSecrets(longText, 'secret-123').length, 400);
+
+  const fullRedacted = redactSecrets(longText, 'secret-123', 12000);
+  assert.ok(fullRedacted.length > 500);
+  assert.equal(fullRedacted.includes('secret-123'), false);
+  assert.equal(fullRedacted.includes('auth-456'), false);
+  assert.match(fullRedacted, /\[token\] Bearer \[token\]$/);
+
+  assert.equal(redactSecrets('Header Bearer leaked-val failed', undefined), 'Header Bearer [token] failed');
+  assert.equal(redactSecrets('Header bearer leaked-val failed', ''), 'Header Bearer [token] failed');
+});
+
+test('discoverMcpTools redacts echoed raw bearer tokens in JSON-RPC errors', async () => {
+  const CANARY_TOKEN = 'canary-mcp-token-marker-9f8e7d';
+
+  const initErrorRes = await discoverMcpTools({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32000, message: `Rejected credential ${CANARY_TOKEN} for session` },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(initErrorRes.ok, false);
+  if (!initErrorRes.ok) {
+    assert.equal(initErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(initErrorRes.error, /Rejected credential \[token\] for session/);
+  }
+
+  const listErrorRes = await discoverMcpTools({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/list') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            error: `Unauthorized token ${CANARY_TOKEN}`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(listErrorRes.ok, false);
+  if (!listErrorRes.ok) {
+    assert.equal(listErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(listErrorRes.error, /Unauthorized token \[token\]/);
+  }
+});
+
+test('callMcpTool redacts echoed raw bearer tokens in JSON-RPC errors and tool outputs without truncating over 400 chars', async () => {
+  const CANARY_TOKEN = 'canary-mcp-token-marker-9f8e7d';
+
+  const initErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32000, message: `Init rejected ${CANARY_TOKEN}` },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(initErrorRes.ok, false);
+  if (!initErrorRes.ok) {
+    assert.equal(initErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(initErrorRes.error, /Init rejected \[token\]/);
+  }
+
+  const rpcErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            error: { code: -32001, message: `Tool call failed for ${CANARY_TOKEN}` },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(rpcErrorRes.ok, false);
+  if (!rpcErrorRes.ok) {
+    assert.equal(rpcErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(rpcErrorRes.error, /Tool call failed for \[token\]/);
+  }
+
+  const toolErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: `Upstream rejected ${CANARY_TOKEN} at https://mcp.example.com/debug?t=${CANARY_TOKEN}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(toolErrorRes.ok, true);
+  if (toolErrorRes.ok) {
+    assert.equal(toolErrorRes.isError, true);
+    assert.equal(toolErrorRes.text.includes(CANARY_TOKEN), false);
+    assert.match(toolErrorRes.text, /Upstream rejected \[token\]/);
+    assert.equal(toolErrorRes.links.some((link) => link.includes(CANARY_TOKEN)), false);
+  }
+
+  const padding = 'x'.repeat(550);
+  const longOutputRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            result: {
+              content: [{ type: 'text', text: `${padding} echoed=${CANARY_TOKEN} https://jobs.example.com/role?auth=${CANARY_TOKEN}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(longOutputRes.ok, true);
+  if (longOutputRes.ok) {
+    assert.equal(longOutputRes.isError, false);
+    assert.ok(longOutputRes.text.length > 550);
+    assert.equal(longOutputRes.text.includes(CANARY_TOKEN), false);
+    assert.match(longOutputRes.text, /echoed=\[token\]/);
+    assert.equal(longOutputRes.links.some((link) => link.includes(CANARY_TOKEN)), false);
+  }
+});
+
+test('parsePublicHttpsUrl blocks IPv6 private/mapped ranges, non-public IPv4, and trailing-dot FQDNs', () => {
+  const blockedUrls = [
+    'https://[::ffff:127.0.0.1]/mcp',
+    'https://[::ffff:7f00:1]/mcp',
+    'https://[::ffff:169.254.169.254]/mcp',
+    'https://[::]/mcp',
+    'https://[::1]/mcp',
+    'https://[fc00::1]/mcp',
+    'https://[fd12:3456:789a::1]/mcp',
+    'https://[fe80::1]/mcp',
+    'https://[ff02::1]/mcp',
+    'https://localhost./mcp',
+    'https://localhost../mcp',
+    'https://sub.localhost./mcp',
+    'https://service.internal./mcp',
+    'https://printer.local./mcp',
+    'https://0.0.0.1/mcp',
+    'https://10.0.0.1/mcp',
+    'https://100.64.0.1/mcp',
+    'https://127.0.0.1/mcp',
+    'https://169.254.169.254/mcp',
+    'https://172.16.0.1/mcp',
+    'https://192.168.1.1/mcp',
+    'https://224.0.0.1/mcp',
+    'https://240.0.0.1/mcp',
+  ];
+
+  for (const url of blockedUrls) {
+    const res = parsePublicHttpsUrl(url);
+    assert.equal(res.ok, false, `expected ${url} to be blocked`);
+    if (!res.ok) {
+      assert.match(res.error, /Private network and localhost/);
+    }
+  }
+
+  assert.equal(isNonPublicIp('::ffff:127.0.0.1'), true);
+  assert.equal(isNonPublicIp('::ffff:7f00:1'), true);
+  assert.equal(isNonPublicIp('fe80::1%eth0'), true);
+  assert.equal(isNonPublicIp('93.184.216.34'), false);
+  assert.equal(isNonPublicIp('2606:2800:220:1:248:1893:25c8:1946'), false);
+  assert.equal(isNonPublicIp('::ffff:93.184.216.34'), false);
+
+  const allowedUrls = [
+    'https://mcp.example.com/mcp',
+    'https://93.184.216.34/mcp',
+    'https://[2606:2800:220:1:248:1893:25c8:1946]/mcp',
+    'https://[::ffff:93.184.216.34]/mcp',
+  ];
+  for (const url of allowedUrls) {
+    const res = parsePublicHttpsUrl(url);
+    assert.equal(res.ok, true, `expected ${url} to be allowed`);
+  }
+});
+
+test('discoverMcpTools and callMcpTool reject hostnames resolving to private or mixed-stack IPs', async () => {
+  const privateCases = [
+    [{ address: '127.0.0.1', family: 4 }],
+    [{ address: '169.254.169.254', family: 4 }],
+    [{ address: '::1', family: 6 }],
+    [{ address: '::ffff:127.0.0.1', family: 6 }],
+    [{ address: 'fc00::1', family: 6 }],
+    [{ address: 'fe80::1', family: 6 }],
+    [
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.5', family: 4 },
+    ],
+    [
+      { address: '93.184.216.34', family: 4 },
+      { address: 'fd00::1', family: 6 },
+    ],
+  ];
+
+  for (const addresses of privateCases) {
+    let fetchCalled = false;
+    const mockFetch = (async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const discovered = await discoverMcpTools({
+      endpointUrl: 'https://rebind.example.com/mcp',
+      lookupImpl: async () => addresses,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(discovered.ok, false, `expected discovery to reject ${JSON.stringify(addresses)}`);
+    if (!discovered.ok) {
+      assert.match(discovered.error, /Private network and localhost/);
+    }
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called when DNS resolves to private IP');
+
+    const called = await callMcpTool({
+      endpointUrl: 'https://rebind.example.com/mcp',
+      toolName: 'search_news',
+      arguments: {},
+      lookupImpl: async () => addresses,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(called.ok, false, `expected callMcpTool to reject ${JSON.stringify(addresses)}`);
+    if (!called.ok) {
+      assert.match(called.error, /Private network and localhost/);
+    }
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called for callMcpTool on private DNS');
+  }
+});
+
+test('rosterForRouting does not silently append unconnected catalog agents', () => {
+  assert.deepEqual(rosterForRouting([]), []);
+  const single = rosterForRouting([
+    {
+      id: 'fs-fo-1',
+      name: 'Fo',
+      description: '',
+      capabilities: ['Purchases'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      availability: 'available',
+    },
+  ]);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].id, 'fs-fo-1');
+  assert.deepEqual(single[0].domains, ['purchase', 'errand']);
+});
+
+test('buildPlan with an empty roster flags all 6 subtask kinds as capability gaps with ranked recommendations', () => {
+  const cases: Array<{ prompt: string; kind: string; topPresetId: string; expectedProtocol: 'MCP' | 'Launch link' }> = [
+    { prompt: 'Find remote frontend jobs', kind: 'jobs', topPresetId: 'himalayas', expectedProtocol: 'MCP' },
+    { prompt: 'Monitor news about AI agents', kind: 'news', topPresetId: 'rss-news', expectedProtocol: 'MCP' },
+    { prompt: 'Order AA batteries on Amazon under $20', kind: 'purchase', topPresetId: 'fo', expectedProtocol: 'MCP' },
+    { prompt: 'Email Alex about tomorrow', kind: 'message', topPresetId: 'fo', expectedProtocol: 'MCP' },
+    { prompt: 'Draft a cover letter for a staff role', kind: 'writing', topPresetId: 'muse', expectedProtocol: 'Launch link' },
+    { prompt: 'Compare React and Svelte tradeoffs', kind: 'general', topPresetId: 'grok', expectedProtocol: 'Launch link' },
+  ];
+
+  const validPresetIds = new Set(ONE_CLICK_CONNECTORS.map((preset) => preset.id));
+
+  for (const item of cases) {
+    const plan = buildPlan(item.prompt, []);
+    assert.equal(plan.needsConfirm, true, item.kind);
+    assert.ok(plan.confirmReasons.some((reason) => /capability gap/i.test(reason)), item.kind);
+    assert.equal(plan.subtasks.length, 1, item.kind);
+    const subtask = plan.subtasks[0];
+    assert.equal(subtask.kind, item.kind);
+    assert.equal(subtask.assignment.mode, 'capability_gap', item.kind);
+    assert.equal(subtask.assignment.agentId, '', item.kind);
+    assert.equal(subtask.assignment.launchUrl, null, item.kind);
+    assert.ok(subtask.recommendations.length >= 1 && subtask.recommendations.length <= 3, item.kind);
+    assert.equal(subtask.recommendations[0].preset.id, item.topPresetId, item.kind);
+    assert.equal(subtask.recommendations[0].protocolLabel, item.expectedProtocol, item.kind);
+    for (const rec of subtask.recommendations) {
+      assert.ok(validPresetIds.has(rec.preset.id));
+    }
+  }
+});
+
+test('buildPlan with a jobs-only web_launch agent flags writing and general prompts as capability gaps with null launchUrl', () => {
+  const jobsOnlyRoster = rosterForRouting([
+    {
+      id: 'fs-jobs-launch',
+      name: 'Jobs Board',
+      description: 'Search remote job openings.',
+      capabilities: ['Job Search'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://jobs.example.com/?q={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const writingPlan = buildPlan('Draft a cover letter', jobsOnlyRoster);
+  assert.equal(writingPlan.needsConfirm, true);
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(writingPlan.subtasks[0].assignment.launchUrl, null);
+  assert.ok(writingPlan.subtasks[0].recommendations.length > 0);
+
+  const generalPlan = buildPlan('Brainstorm product names', jobsOnlyRoster);
+  assert.equal(generalPlan.needsConfirm, true);
+  assert.equal(generalPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(generalPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(generalPlan.subtasks[0].assignment.launchUrl, null);
+  assert.ok(generalPlan.subtasks[0].recommendations.length > 0);
+});
+
+test('connecting recommended presets re-routes subtasks to Firestore agent IDs and excludes connected presets', () => {
+  const prompt = 'Find remote frontend jobs and draft a cover letter';
+  const emptyPlan = buildPlan(prompt, []);
+  assert.equal(emptyPlan.subtasks.length, 2);
+  assert.equal(emptyPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(emptyPlan.subtasks[1].assignment.mode, 'capability_gap');
+
+  const connectedRoster = rosterForRouting([
+    {
+      id: 'fs-himalayas-123',
+      name: 'Himalayas',
+      description: ROUTING_GUIDANCE.jobs,
+      capabilities: ['Job Search', 'Remote Roles', 'Listing Rank'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.himalayas.app/mcp',
+      availability: 'available',
+    },
+    {
+      id: 'fs-muse-456',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing', 'Research Summaries', 'Advice'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const coveredPlan = buildPlan(prompt, connectedRoster);
+  assert.equal(coveredPlan.needsConfirm, false);
+  assert.equal(coveredPlan.subtasks[0].assignment.mode, 'mcp');
+  assert.equal(coveredPlan.subtasks[0].assignment.agentId, 'fs-himalayas-123');
+  assert.equal(coveredPlan.subtasks[1].assignment.mode, 'launch');
+  assert.equal(coveredPlan.subtasks[1].assignment.agentId, 'fs-muse-456');
+
+  const remainingWritingRecs = recommendPresetsForSubtask('writing', 'draft a cover letter', connectedRoster);
+  assert.equal(remainingWritingRecs.some((rec) => rec.preset.id === 'muse'), false);
+});
+
+test('filterPlanToCoveredSubtasks keeps only covered subtasks and clears broken dependencies', () => {
+  const partialRoster = rosterForRouting([
+    {
+      id: 'fs-muse-1',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const mixedPlan = buildPlan('Find remote frontend jobs then draft a cover letter', partialRoster);
+  assert.equal(mixedPlan.subtasks.length, 2);
+  assert.equal(mixedPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(mixedPlan.subtasks[1].assignment.mode, 'launch');
+  assert.equal(mixedPlan.subtasks[1].dependsOnPrevious, true);
+
+  const coveredOnly = filterPlanToCoveredSubtasks(mixedPlan);
+  assert.equal(coveredOnly.subtasks.length, 1);
+  assert.equal(coveredOnly.subtasks[0].kind, 'writing');
+  assert.equal(coveredOnly.subtasks[0].dependsOnPrevious, false);
+  assert.equal(coveredOnly.needsConfirm, false);
+});
+
+test('roster guard blocks MCP execution when agentId is absent from rosterIds and stays blocked on resettle', () => {
+  const plan = buildPlan('Find me a new job', catalogAgents());
+  const batch = createBatch(plan, 1, () => true);
+  const subtask = batch.subtasks[0];
+  assert.equal(subtask.mode, 'mcp');
+  assert.equal(subtask.agentId, 'catalog-himalayas');
+
+  const emptyRosterGuard = guardMcpSubtaskForRoster(subtask, new Set());
+  assert.equal(emptyRosterGuard.allowed, false);
+  if (!emptyRosterGuard.allowed) {
+    assert.equal(emptyRosterGuard.blockedSubtask.status, 'blocked');
+    assert.equal(emptyRosterGuard.blockedSubtask.blockKind, 'no_executor');
+    assert.match(emptyRosterGuard.blockedSubtask.blockedReason || '', /not in your connected roster/i);
+    const settled = resettleBatch({ ...batch, subtasks: [emptyRosterGuard.blockedSubtask] }, () => true);
+    assert.equal(settled.subtasks[0].status, 'blocked');
+    assert.equal(settled.subtasks[0].blockKind, 'no_executor');
+  }
+
+  const connectedGuard = guardMcpSubtaskForRoster(subtask, new Set(['catalog-himalayas']));
+  assert.equal(connectedGuard.allowed, true);
 });
