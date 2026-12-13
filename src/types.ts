@@ -1,4 +1,4 @@
-import { Timestamp } from 'firebase/firestore';
+import type { Timestamp } from 'firebase/firestore';
 
 export type AvailabilityStatus = 'available' | 'busy' | 'offline';
 export type AgentAccentColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate';

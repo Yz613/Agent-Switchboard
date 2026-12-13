@@ -4,7 +4,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const APP_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'App.tsx');
+const APP_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'components/AuthenticatedApp.tsx',
+);
 
 interface JsxTagNode {
   tag: string;
