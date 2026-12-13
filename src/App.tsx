@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   CheckCircle2,
@@ -78,7 +78,8 @@ type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [profileReady, setProfileReady] = useState(false);
+  const profileReadyRef = useRef<Promise<unknown> | null>(null);
+  const completingTaskIdsRef = useRef<Set<string>>(new Set());
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -126,7 +127,8 @@ export default function App() {
       setUser(firebaseUser);
       setAuthReady(true);
       if (!firebaseUser) {
-        setProfileReady(false);
+        profileReadyRef.current = null;
+        completingTaskIdsRef.current.clear();
         setAgents([]);
         setTasks([]);
         setLogs([]);
@@ -141,13 +143,33 @@ export default function App() {
 
   const uid = user?.uid ?? null;
 
+  const waitForProfileReady = async () => {
+    if (profileReadyRef.current) {
+      await profileReadyRef.current;
+      return;
+    }
+    if (user) {
+      const profilePromise = ensureUserProfile(user);
+      profileReadyRef.current = profilePromise;
+      try {
+        await profilePromise;
+      } catch (err) {
+        if (profileReadyRef.current === profilePromise) {
+          profileReadyRef.current = null;
+        }
+        throw err;
+      }
+    }
+  };
+
   const runs = usePromptRuns(
     uid,
     uid
       ? {
           rosterIds: new Set(agents.map((agent) => agent.id)),
-          onAssign: (subtask, priority) =>
-            assignRoutedTask({
+          onAssign: async (subtask, priority) => {
+            await waitForProfileReady();
+            return assignRoutedTask({
               uid,
               title: subtask.title,
               description: subtask.instruction,
@@ -158,29 +180,37 @@ export default function App() {
               assignedAgentName: subtask.agentName,
               matchScore: subtask.score,
               rationale: subtask.rationale,
-            }),
-          onStatus: (taskId, status) => updateTaskStatus(uid, taskId, status),
+            });
+          },
+          onStatus: async (taskId, status) => {
+            await waitForProfileReady();
+            await updateTaskStatus(uid, taskId, status);
+          },
         }
       : null,
   );
 
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady || !user) {
+      profileReadyRef.current = null;
+      return;
+    }
     let cancelled = false;
-    setProfileReady(false);
     setSyncError(null);
 
-    ensureUserProfile(user)
-      .then(() => {
-        if (!cancelled) setProfileReady(true);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setSyncError(
-            err instanceof Error ? err.message : 'Unable to initialize workspace profile.',
-          );
-        }
-      });
+    const profilePromise = ensureUserProfile(user);
+    profileReadyRef.current = profilePromise;
+
+    profilePromise.catch((err) => {
+      if (profileReadyRef.current === profilePromise) {
+        profileReadyRef.current = null;
+      }
+      if (!cancelled) {
+        setSyncError(
+          err instanceof Error ? err.message : 'Unable to initialize workspace profile.',
+        );
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -188,10 +218,9 @@ export default function App() {
   }, [authReady, user]);
 
   useEffect(() => {
-    if (!authReady || !profileReady || !uid) return;
+    if (!authReady || !uid) return;
     setLoadingAgents(true);
     setLoadingTasks(true);
-    setLoadingLogs(true);
 
     const unsubAgents = subscribeToAgents(
       uid,
@@ -217,6 +246,16 @@ export default function App() {
       },
     );
 
+    return () => {
+      unsubAgents();
+      unsubTasks();
+    };
+  }, [authReady, uid]);
+
+  useEffect(() => {
+    if (!authReady || !uid || section !== 'history') return;
+    setLoadingLogs(true);
+
     const unsubLogs = subscribeToRoutingLogs(
       uid,
       (items) => {
@@ -230,11 +269,9 @@ export default function App() {
     );
 
     return () => {
-      unsubAgents();
-      unsubTasks();
       unsubLogs();
     };
-  }, [authReady, profileReady, uid]);
+  }, [authReady, uid, section]);
 
   useEffect(() => {
     if (!uid) return;
@@ -253,22 +290,31 @@ export default function App() {
     });
   }, [uid]);
 
-  const overrideHints = useMemo(
-    () =>
-      logs
-        .filter((l) => l.wasOverridden)
-        .slice(0, 40)
-        .map((l) => ({ prompt: l.prompt, assignedAgentId: l.assignedAgentId })),
-    [logs],
-  );
-
   // Sync completed server runs back to Firestore task status
   useEffect(() => {
-    if (!uid) return;
+    if (!uid) {
+      completingTaskIdsRef.current.clear();
+      return;
+    }
     for (const task of tasks) {
       const run = runsByTaskId[task.id];
-      if (run && run.status === 'completed' && task.status !== 'completed') {
-        void updateTaskStatus(uid, task.id, 'completed');
+      if (
+        run &&
+        run.status === 'completed' &&
+        task.status !== 'completed' &&
+        !completingTaskIdsRef.current.has(task.id)
+      ) {
+        completingTaskIdsRef.current.add(task.id);
+        void waitForProfileReady()
+          .then(() => updateTaskStatus(uid, task.id, 'completed'))
+          .catch((err) => {
+            setSyncError(
+              err instanceof Error ? err.message : 'Failed to sync completed task status.',
+            );
+          })
+          .finally(() => {
+            completingTaskIdsRef.current.delete(task.id);
+          });
       }
     }
   }, [uid, tasks, runsByTaskId]);
@@ -351,6 +397,7 @@ export default function App() {
     if (!uid) return;
     setSeeding(true);
     try {
+      await waitForProfileReady();
       await seedStarterRoster(uid);
       showToast('Starter roster loaded, including Muse, Grokbot, Fo, Himalayas, and RSS News.');
     } catch (err) {
@@ -364,6 +411,7 @@ export default function App() {
     if (!uid) return;
     setQuickConnectingId(preset.id);
     try {
+      await waitForProfileReady();
       const existing = findMatchingAgentForPreset(preset, agents);
       if (existing) {
         await updateAgentConnection(
@@ -386,6 +434,7 @@ export default function App() {
 
   const handleSaveAgent = async (values: AgentFormValues, editingId?: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     if (editingId) {
       await updateAgent(uid, editingId, values);
       showToast(`Updated ${values.name}.`);
@@ -400,6 +449,7 @@ export default function App() {
 
   const handleDeleteAgent = async (agentId: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     const target = agents.find((a) => a.id === agentId);
     await deleteAgent(uid, agentId);
     if (selectedAgentId === agentId) {
@@ -410,6 +460,7 @@ export default function App() {
 
   const handleChangeAvailability = async (agentId: string, availability: AvailabilityStatus) => {
     if (!uid) return;
+    await waitForProfileReady();
     await updateAgentAvailability(uid, agentId, availability);
     const target = agents.find((a) => a.id === agentId);
     if (target) {
@@ -423,6 +474,7 @@ export default function App() {
     connectionType: AgentConnectionType,
   ) => {
     if (!uid) return;
+    await waitForProfileReady();
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
   };
 
@@ -433,6 +485,7 @@ export default function App() {
   ) => {
     if (!uid) return;
     if (task.status !== 'in_progress') {
+      await waitForProfileReady();
       await updateTaskStatus(uid, task.id, 'in_progress');
     }
     const run = await startTaskRun({
@@ -462,6 +515,7 @@ export default function App() {
     targetAgent: AgentRecord,
   ) => {
     if (!uid) return;
+    await waitForProfileReady();
     const chainedTitle = `Follow-up: ${sourceTask.title}`.slice(0, 160);
     const chainedPrompt = `Continue from ${sourceTask.assignedAgentName}'s output on "${sourceTask.title}":\n\n${output}`.slice(
       0,
@@ -506,6 +560,7 @@ export default function App() {
     launchedInBrowser?: boolean;
   }) => {
     if (!uid) return;
+    await waitForProfileReady();
     const { autoRun = true, launchedInBrowser, ...rest } = params;
     const taskId = await assignRoutedTask({
       uid,
@@ -542,6 +597,7 @@ export default function App() {
     agent: AgentRecord;
   }) => {
     if (!uid) return;
+    await waitForProfileReady();
     const taskId = await assignRoutedTask({
       uid,
       title: params.title,
@@ -569,6 +625,7 @@ export default function App() {
 
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
     if (!uid) return;
+    await waitForProfileReady();
     await updateTaskStatus(uid, taskId, status);
     if (status === 'completed') {
       const updatedRun = await completeTaskRun(taskId).catch(() => null);
@@ -581,18 +638,21 @@ export default function App() {
 
   const handleReassignTask = async (taskId: string, agentId: string, agentName: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     await reassignTask(uid, taskId, agentId, agentName);
     showToast(`Moved task to ${agentName}.`);
   };
 
   const handleDeleteTask = async (taskId: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     await deleteTask(uid, taskId);
     showToast('Task removed.');
   };
 
   const handleDeleteLog = async (logId: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     await deleteRoutingLog(uid, logId);
     showToast('History entry removed.');
   };
