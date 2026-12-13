@@ -289,7 +289,7 @@ export function AgentModal({
                 value={form.name}
                 onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
                 placeholder="e.g., Grokbot, Muse, Instinct"
-                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
 
@@ -306,7 +306,7 @@ export function AgentModal({
                     availability: e.target.value as AvailabilityStatus,
                   }))
                 }
-                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               >
                 <option value="available">Available</option>
                 <option value="busy">Busy</option>
@@ -360,7 +360,7 @@ export function AgentModal({
                       ? 'https://mcp.example.com/mcp'
                       : 'https://grok.com/?q={{prompt}}'
                 }
-                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
               {form.connectionType === 'webhook' && (
                 <button
@@ -395,7 +395,7 @@ export function AgentModal({
               value={form.tagline}
               onChange={(e) => setForm((prev) => ({ ...prev, tagline: e.target.value }))}
               placeholder="e.g., Real-time research, technical synthesis, and market intelligence"
-              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
             />
           </div>
 
@@ -411,7 +411,7 @@ export function AgentModal({
               value={form.description}
               onChange={(e) => setForm((prev) => ({ ...prev, description: e.target.value }))}
               placeholder="Explain when this agent should own a task."
-              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 resize-none"
+              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600 resize-none"
             />
           </div>
 
@@ -433,7 +433,7 @@ export function AgentModal({
                   }
                 }}
                 placeholder="Type a skill (e.g., Copywriting, SQL, Triage) and press Add"
-                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
               <button
                 type="button"
