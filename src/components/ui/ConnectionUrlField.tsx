@@ -58,7 +58,7 @@ export function ConnectionUrlField({
         value={mode}
         disabled={disabled}
         onChange={(e) => onModeChange(e.target.value as ConnectionMode)}
-        className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+        className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
       >
         <option value="web_launch">Launch link</option>
         <option value="mcp">MCP executor</option>
@@ -74,7 +74,7 @@ export function ConnectionUrlField({
         disabled={disabled}
         onChange={(e) => onUrlChange(e.target.value)}
         placeholder={resolvedPlaceholder}
-        className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+        className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
       />
     </>
   );

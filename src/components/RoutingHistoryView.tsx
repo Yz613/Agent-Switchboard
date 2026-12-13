@@ -11,15 +11,17 @@ interface RoutingHistoryViewProps {
   onGoToRouter: () => void;
 }
 
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 function formatLogTime(log: RoutingLogRecord): string {
   const date = log.createdAt?.toDate();
   if (!date) return 'Just now';
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(date);
+  return LOG_TIME_FORMATTER.format(date);
 }
 
 export function formatDeleteLogLabel(prompt: string, assignedAgentName: string): string {
