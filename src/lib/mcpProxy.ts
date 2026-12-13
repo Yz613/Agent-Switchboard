@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl.ts';
 
 export interface McpTool {
@@ -11,6 +12,11 @@ export interface McpTool {
 
 type FetchImpl = typeof fetch;
 
+type DiscoverResult = { ok: true; tools: McpTool[] } | { ok: false; error: string };
+type CallResult =
+  | { ok: true; text: string; links: string[]; isError: boolean }
+  | { ok: false; error: string };
+
 interface RpcOk {
   ok: true;
   payload: unknown;
@@ -21,24 +27,100 @@ interface RpcFail {
   ok: false;
   error: string;
   sessionId: string | null;
+  status?: number;
 }
 
-const PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
+interface CachedMcpSession {
+  sessionId: string | null;
+  protocolVersion: string;
+  tools: McpTool[] | null;
+  sessionUpdatedAt: number;
+  toolsUpdatedAt: number;
+}
 
-export async function discoverMcpTools(params: {
-  endpointUrl: string;
-  token?: string;
-  fetchImpl?: FetchImpl;
-}): Promise<{ ok: true; tools: McpTool[] } | { ok: false; error: string }> {
-  const checked = parsePublicHttpsUrl(params.endpointUrl);
-  if (!checked.ok) return checked;
-  const fetchImpl = params.fetchImpl ?? fetch;
-  const token = params.token?.trim() || undefined;
+const PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
+export const MCP_CACHE_MAX_ENTRIES = 100;
+export const MCP_TOOL_TTL_MS = 5 * 60 * 1000;
+export const MCP_SESSION_TTL_MS = 10 * 60 * 1000;
 
-  let sessionId: string | null = null;
+const sessionCache = new Map<string, CachedMcpSession>();
+const inFlightDiscover = new Map<string, Promise<DiscoverResult>>();
+
+export function clearMcpCache(): void {
+  sessionCache.clear();
+  inFlightDiscover.clear();
+}
+
+export function getMcpCacheSize(): number {
+  return sessionCache.size;
+}
+
+function buildCacheKey(url: URL, token: string | undefined): string {
+  const tokenHash = token ? createHash('sha256').update(token).digest('hex') : 'anon';
+  return `${url.toString()}::${tokenHash}`;
+}
+
+function getValidCacheEntry(key: string, now: number): CachedMcpSession | undefined {
+  const entry = sessionCache.get(key);
+  if (!entry) return undefined;
+  if (now - entry.sessionUpdatedAt >= MCP_SESSION_TTL_MS) {
+    sessionCache.delete(key);
+    return undefined;
+  }
+  // Touch LRU order.
+  sessionCache.delete(key);
+  sessionCache.set(key, entry);
+  return entry;
+}
+
+function setCacheEntry(key: string, entry: CachedMcpSession): void {
+  if (sessionCache.has(key)) {
+    sessionCache.delete(key);
+  } else if (sessionCache.size >= MCP_CACHE_MAX_ENTRIES) {
+    const oldestKey = sessionCache.keys().next().value;
+    if (oldestKey !== undefined) sessionCache.delete(oldestKey);
+  }
+  sessionCache.set(key, entry);
+}
+
+function cloneTools(tools: McpTool[]): McpTool[] {
+  return tools.map((tool) => ({
+    ...tool,
+    ...(tool.inputSchema ? { inputSchema: { ...tool.inputSchema } } : {}),
+  }));
+}
+
+function isSessionInvalidStatus(status?: number): boolean {
+  return status === 400 || status === 401 || status === 404;
+}
+
+function isSessionInvalidRpcError(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || !('error' in payload)) return false;
+  const error = (payload as { error?: { message?: string } | string }).error;
+  const message =
+    typeof error === 'string'
+      ? error
+      : error && typeof error.message === 'string'
+        ? error.message
+        : '';
+  if (!message) return false;
+  return (
+    /\b(invalid|expired|unknown|missing|closed|terminated|stale)\b.*\bsession\b/i.test(message) ||
+    /\bsession\b.*\b(invalid|expired|not\s*found|unknown|missing|closed|terminated|stale|required)\b/i.test(
+      message,
+    ) ||
+    /\b(not\s+initialized|uninitialized|server\s+not\s+initialized|initialize\s+first)\b/i.test(message)
+  );
+}
+
+async function initializeSession(
+  fetchImpl: FetchImpl,
+  url: URL,
+  token: string | undefined,
+): Promise<{ ok: true; sessionId: string | null; protocolVersion: string } | { ok: false; error: string }> {
   let lastError = 'The MCP server did not accept the connection.';
   for (const protocolVersion of PROTOCOL_VERSIONS) {
-    const init = await rpc(fetchImpl, checked.url, token, sessionId, {
+    const init = await rpc(fetchImpl, url, token, null, {
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
@@ -48,35 +130,121 @@ export async function discoverMcpTools(params: {
         clientInfo: { name: 'switchboard', version: '1.0.0' },
       },
     });
-    sessionId = init.sessionId;
     if (!init.ok) {
       lastError = init.error;
       continue;
     }
-    const initError = rpcErrorMessage(init.payload);
+    const initError = rpcErrorMessage(init.payload, token);
     if (initError) {
       lastError = initError;
       continue;
     }
 
-    await rpc(fetchImpl, checked.url, token, sessionId, {
+    const notified = await rpc(fetchImpl, url, token, init.sessionId, {
       jsonrpc: '2.0',
       method: 'notifications/initialized',
     });
-
-    const listed = await rpc(fetchImpl, checked.url, token, sessionId, {
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/list',
-      params: {},
-    });
-    if (!listed.ok) return { ok: false, error: listed.error };
-    const listError = rpcErrorMessage(listed.payload);
-    if (listError) return { ok: false, error: listError };
-    return { ok: true, tools: readTools(listed.payload) };
+    const sessionId = notified.sessionId ?? init.sessionId;
+    return { ok: true, sessionId, protocolVersion };
   }
 
   return { ok: false, error: lastError };
+}
+
+export async function discoverMcpTools(params: {
+  endpointUrl: string;
+  token?: string;
+  forceRefresh?: boolean;
+  fetchImpl?: FetchImpl;
+  now?: () => number;
+}): Promise<DiscoverResult> {
+  const checked = parsePublicHttpsUrl(params.endpointUrl);
+  if (!checked.ok) return checked;
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const token = params.token?.trim() || undefined;
+  const forceRefresh = params.forceRefresh === true;
+  const nowFn = params.now ?? Date.now;
+  const now = nowFn();
+  const cacheKey = buildCacheKey(checked.url, token);
+
+  const cached = getValidCacheEntry(cacheKey, now);
+  if (!forceRefresh && cached?.tools && now - cached.toolsUpdatedAt < MCP_TOOL_TTL_MS) {
+    return { ok: true, tools: cloneTools(cached.tools) };
+  }
+
+  if (!forceRefresh) {
+    const existing = inFlightDiscover.get(cacheKey);
+    if (existing) {
+      const result = await existing;
+      return result.ok ? { ok: true, tools: cloneTools(result.tools) } : result;
+    }
+  }
+
+  const runDiscovery = async (): Promise<DiscoverResult> => {
+    const attemptList = async (sessionId: string | null) =>
+      rpc(fetchImpl, checked.url, token, sessionId, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {},
+      });
+
+    const currentCached = getValidCacheEntry(cacheKey, nowFn());
+    if (currentCached) {
+      const listed = await attemptList(currentCached.sessionId);
+      if (listed.ok && !rpcErrorMessage(listed.payload, token)) {
+        const stamp = nowFn();
+        const tools = readTools(listed.payload);
+        setCacheEntry(cacheKey, {
+          sessionId: listed.sessionId ?? currentCached.sessionId,
+          protocolVersion: currentCached.protocolVersion,
+          tools,
+          sessionUpdatedAt: stamp,
+          toolsUpdatedAt: stamp,
+        });
+        return { ok: true, tools: cloneTools(tools) };
+      }
+      const recoverable =
+        (!listed.ok && isSessionInvalidStatus(listed.status)) ||
+        (listed.ok && isSessionInvalidRpcError(listed.payload));
+      if (!recoverable) {
+        if (!listed.ok) return { ok: false, error: listed.error };
+        const listError = rpcErrorMessage(listed.payload, token);
+        return { ok: false, error: listError ?? 'Tool discovery failed.' };
+      }
+      sessionCache.delete(cacheKey);
+    }
+
+    const initialized = await initializeSession(fetchImpl, checked.url, token);
+    if (!initialized.ok) return initialized;
+
+    const listed = await attemptList(initialized.sessionId);
+    if (!listed.ok) return { ok: false, error: listed.error };
+    const listError = rpcErrorMessage(listed.payload, token);
+    if (listError) return { ok: false, error: listError };
+
+    const stamp = nowFn();
+    const tools = readTools(listed.payload);
+    setCacheEntry(cacheKey, {
+      sessionId: listed.sessionId ?? initialized.sessionId,
+      protocolVersion: initialized.protocolVersion,
+      tools,
+      sessionUpdatedAt: stamp,
+      toolsUpdatedAt: stamp,
+    });
+    return { ok: true, tools: cloneTools(tools) };
+  };
+
+  const promise = runDiscovery();
+  inFlightDiscover.set(cacheKey, promise);
+  try {
+    const result = await promise;
+    return result.ok ? { ok: true, tools: cloneTools(result.tools) } : result;
+  } finally {
+    if (inFlightDiscover.get(cacheKey) === promise) {
+      inFlightDiscover.delete(cacheKey);
+    }
+  }
 }
 
 export async function callMcpTool(params: {
@@ -85,9 +253,8 @@ export async function callMcpTool(params: {
   toolName: string;
   arguments: Record<string, unknown>;
   fetchImpl?: FetchImpl;
-}): Promise<
-  { ok: true; text: string; links: string[]; isError: boolean } | { ok: false; error: string }
-> {
+  now?: () => number;
+}): Promise<CallResult> {
   const checked = parsePublicHttpsUrl(params.endpointUrl);
   if (!checked.ok) return checked;
   const toolName = params.toolName.trim().slice(0, 120);
@@ -95,40 +262,97 @@ export async function callMcpTool(params: {
 
   const fetchImpl = params.fetchImpl ?? fetch;
   const token = params.token?.trim() || undefined;
-  const init = await rpc(fetchImpl, checked.url, token, null, {
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
-      protocolVersion: PROTOCOL_VERSIONS[0],
-      capabilities: {},
-      clientInfo: { name: 'switchboard', version: '1.0.0' },
-    },
-  });
-  if (!init.ok) return { ok: false, error: init.error };
+  const nowFn = params.now ?? Date.now;
+  const cacheKey = buildCacheKey(checked.url, token);
 
-  await rpc(fetchImpl, checked.url, token, init.sessionId, {
-    jsonrpc: '2.0',
-    method: 'notifications/initialized',
+  const sendToolCall = (sessionId: string | null) =>
+    rpc(fetchImpl, checked.url, token, sessionId, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: toolName,
+        arguments: params.arguments,
+      },
+    });
+
+  const formatCallSuccess = (
+    called: RpcOk,
+    protocolVersion: string,
+    existingTools: McpTool[] | null,
+    existingToolsUpdatedAt: number,
+  ): CallResult => {
+    const stamp = nowFn();
+    setCacheEntry(cacheKey, {
+      sessionId: called.sessionId,
+      protocolVersion,
+      tools: existingTools,
+      sessionUpdatedAt: stamp,
+      toolsUpdatedAt: existingToolsUpdatedAt,
+    });
+    const result = unwrapResult(called.payload);
+    const isError = Boolean(
+      result && typeof result === 'object' && (result as { isError?: boolean }).isError,
+    );
+    const text = textFromResult(result).slice(0, 12000);
+    return { ok: true, text, links: extractUrls(text).slice(0, 20), isError };
+  };
+
+  const cached = getValidCacheEntry(cacheKey, nowFn());
+  if (cached) {
+    const called = await sendToolCall(cached.sessionId);
+    const callError = called.ok ? rpcErrorMessage(called.payload, token) : null;
+    if (called.ok && !callError) {
+      return formatCallSuccess(called, cached.protocolVersion, cached.tools, cached.toolsUpdatedAt);
+    }
+
+    const recoverable =
+      (!called.ok && isSessionInvalidStatus(called.status)) ||
+      (called.ok && isSessionInvalidRpcError(called.payload));
+    if (!recoverable) {
+      if (!called.ok) return { ok: false, error: called.error };
+      return { ok: false, error: callError ?? 'The tool call failed.' };
+    }
+
+    // Evict stale session, re-initialize once, and retry tools/call once.
+    sessionCache.delete(cacheKey);
+    const reinit = await initializeSession(fetchImpl, checked.url, token);
+    if (!reinit.ok) return reinit;
+
+    const retryStamp = nowFn();
+    setCacheEntry(cacheKey, {
+      sessionId: reinit.sessionId,
+      protocolVersion: reinit.protocolVersion,
+      tools: null,
+      sessionUpdatedAt: retryStamp,
+      toolsUpdatedAt: 0,
+    });
+
+    const retried = await sendToolCall(reinit.sessionId);
+    if (!retried.ok) return { ok: false, error: retried.error };
+    const retryError = rpcErrorMessage(retried.payload, token);
+    if (retryError) return { ok: false, error: retryError };
+    return formatCallSuccess(retried, reinit.protocolVersion, null, 0);
+  }
+
+  const initialized = await initializeSession(fetchImpl, checked.url, token);
+  if (!initialized.ok) return initialized;
+
+  const initStamp = nowFn();
+  setCacheEntry(cacheKey, {
+    sessionId: initialized.sessionId,
+    protocolVersion: initialized.protocolVersion,
+    tools: null,
+    sessionUpdatedAt: initStamp,
+    toolsUpdatedAt: 0,
   });
 
-  const called = await rpc(fetchImpl, checked.url, token, init.sessionId, {
-    jsonrpc: '2.0',
-    id: 3,
-    method: 'tools/call',
-    params: {
-      name: toolName,
-      arguments: params.arguments,
-    },
-  });
-  if (!called.ok) return called;
-  const callError = rpcErrorMessage(called.payload);
+  const called = await sendToolCall(initialized.sessionId);
+  if (!called.ok) return { ok: false, error: called.error };
+  const callError = rpcErrorMessage(called.payload, token);
   if (callError) return { ok: false, error: callError };
 
-  const result = unwrapResult(called.payload);
-  const isError = Boolean(result && typeof result === 'object' && (result as { isError?: boolean }).isError);
-  const text = textFromResult(result).slice(0, 12000);
-  return { ok: true, text, links: extractUrls(text).slice(0, 20), isError };
+  return formatCallSuccess(called, initialized.protocolVersion, null, 0);
 }
 
 export function extractUrls(text: string): string[] {
@@ -169,6 +393,7 @@ async function rpc(
     if (!response.ok) {
       return {
         ok: false,
+        status: response.status,
         error: redactSecrets(
           `MCP server returned HTTP ${response.status}${body ? `: ${body.slice(0, 180)}` : ''}`,
           token,
@@ -217,11 +442,11 @@ function unwrapResult(payload: unknown): unknown {
   return payload;
 }
 
-function rpcErrorMessage(payload: unknown): string | null {
+function rpcErrorMessage(payload: unknown, token?: string): string | null {
   if (!payload || typeof payload !== 'object' || !('error' in payload)) return null;
   const error = (payload as { error?: { message?: string } | string }).error;
-  if (typeof error === 'string') return redactSecrets(error);
-  if (error && typeof error.message === 'string') return redactSecrets(error.message);
+  if (typeof error === 'string') return redactSecrets(error, token);
+  if (error && typeof error.message === 'string') return redactSecrets(error.message, token);
   return 'The MCP server returned an error.';
 }
 

@@ -799,10 +799,11 @@ async function startServer() {
   });
 
   app.post('/api/mcp/discover', async (req, res) => {
-    const body = (req.body ?? {}) as { endpointUrl?: string; token?: string };
+    const body = (req.body ?? {}) as { endpointUrl?: string; token?: string; forceRefresh?: boolean };
     const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl : '';
     const token = typeof body.token === 'string' ? body.token : undefined;
-    const discovered = await discoverMcpTools({ endpointUrl, token });
+    const forceRefresh = body.forceRefresh === true;
+    const discovered = await discoverMcpTools({ endpointUrl, token, forceRefresh });
     return res.status(discovered.ok ? 200 : 502).json(discovered);
   });
 
