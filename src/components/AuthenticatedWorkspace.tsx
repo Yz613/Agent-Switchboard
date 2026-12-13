@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
@@ -6,12 +6,16 @@ import {
   Link2,
   LogOut,
   Plus,
-  X,
   Zap,
 } from 'lucide-react';
 import { AgentModal } from './AgentModal';
+import { InlineFeedback } from './InlineFeedback';
+import { SkipLink } from './SkipLink';
 import { PromptBoard } from './PromptBoard';
 import { TaskCommandBar } from './TaskCommandBar';
+import { ToastRegion } from './ToastRegion';
+import { CapacityBar } from './ui/CapacityBar';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 const AgentDetailView = lazy(() =>
   import('./AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
@@ -79,7 +83,8 @@ interface AuthenticatedWorkspaceProps {
 }
 
 export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspaceProps) {
-  const [profileReady, setProfileReady] = useState(false);
+  const profileReadyRef = useRef<Promise<unknown> | null>(null);
+  const completingTaskIdsRef = useRef<Set<string>>(new Set());
 
   const [agents, setAgents] = useState<AgentRecord[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
@@ -108,24 +113,45 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [quickConnectingId, setQuickConnectingId] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; id: number } | null>(null);
+  const toastCounterRef = useRef(0);
 
   const showToast = (msg: string) => {
-    setToastMessage(msg);
+    toastCounterRef.current += 1;
+    setToast({ message: msg, id: toastCounterRef.current });
   };
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const timer = window.setTimeout(() => setToastMessage(null), 3400);
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3400);
     return () => window.clearTimeout(timer);
-  }, [toastMessage]);
+  }, [toast]);
 
   const uid = user.uid;
+  const rosterIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
+
+  const waitForProfileReady = async () => {
+    if (profileReadyRef.current) {
+      await profileReadyRef.current;
+      return;
+    }
+    const profilePromise = ensureUserProfile(user);
+    profileReadyRef.current = profilePromise;
+    try {
+      await profilePromise;
+    } catch (err) {
+      if (profileReadyRef.current === profilePromise) {
+        profileReadyRef.current = null;
+      }
+      throw err;
+    }
+  };
 
   const runs = usePromptRuns(uid, {
-    rosterIds: new Set(agents.map((agent) => agent.id)),
-    onAssign: (subtask, priority) =>
-      assignRoutedTask({
+    rosterIds,
+    onAssign: async (subtask, priority) => {
+      await waitForProfileReady();
+      return assignRoutedTask({
         uid,
         title: subtask.title,
         description: subtask.instruction,
@@ -136,26 +162,31 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
         assignedAgentName: subtask.agentName,
         matchScore: subtask.score,
         rationale: subtask.rationale,
-      }),
-    onStatus: (taskId, status) => updateTaskStatus(uid, taskId, status),
+      });
+    },
+    onStatus: async (taskId, status) => {
+      await waitForProfileReady();
+      await updateTaskStatus(uid, taskId, status);
+    },
   });
 
   useEffect(() => {
     let cancelled = false;
-    setProfileReady(false);
     setSyncError(null);
 
-    ensureUserProfile(user)
-      .then(() => {
-        if (!cancelled) setProfileReady(true);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setSyncError(
-            err instanceof Error ? err.message : 'Unable to initialize workspace profile.',
-          );
-        }
-      });
+    const profilePromise = ensureUserProfile(user);
+    profileReadyRef.current = profilePromise;
+
+    profilePromise.catch((err) => {
+      if (profileReadyRef.current === profilePromise) {
+        profileReadyRef.current = null;
+      }
+      if (!cancelled) {
+        setSyncError(
+          err instanceof Error ? err.message : 'Unable to initialize workspace profile.',
+        );
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -163,10 +194,8 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   }, [user]);
 
   useEffect(() => {
-    if (!profileReady) return;
     setLoadingAgents(true);
     setLoadingTasks(true);
-    setLoadingLogs(true);
 
     const unsubAgents = subscribeToAgents(
       uid,
@@ -192,6 +221,16 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
       },
     );
 
+    return () => {
+      unsubAgents();
+      unsubTasks();
+    };
+  }, [uid]);
+
+  useEffect(() => {
+    if (section !== 'history') return;
+    setLoadingLogs(true);
+
     const unsubLogs = subscribeToRoutingLogs(
       uid,
       (items) => {
@@ -205,21 +244,27 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
     );
 
     return () => {
-      unsubAgents();
-      unsubTasks();
       unsubLogs();
     };
-  }, [profileReady, uid]);
+  }, [uid, section]);
 
   useEffect(() => {
     return subscribeToRunStream({
       onSnapshot: (runs, nextProviders) => {
         setProviders(nextProviders);
-        const nextMap: Record<string, TaskRunRecord> = {};
-        for (const run of runs) {
-          nextMap[run.taskId] = run;
-        }
-        setRunsByTaskId(nextMap);
+        setRunsByTaskId((prev) => {
+          const nextMap: Record<string, TaskRunRecord> = {};
+          for (const run of runs) {
+            const existing = prev[run.taskId];
+            nextMap[run.taskId] =
+              run.output === undefined &&
+              existing?.output !== undefined &&
+              existing.startedAt === run.startedAt
+                ? { ...run, output: existing.output }
+                : run;
+          }
+          return nextMap;
+        });
       },
       onRunUpdate: (run) => {
         setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }));
@@ -227,21 +272,27 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
     });
   }, [uid]);
 
-  const overrideHints = useMemo(
-    () =>
-      logs
-        .filter((l) => l.wasOverridden)
-        .slice(0, 40)
-        .map((l) => ({ prompt: l.prompt, assignedAgentId: l.assignedAgentId })),
-    [logs],
-  );
-
   // Sync completed server runs back to Firestore task status
   useEffect(() => {
     for (const task of tasks) {
       const run = runsByTaskId[task.id];
-      if (run && run.status === 'completed' && task.status !== 'completed') {
-        void updateTaskStatus(uid, task.id, 'completed');
+      if (
+        run &&
+        run.status === 'completed' &&
+        task.status !== 'completed' &&
+        !completingTaskIdsRef.current.has(task.id)
+      ) {
+        completingTaskIdsRef.current.add(task.id);
+        void waitForProfileReady()
+          .then(() => updateTaskStatus(uid, task.id, 'completed'))
+          .catch((err) => {
+            setSyncError(
+              err instanceof Error ? err.message : 'Failed to sync completed task status.',
+            );
+          })
+          .finally(() => {
+            completingTaskIdsRef.current.delete(task.id);
+          });
       }
     }
   }, [uid, tasks, runsByTaskId]);
@@ -304,6 +355,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   const handleSeedStarter = async () => {
     setSeeding(true);
     try {
+      await waitForProfileReady();
       await seedStarterRoster(uid);
       showToast('Starter roster loaded, including Muse, Grokbot, Fo, Himalayas, and RSS News.');
     } catch (err) {
@@ -316,6 +368,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   const handleQuickConnectPreset = async (preset: ConnectorPreset) => {
     setQuickConnectingId(preset.id);
     try {
+      await waitForProfileReady();
       const existing = findMatchingAgentForPreset(preset, agents);
       if (existing) {
         await updateAgentConnection(
@@ -337,6 +390,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   };
 
   const handleSaveAgent = async (values: AgentFormValues, editingId?: string) => {
+    await waitForProfileReady();
     if (editingId) {
       await updateAgent(uid, editingId, values);
       showToast(`Updated ${values.name}.`);
@@ -350,6 +404,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   };
 
   const handleDeleteAgent = async (agentId: string) => {
+    await waitForProfileReady();
     const target = agents.find((a) => a.id === agentId);
     await deleteAgent(uid, agentId);
     if (selectedAgentId === agentId) {
@@ -359,6 +414,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   };
 
   const handleChangeAvailability = async (agentId: string, availability: AvailabilityStatus) => {
+    await waitForProfileReady();
     await updateAgentAvailability(uid, agentId, availability);
     const target = agents.find((a) => a.id === agentId);
     if (target) {
@@ -371,6 +427,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
     endpointUrl: string,
     connectionType: AgentConnectionType,
   ) => {
+    await waitForProfileReady();
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
   };
 
@@ -380,6 +437,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
     launchedInBrowser?: boolean,
   ) => {
     if (task.status !== 'in_progress') {
+      await waitForProfileReady();
       await updateTaskStatus(uid, task.id, 'in_progress');
     }
     const run = await startTaskRun({
@@ -408,6 +466,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
     output: string,
     targetAgent: AgentRecord,
   ) => {
+    await waitForProfileReady();
     const chainedTitle = `Follow-up: ${sourceTask.title}`.slice(0, 160);
     const chainedPrompt = `Continue from ${sourceTask.assignedAgentName}'s output on "${sourceTask.title}":\n\n${output}`.slice(
       0,
@@ -438,54 +497,13 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
     showToast(`Chained output to ${targetAgent.name} and started run.`);
   };
 
-  const handleAssignTask = async (params: {
-    title: string;
-    description: string;
-    priority: TaskPriority;
-    recommendedAgentId: string;
-    recommendedAgentName: string;
-    assignedAgentId: string;
-    assignedAgentName: string;
-    matchScore: number;
-    rationale: string;
-    autoRun?: boolean;
-    launchedInBrowser?: boolean;
-  }) => {
-    const { autoRun = true, launchedInBrowser, ...rest } = params;
-    const taskId = await assignRoutedTask({
-      uid,
-      ...rest,
-      initialStatus: autoRun ? 'in_progress' : 'queued',
-    });
-
-    if (autoRun) {
-      const targetAgent = agents.find((a) => a.id === rest.assignedAgentId);
-      if (targetAgent) {
-        const run = await startTaskRun({
-          taskId,
-          taskTitle: rest.title,
-          prompt: rest.description || rest.title,
-          priority: rest.priority,
-          matchScore: rest.matchScore,
-          launchedInBrowser,
-          agent: targetAgent,
-        });
-        setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
-        showToast(`Routed & running "${rest.title}" on ${targetAgent.name}.`);
-        return taskId;
-      }
-    }
-
-    showToast(`Assigned "${rest.title}" to ${rest.assignedAgentName}.`);
-    return taskId;
-  };
-
   const handleDirectAssignTask = async (params: {
     title: string;
     description: string;
     priority: TaskPriority;
     agent: AgentRecord;
   }) => {
+    await waitForProfileReady();
     const taskId = await assignRoutedTask({
       uid,
       title: params.title,
@@ -512,6 +530,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   };
 
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
+    await waitForProfileReady();
     await updateTaskStatus(uid, taskId, status);
     if (status === 'completed') {
       const updatedRun = await completeTaskRun(taskId).catch(() => null);
@@ -523,16 +542,19 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
   };
 
   const handleReassignTask = async (taskId: string, agentId: string, agentName: string) => {
+    await waitForProfileReady();
     await reassignTask(uid, taskId, agentId, agentName);
     showToast(`Moved task to ${agentName}.`);
   };
 
   const handleDeleteTask = async (taskId: string) => {
+    await waitForProfileReady();
     await deleteTask(uid, taskId);
     showToast('Task removed.');
   };
 
   const handleDeleteLog = async (logId: string) => {
+    await waitForProfileReady();
     await deleteRoutingLog(uid, logId);
     showToast('History entry removed.');
   };
@@ -561,6 +583,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
+      <SkipLink />
       {/* Clean 3-Zone Top Bar */}
       <header className="sticky top-0 z-20 h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200">
         <div className="max-w-6xl mx-auto h-full px-4 sm:px-8 flex items-center justify-between gap-6">
@@ -591,6 +614,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                 <button
                   key={nav.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     setSelectedAgentId(null);
                     setSection(nav.id);
@@ -630,13 +654,17 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8">
-        {syncError && (
-          <div
-            role="alert"
-            className="p-4 rounded-xl border border-red-200 bg-red-50 flex items-center justify-between gap-4 text-sm text-red-800"
-          >
-            <span className="break-words">{syncError}</span>
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8 focus:outline-none"
+      >
+        <InlineFeedback
+          variant="error"
+          layout="banner"
+          message={syncError}
+          className="p-4 rounded-xl text-sm"
+          action={
             <button
               type="button"
               onClick={() => setSyncError(null)}
@@ -644,8 +672,8 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
             >
               Dismiss
             </button>
-          </div>
-        )}
+          }
+        />
 
         {/* CENTRALIZED TASKS & LIVE RUNS VIEW */}
         {section === 'runs' && (
@@ -655,6 +683,9 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
               agents={agents}
               runsByTaskId={runsByTaskId}
               providers={providers}
+              onRunLoaded={(run) =>
+                setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }))
+              }
               onRunTask={handleRunTask}
               onCancelRun={handleCancelRun}
               onChainToAgent={handleChainToAgent}
@@ -671,6 +702,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
         {section === 'dashboard' && selectedAgent && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading agent...</div>}>
             <AgentDetailView
+              uid={user.uid}
               agent={selectedAgent}
               allAgents={agents}
               tasks={tasks}
@@ -695,17 +727,23 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
             <div className="bg-white border border-slate-200 rounded-2xl px-5 py-7 sm:px-10 sm:py-8">
               <TaskCommandBar
                 agents={agents}
+                activeTaskCountByAgent={activeTaskCountByAgent}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}
                 onDraftPriorityChange={setDraftPriority}
                 onStart={runs.start}
+                onQuickConnectPreset={handleQuickConnectPreset}
+                quickConnectingId={quickConnectingId}
+                onOpenConnections={() => {
+                  setSelectedAgentId(null);
+                  setSection('connections');
+                }}
               />
             </div>
 
             <PromptBoard
               batches={runs.batches}
-              now={runs.now}
               tokenEpoch={runs.tokenEpoch}
               onApprove={runs.approve}
               onReconfirm={runs.reconfirm}
@@ -716,6 +754,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
               onCheckNow={(batchId, subtaskId) => void runs.checkNow(batchId, subtaskId)}
               onInterval={runs.setMonitorInterval}
               onDismiss={runs.dismissBatch}
+              hasToken={runs.hasToken}
               onSaveToken={runs.saveToken}
               onRemoveToken={runs.removeToken}
             />
@@ -768,8 +807,12 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                 </div>
 
                 {agents.length > 0 && (
-                  <div className="flex items-center gap-1 p-1 bg-slate-200/60 rounded-lg self-start overflow-x-auto max-w-full">
-                    {(
+                  <SegmentedControl
+                    ariaLabel="Filter agents by status"
+                    variant="muted"
+                    value={boardFilter}
+                    onChange={setBoardFilter}
+                    options={
                       [
                         { id: 'all', label: 'All' },
                         { id: 'running', label: 'Active work' },
@@ -777,21 +820,8 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                         { id: 'busy', label: 'Busy' },
                         { id: 'offline', label: 'Offline' },
                       ] as const
-                    ).map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setBoardFilter(f.id)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          boardFilter === f.id
-                            ? 'bg-white text-slate-950 shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    ))}
-                  </div>
+                    }
+                  />
                 )}
               </div>
 
@@ -862,26 +892,11 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                     const connType = resolveConnectionType(agent);
                     const launchUrl =
                       connType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
-                    const utilization = Math.min(
-                      100,
-                      Math.round(
-                        (runningList.length / Math.max(1, agent.maxConcurrentTasks)) * 100,
-                      ),
-                    );
 
                     return (
                       <article
                         key={agent.id}
-                        onClick={() => openAgentDetail(agent.id)}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            openAgentDetail(agent.id);
-                          }
-                        }}
-                        className="group bg-white border border-slate-200 hover:border-slate-400 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer text-left"
+                        className="relative group bg-white border border-slate-200 hover:border-slate-400 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors text-left focus-within:ring-2 focus-within:ring-blue-600 focus-within:ring-offset-2"
                       >
                         <div>
                           {/* Agent Header */}
@@ -894,7 +909,13 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                               </div>
                               <div className="min-w-0">
                                 <h3 className="text-base font-bold text-slate-950 group-hover:text-blue-700 transition-colors truncate">
-                                  {agent.name}
+                                  <button
+                                    type="button"
+                                    onClick={() => openAgentDetail(agent.id)}
+                                    className="block max-w-full truncate text-left cursor-pointer focus:outline-none after:content-[''] after:absolute after:inset-0 after:rounded-xl"
+                                  >
+                                    {agent.name}
+                                  </button>
                                 </h3>
                                 <div className="flex items-center gap-1.5 text-xs">
                                   <span className={`font-semibold ${statusMeta.textClass}`}>
@@ -927,20 +948,14 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                           </div>
 
                           {/* Thin capacity bar */}
-                          <div className="mt-3 h-1 w-full bg-slate-100 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${
-                                utilization >= 100
-                                  ? 'bg-red-600'
-                                  : utilization >= 75
-                                    ? 'bg-amber-500'
-                                    : runningList.length > 0
-                                      ? 'bg-blue-600'
-                                      : 'bg-slate-200'
-                              }`}
-                              style={{ width: `${Math.max(runningList.length > 0 ? 12 : 0, utilization)}%` }}
-                            />
-                          </div>
+                          <CapacityBar
+                            label={`${agent.name} capacity`}
+                            running={runningList.length}
+                            max={agent.maxConcurrentTasks}
+                            size="sm"
+                            tone="blue"
+                            className="mt-3"
+                          />
 
                           {/* Tasks Currently Running on This Agent */}
                           <div className="mt-4">
@@ -972,11 +987,10 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                                       type="button"
                                       title="Mark task done"
                                       aria-label={`Mark ${task.title} done`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
+                                      onClick={() => {
                                         void handleUpdateTaskStatus(task.id, 'completed');
                                       }}
-                                      className="p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer"
+                                      className="relative z-10 p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                                     >
                                       <CheckCircle2 className="w-4 h-4" />
                                     </button>
@@ -994,7 +1008,10 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
 
                         {/* Card Footer */}
                         <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
-                          <span className="inline-flex items-center gap-1 font-medium text-slate-600 group-hover:text-slate-950">
+                          <span
+                            aria-hidden="true"
+                            className="inline-flex items-center gap-1 font-medium text-slate-600 group-hover:text-slate-950"
+                          >
                             <span>Inspect agent</span>
                             <ChevronRight className="w-3.5 h-3.5" />
                           </span>
@@ -1004,8 +1021,7 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
                               href={launchUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                              className="relative z-10 inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                             >
                               <span>Open</span>
                               <ExternalLink className="w-3 h-3" />
@@ -1068,23 +1084,11 @@ export function AuthenticatedWorkspace({ user, onSignOut }: AuthenticatedWorkspa
         onDelete={handleDeleteAgent}
       />
 
-      {toastMessage && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 max-w-sm bg-slate-900 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg flex items-center gap-3"
-        >
-          <span>{toastMessage}</span>
-          <button
-            type="button"
-            onClick={() => setToastMessage(null)}
-            aria-label="Close notification"
-            className="text-slate-400 hover:text-white cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      <ToastRegion
+        message={toast?.message ?? null}
+        messageId={toast?.id ?? 0}
+        onDismiss={() => setToast(null)}
+      />
     </div>
   );
 }
