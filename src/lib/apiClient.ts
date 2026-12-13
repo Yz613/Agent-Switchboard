@@ -25,13 +25,11 @@ function notifyAuthExpired(message: string) {
   }
 }
 
-async function getActiveIdToken(forceRefresh = false): Promise<string> {
+async function getOptionalIdToken(forceRefresh = false): Promise<string | null> {
   const { auth } = await import('./firebase');
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    const message = 'Please sign in to continue.';
-    notifyAuthExpired(message);
-    throw new AuthRequiredError(message);
+    return null;
   }
 
   try {
@@ -47,11 +45,14 @@ export async function authenticatedFetch(
   input: RequestInfo | URL,
   init: RequestInit = {},
 ): Promise<Response> {
-  const token = await getActiveIdToken(false);
+  const token = await getOptionalIdToken(false);
   const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${token}`);
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
 
   const response = await fetch(input, {
+    credentials: 'include',
     ...init,
     headers,
   });
@@ -60,21 +61,29 @@ export async function authenticatedFetch(
     return response;
   }
 
-  // Attempt one forced refresh in case the cached token expired or rotated
-  const refreshedToken = await getActiveIdToken(true);
-  const retryHeaders = new Headers(init.headers);
-  retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
+  if (token) {
+    // Attempt one forced refresh in case the cached token expired or rotated
+    const refreshedToken = await getOptionalIdToken(true);
+    if (refreshedToken) {
+      const retryHeaders = new Headers(init.headers);
+      retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
 
-  const retryResponse = await fetch(input, {
-    ...init,
-    headers: retryHeaders,
-  });
+      const retryResponse = await fetch(input, {
+        credentials: 'include',
+        ...init,
+        headers: retryHeaders,
+      });
 
-  if (retryResponse.status === 401) {
-    notifyAuthExpired('Your session expired. Please sign in again.');
+      if (retryResponse.status === 401) {
+        notifyAuthExpired('Your session expired. Please sign in again.');
+      }
+
+      return retryResponse;
+    }
   }
 
-  return retryResponse;
+  notifyAuthExpired('Your session expired. Please sign in again.');
+  return response;
 }
 
 export interface ParsedSseEvent {
