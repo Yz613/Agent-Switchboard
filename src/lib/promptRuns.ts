@@ -2,6 +2,7 @@ import type { TaskPriority } from '../types';
 import {
   decideSpendApproval,
   diffFeed,
+  sanitizeHttpsUrl,
   type AgentChoice,
   type ApprovalReason,
   type FeedItem,
@@ -287,7 +288,11 @@ export function applyMonitorItems(subtask: LiveSubtask, items: FeedItem[], now: 
     seenIds: [],
     latestItems: [],
   };
-  const diff = diffFeed(monitor.seenIds, items);
+  const safeItems = items.map((item) => ({
+    ...item,
+    url: sanitizeHttpsUrl(item.url),
+  }));
+  const diff = diffFeed(monitor.seenIds, safeItems);
   const summary = diff.newCount === 0
     ? 'No new items since the last check.'
     : diff.fresh.map((item) => item.url ? `${item.title}\n${item.url}` : item.title).join('\n\n');

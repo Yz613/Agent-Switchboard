@@ -304,16 +304,29 @@ export function diffFeed(seenIds: string[], items: FeedItem[]): {
   return { fresh, seenIds: next.slice(-500), newCount: fresh.length };
 }
 
+export function sanitizeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function extractFeedItems(text: string): FeedItem[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
   const parsed = parseJsonItems(trimmed);
-  if (parsed.length > 0) return parsed;
+  if (parsed !== null) return parsed;
 
   const lines = trimmed.split(/\n+/).map((line) => line.replace(/^[-*\d.)\s]+/, '').trim()).filter(Boolean);
   const items: FeedItem[] = [];
   for (const line of lines) {
-    const url = line.match(/https:\/\/[^\s<>"')\]]+/)?.[0]?.replace(/[.,]+$/, '');
+    const rawUrl = line.match(/https:\/\/[^\s<>"')\]]+/)?.[0]?.replace(/[.,]+$/, '');
+    const url = sanitizeHttpsUrl(rawUrl);
     const title = line.replace(/https:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
     const previous = items[items.length - 1];
     if (!title && url && previous && !previous.url) {
@@ -894,25 +907,32 @@ function toTitle(text: string): string {
   return titled.slice(0, 80);
 }
 
-function parseJsonItems(text: string): FeedItem[] {
+function parseJsonItems(text: string): FeedItem[] | null {
   const start = text.indexOf('[');
   const end = text.lastIndexOf(']');
-  if (start === -1 || end <= start) return [];
+  if (start === -1 || end <= start) return null;
+  const isWholeJsonArray = start === 0 && end === text.length - 1;
   try {
     const parsed = JSON.parse(text.slice(start, end + 1)) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return dedupeItems(parsed.map((entry) => {
+    if (!Array.isArray(parsed)) return null;
+    const items = dedupeItems(parsed.map((entry) => {
       if (typeof entry === 'string') return { id: stableId(entry), title: entry };
       if (!entry || typeof entry !== 'object') return null;
       const record = entry as { id?: unknown; title?: unknown; name?: unknown; url?: unknown; link?: unknown };
-      const url = typeof record.url === 'string' ? record.url : typeof record.link === 'string' ? record.link : undefined;
-      const title = typeof record.title === 'string' ? record.title : typeof record.name === 'string' ? record.name : url || '';
+      const url = sanitizeHttpsUrl(record.url) ?? sanitizeHttpsUrl(record.link);
+      const title =
+        (typeof record.title === 'string' && record.title.trim()) ||
+        (typeof record.name === 'string' && record.name.trim()) ||
+        url ||
+        '';
       if (!title) return null;
-      const id = typeof record.id === 'string' ? record.id : url || stableId(title);
+      const id = (typeof record.id === 'string' && record.id.trim()) || url || stableId(title);
       return { id, title, url };
     }).filter((item): item is FeedItem => Boolean(item)));
+    if (items.length > 0 || isWholeJsonArray) return items;
+    return null;
   } catch {
-    return [];
+    return null;
   }
 }
 
