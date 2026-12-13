@@ -106,3 +106,35 @@ export interface RoutingRecommendation {
   rationale: string;
   alternatives: RoutingAlternative[];
 }
+
+export type RunExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'launched' | 'cancelled';
+
+export interface ProviderStatusMap {
+  gemini: boolean;
+  openai: boolean;
+  anthropic: boolean;
+  xai: boolean;
+  ollama: boolean;
+}
+
+export interface TaskRunRecord {
+  taskId: string;
+  agentId: string;
+  agentName: string;
+  taskTitle: string;
+  prompt: string;
+  priority: string;
+  connectionType: AgentConnectionType;
+  endpointUrl: string;
+  status: RunExecutionStatus;
+  mode: 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'web_launch' | 'local';
+  startedAt: string;
+  completedAt?: string;
+  durationMs?: number;
+  output?: string;
+  error?: string;
+  pipelineId?: string;
+  pipelineStep?: number;
+  pipelineTotal?: number;
+  logs: { at: string; message: string }[];
+}

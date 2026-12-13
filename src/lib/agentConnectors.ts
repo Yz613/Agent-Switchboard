@@ -3,7 +3,9 @@ import {
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
+  ProviderStatusMap,
   TaskPriority,
+  TaskRunRecord,
 } from '../types';
 import { ROUTING_GUIDANCE } from './routingGuidance';
 
@@ -521,6 +523,120 @@ export function findMatchingAgentForPreset(
       preset.matchNames.includes(lowerId)
     );
   });
+}
+
+export async function startTaskRun(params: {
+  taskId: string;
+  taskTitle: string;
+  prompt: string;
+  priority: TaskPriority;
+  matchScore?: number;
+  launchedInBrowser?: boolean;
+  agent: Pick<
+    AgentRecord,
+    'id' | 'name' | 'tagline' | 'description' | 'capabilities' | 'endpointUrl' | 'connectionType' | 'maxConcurrentTasks'
+  >;
+}): Promise<TaskRunRecord> {
+  const response = await fetch('/api/run-task', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      taskId: params.taskId,
+      taskTitle: params.taskTitle,
+      prompt: params.prompt,
+      priority: params.priority,
+      matchScore: params.matchScore,
+      launchedInBrowser: params.launchedInBrowser,
+      agent: {
+        id: params.agent.id,
+        name: params.agent.name,
+        tagline: params.agent.tagline,
+        description: params.agent.description,
+        capabilities: params.agent.capabilities,
+        endpointUrl: params.agent.endpointUrl,
+        connectionType: resolveConnectionType(params.agent),
+        maxConcurrentTasks: params.agent.maxConcurrentTasks,
+      },
+    }),
+  });
+  const data = (await response.json()) as { run?: TaskRunRecord; error?: string };
+  if (!response.ok || !data.run) {
+    throw new Error(data.error || 'Failed to start agent run.');
+  }
+  return data.run;
+}
+
+export async function cancelTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!response.ok) return null;
+  const data = (await response.json()) as { run?: TaskRunRecord };
+  return data.run ?? null;
+}
+
+export function subscribeToRunStream(handlers: {
+  onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
+  onRunUpdate: (run: TaskRunRecord) => void;
+}): () => void {
+  const source = new EventSource('/api/runs/stream');
+
+  source.addEventListener('snapshot', (event) => {
+    try {
+      const payload = JSON.parse((event as MessageEvent).data) as {
+        runs?: TaskRunRecord[];
+        providers?: ProviderStatusMap;
+      };
+      handlers.onSnapshot(
+        Array.isArray(payload.runs) ? payload.runs : [],
+        payload.providers ?? {
+          gemini: false,
+          openai: false,
+          anthropic: false,
+          xai: false,
+          ollama: false,
+        },
+      );
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  });
+
+  source.addEventListener('run_update', (event) => {
+    try {
+      const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
+      if (payload.run) {
+        handlers.onRunUpdate(payload.run);
+      }
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  });
+
+  return () => {
+    source.close();
+  };
+}
+
+export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {
+  const response = await fetch('/api/runs');
+  const data = (await response.json()) as { runs?: TaskRunRecord[]; hasGeminiKey?: boolean };
+  if (!response.ok) {
+    throw new Error('Failed to fetch task runs.');
+  }
+  return {
+    runs: Array.isArray(data.runs) ? data.runs : [],
+    hasGeminiKey: Boolean(data.hasGeminiKey),
+  };
+}
+
+export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
+    method: 'POST',
+  });
+  if (!response.ok) return null;
+  const data = (await response.json()) as { run?: TaskRunRecord };
+  return data.run ?? null;
 }
 
 export const QUICK_CONNECTION_STYLES: Record<AgentAccentColor, string> = {

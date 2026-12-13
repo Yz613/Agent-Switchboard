@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   CheckCircle2,
@@ -10,20 +10,34 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { AgentDetailView } from './components/AgentDetailView';
 import { AgentModal } from './components/AgentModal';
-import { QuickConnectView } from './components/QuickConnectView';
-import { RoutingHistoryView } from './components/RoutingHistoryView';
 import { SignInScreen } from './components/SignInScreen';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+
+const AgentDetailView = lazy(() =>
+  import('./components/AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
+);
+const QuickConnectView = lazy(() =>
+  import('./components/QuickConnectView').then((m) => ({ default: m.QuickConnectView })),
+);
+const RoutingHistoryView = lazy(() =>
+  import('./components/RoutingHistoryView').then((m) => ({ default: m.RoutingHistoryView })),
+);
+const TaskRunsView = lazy(() =>
+  import('./components/TaskRunsView').then((m) => ({ default: m.TaskRunsView })),
+);
 import {
   ConnectorPreset,
   ONE_CLICK_CONNECTORS,
   buildLaunchUrl,
+  cancelTaskRun,
+  completeTaskRun,
   findMatchingAgentForPreset,
   getHostDisplay,
   resolveConnectionType,
+  startTaskRun,
+  subscribeToRunStream,
 } from './lib/agentConnectors';
 import { auth, googleProvider } from './lib/firebase';
 import {
@@ -50,13 +64,15 @@ import {
   AgentFormValues,
   AgentRecord,
   AvailabilityStatus,
+  ProviderStatusMap,
   RoutingLogRecord,
   TaskPriority,
   TaskRecord,
+  TaskRunRecord,
   TaskStatus,
 } from './types';
 
-type TopSection = 'dashboard' | 'connections' | 'history';
+type TopSection = 'dashboard' | 'runs' | 'connections' | 'history';
 type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 
 export default function App() {
@@ -69,6 +85,14 @@ export default function App() {
   const [agents, setAgents] = useState<AgentRecord[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [logs, setLogs] = useState<RoutingLogRecord[]>([]);
+  const [runsByTaskId, setRunsByTaskId] = useState<Record<string, TaskRunRecord>>({});
+  const [providers, setProviders] = useState<ProviderStatusMap>({
+    gemini: false,
+    openai: false,
+    anthropic: false,
+    xai: false,
+    ollama: false,
+  });
   const [loadingAgents, setLoadingAgents] = useState(true);
   const [loadingTasks, setLoadingTasks] = useState(true);
   const [loadingLogs, setLoadingLogs] = useState(true);
@@ -211,6 +235,43 @@ export default function App() {
       unsubLogs();
     };
   }, [authReady, profileReady, uid]);
+
+  useEffect(() => {
+    if (!uid) return;
+    return subscribeToRunStream({
+      onSnapshot: (runs, nextProviders) => {
+        setProviders(nextProviders);
+        const nextMap: Record<string, TaskRunRecord> = {};
+        for (const run of runs) {
+          nextMap[run.taskId] = run;
+        }
+        setRunsByTaskId(nextMap);
+      },
+      onRunUpdate: (run) => {
+        setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }));
+      },
+    });
+  }, [uid]);
+
+  const overrideHints = useMemo(
+    () =>
+      logs
+        .filter((l) => l.wasOverridden)
+        .slice(0, 40)
+        .map((l) => ({ prompt: l.prompt, assignedAgentId: l.assignedAgentId })),
+    [logs],
+  );
+
+  // Sync completed server runs back to Firestore task status
+  useEffect(() => {
+    if (!uid) return;
+    for (const task of tasks) {
+      const run = runsByTaskId[task.id];
+      if (run && run.status === 'completed' && task.status !== 'completed') {
+        void updateTaskStatus(uid, task.id, 'completed');
+      }
+    }
+  }, [uid, tasks, runsByTaskId]);
 
   const activeTasksByAgent = useMemo(() => {
     const map: Record<string, TaskRecord[]> = {};
@@ -365,6 +426,115 @@ export default function App() {
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
   };
 
+  const handleRunTask = async (
+    task: TaskRecord,
+    agent: AgentRecord,
+    launchedInBrowser?: boolean,
+  ) => {
+    if (!uid) return;
+    if (task.status !== 'in_progress') {
+      await updateTaskStatus(uid, task.id, 'in_progress');
+    }
+    const run = await startTaskRun({
+      taskId: task.id,
+      taskTitle: task.title,
+      prompt: task.description || task.title,
+      priority: task.priority,
+      matchScore: task.matchScore,
+      launchedInBrowser,
+      agent,
+    });
+    setRunsByTaskId((prev) => ({ ...prev, [task.id]: run }));
+    showToast(`Started "${task.title}" on ${agent.name}.`);
+  };
+
+  const handleCancelRun = async (taskId: string) => {
+    const cancelledRun = await cancelTaskRun(taskId).catch(() => null);
+    if (cancelledRun) {
+      setRunsByTaskId((prev) => ({ ...prev, [taskId]: cancelledRun }));
+    }
+    showToast('Run cancelled.');
+  };
+
+  const handleChainToAgent = async (
+    sourceTask: TaskRecord,
+    output: string,
+    targetAgent: AgentRecord,
+  ) => {
+    if (!uid) return;
+    const chainedTitle = `Follow-up: ${sourceTask.title}`.slice(0, 160);
+    const chainedPrompt = `Continue from ${sourceTask.assignedAgentName}'s output on "${sourceTask.title}":\n\n${output}`.slice(
+      0,
+      1000,
+    );
+    const taskId = await assignRoutedTask({
+      uid,
+      title: chainedTitle,
+      description: chainedPrompt,
+      priority: sourceTask.priority,
+      recommendedAgentId: targetAgent.id,
+      recommendedAgentName: targetAgent.name,
+      assignedAgentId: targetAgent.id,
+      assignedAgentName: targetAgent.name,
+      matchScore: 100,
+      rationale: `Chained from ${sourceTask.assignedAgentName}'s output.`,
+      initialStatus: 'in_progress',
+    });
+    const run = await startTaskRun({
+      taskId,
+      taskTitle: chainedTitle,
+      prompt: chainedPrompt,
+      priority: sourceTask.priority,
+      matchScore: 100,
+      agent: targetAgent,
+    });
+    setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
+    showToast(`Chained output to ${targetAgent.name} and started run.`);
+  };
+
+  const handleAssignTask = async (params: {
+    title: string;
+    description: string;
+    priority: TaskPriority;
+    recommendedAgentId: string;
+    recommendedAgentName: string;
+    assignedAgentId: string;
+    assignedAgentName: string;
+    matchScore: number;
+    rationale: string;
+    autoRun?: boolean;
+    launchedInBrowser?: boolean;
+  }) => {
+    if (!uid) return;
+    const { autoRun = true, launchedInBrowser, ...rest } = params;
+    const taskId = await assignRoutedTask({
+      uid,
+      ...rest,
+      initialStatus: autoRun ? 'in_progress' : 'queued',
+    });
+
+    if (autoRun) {
+      const targetAgent = agents.find((a) => a.id === rest.assignedAgentId);
+      if (targetAgent) {
+        const run = await startTaskRun({
+          taskId,
+          taskTitle: rest.title,
+          prompt: rest.description || rest.title,
+          priority: rest.priority,
+          matchScore: rest.matchScore,
+          launchedInBrowser,
+          agent: targetAgent,
+        });
+        setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
+        showToast(`Routed & running "${rest.title}" on ${targetAgent.name}.`);
+        return taskId;
+      }
+    }
+
+    showToast(`Assigned "${rest.title}" to ${rest.assignedAgentName}.`);
+    return taskId;
+  };
+
   const handleDirectAssignTask = async (params: {
     title: string;
     description: string;
@@ -372,7 +542,7 @@ export default function App() {
     agent: AgentRecord;
   }) => {
     if (!uid) return;
-    await assignRoutedTask({
+    const taskId = await assignRoutedTask({
       uid,
       title: params.title,
       description: params.description,
@@ -383,14 +553,28 @@ export default function App() {
       assignedAgentName: params.agent.name,
       matchScore: 100,
       rationale: `Assigned directly to ${params.agent.name}.`,
+      initialStatus: 'in_progress',
     });
-    showToast(`Added task to ${params.agent.name}.`);
+    const run = await startTaskRun({
+      taskId,
+      taskTitle: params.title,
+      prompt: params.description || params.title,
+      priority: params.priority,
+      matchScore: 100,
+      agent: params.agent,
+    });
+    setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
+    showToast(`Running "${params.title}" on ${params.agent.name}.`);
   };
 
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
     if (!uid) return;
     await updateTaskStatus(uid, taskId, status);
     if (status === 'completed') {
+      const updatedRun = await completeTaskRun(taskId).catch(() => null);
+      if (updatedRun) {
+        setRunsByTaskId((prev) => ({ ...prev, [taskId]: updatedRun }));
+      }
       showToast('Task completed.');
     }
   };
@@ -469,6 +653,7 @@ export default function App() {
             {(
               [
                 { id: 'dashboard', label: 'Dashboard' },
+                { id: 'runs', label: 'Tasks & Runs' },
                 { id: 'connections', label: 'Connections' },
                 { id: 'history', label: 'History' },
               ] as const
@@ -534,23 +719,45 @@ export default function App() {
           </div>
         )}
 
+        {/* CENTRALIZED TASKS & LIVE RUNS VIEW */}
+        {section === 'runs' && (
+          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading runs...</div>}>
+            <TaskRunsView
+              tasks={tasks}
+              agents={agents}
+              runsByTaskId={runsByTaskId}
+              providers={providers}
+              onRunTask={handleRunTask}
+              onCancelRun={handleCancelRun}
+              onChainToAgent={handleChainToAgent}
+              onUpdateTaskStatus={handleUpdateTaskStatus}
+              onReassignTask={handleReassignTask}
+              onDeleteTask={handleDeleteTask}
+              onSelectAgent={openAgentDetail}
+              onNotify={showToast}
+            />
+          </Suspense>
+        )}
+
         {/* AGENT DRILL-IN DETAIL VIEW */}
         {section === 'dashboard' && selectedAgent && (
-          <AgentDetailView
-            agent={selectedAgent}
-            allAgents={agents}
-            tasks={tasks}
-            onBack={() => setSelectedAgentId(null)}
-            onEditAgent={openEditModal}
-            onChangeAvailability={handleChangeAvailability}
-            onUpdateConnection={handleUpdateAgentConnection}
-            onDirectAssignTask={handleDirectAssignTask}
-            onUpdateTaskStatus={handleUpdateTaskStatus}
-            onReassignTask={handleReassignTask}
-            onDeleteTask={handleDeleteTask}
-            onRouteSimilar={handleReusePrompt}
-            onNotify={showToast}
-          />
+          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading agent...</div>}>
+            <AgentDetailView
+              agent={selectedAgent}
+              allAgents={agents}
+              tasks={tasks}
+              onBack={() => setSelectedAgentId(null)}
+              onEditAgent={openEditModal}
+              onChangeAvailability={handleChangeAvailability}
+              onUpdateConnection={handleUpdateAgentConnection}
+              onDirectAssignTask={handleDirectAssignTask}
+              onUpdateTaskStatus={handleUpdateTaskStatus}
+              onReassignTask={handleReassignTask}
+              onDeleteTask={handleDeleteTask}
+              onRouteSimilar={handleReusePrompt}
+              onNotify={showToast}
+            />
+          </Suspense>
         )}
 
         {/* MAIN SIMPLIFIED DASHBOARD: COMMAND BAR + 1-CLICK CONNECT + WHAT'S RUNNING WHERE */}
@@ -888,13 +1095,15 @@ export default function App() {
 
         {/* CONNECTIONS HUB */}
         {section === 'connections' && (
-          <QuickConnectView
-            agents={agents}
-            onQuickConnectPreset={handleQuickConnectPreset}
-            onCreateCustomAgent={(values) => handleSaveAgent(values)}
-            onUpdateAgentConnection={handleUpdateAgentConnection}
-            onSelectAgent={openAgentDetail}
-          />
+          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading connections...</div>}>
+            <QuickConnectView
+              agents={agents}
+              onQuickConnectPreset={handleQuickConnectPreset}
+              onCreateCustomAgent={(values) => handleSaveAgent(values)}
+              onUpdateAgentConnection={handleUpdateAgentConnection}
+              onSelectAgent={openAgentDetail}
+            />
+          </Suspense>
         )}
 
         {/* ROUTING HISTORY */}
@@ -906,16 +1115,18 @@ export default function App() {
                 Past task recommendations and assignments synced to your account.
               </p>
             </div>
-            <RoutingHistoryView
-              logs={logs}
-              loading={loadingLogs}
-              onReusePrompt={handleReusePrompt}
-              onDeleteLog={handleDeleteLog}
-              onGoToRouter={() => {
-                setSelectedAgentId(null);
-                setSection('dashboard');
-              }}
-            />
+            <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading history...</div>}>
+              <RoutingHistoryView
+                logs={logs}
+                loading={loadingLogs}
+                onReusePrompt={handleReusePrompt}
+                onDeleteLog={handleDeleteLog}
+                onGoToRouter={() => {
+                  setSelectedAgentId(null);
+                  setSection('dashboard');
+                }}
+              />
+            </Suspense>
           </div>
         )}
       </main>

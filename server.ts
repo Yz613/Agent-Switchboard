@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -19,16 +19,67 @@ interface AgentRoutingInput {
   maxConcurrentTasks: number;
 }
 
+interface OverrideHint {
+  prompt: string;
+  assignedAgentId: string;
+}
+
 interface RouteTaskRequestBody {
   prompt?: string;
   priority?: 'low' | 'medium' | 'high' | 'urgent';
   agents?: AgentRoutingInput[];
+  overrideHints?: OverrideHint[];
 }
 
 interface RoutingAlternative {
   agentId: string;
   matchScore: number;
   tradeoffNote: string;
+}
+
+type RunExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'launched' | 'cancelled';
+type RunnerMode = 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'web_launch' | 'local';
+
+interface TaskRunRecord {
+  taskId: string;
+  agentId: string;
+  agentName: string;
+  taskTitle: string;
+  prompt: string;
+  priority: string;
+  connectionType: 'none' | 'web_launch' | 'webhook';
+  endpointUrl: string;
+  status: RunExecutionStatus;
+  mode: RunnerMode;
+  startedAt: string;
+  completedAt?: string;
+  durationMs?: number;
+  output?: string;
+  error?: string;
+  pipelineId?: string;
+  pipelineStep?: number;
+  pipelineTotal?: number;
+  logs: { at: string; message: string }[];
+}
+
+interface QueuedRunJob {
+  taskId: string;
+  agent: {
+    id: string;
+    name: string;
+    tagline: string;
+    description: string;
+    capabilities: string[];
+    endpointUrl: string;
+    connectionType: 'none' | 'web_launch' | 'webhook';
+    maxConcurrentTasks: number;
+  };
+  taskTitle: string;
+  prompt: string;
+  priority: string;
+  matchScore?: number;
+  launchedInBrowser?: boolean;
+  mode: RunnerMode;
 }
 
 const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
@@ -57,6 +108,92 @@ for (const group of TERM_GROUPS) {
   for (const term of group) TERM_TO_GROUP.set(term, canonical);
 }
 
+const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
+const taskRuns = new Map<string, TaskRunRecord>();
+const activeControllers = new Map<string, AbortController>();
+const runningCountByAgent = new Map<string, number>();
+const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
+const sseClients = new Set<Response>();
+
+function getConfiguredProviders() {
+  return {
+    gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
+    anthropic: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+    xai: Boolean(process.env.XAI_API_KEY?.trim()),
+    ollama: Boolean(process.env.OLLAMA_URL?.trim()),
+  };
+}
+
+function broadcastRunEvent(event: string, data: unknown) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function loadPersistedRuns() {
+  try {
+    if (!fs.existsSync(RUNS_FILE)) return;
+    const raw = fs.readFileSync(RUNS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as TaskRunRecord[];
+    if (Array.isArray(parsed)) {
+      for (const run of parsed.slice(0, 200)) {
+        if (run && typeof run.taskId === 'string') {
+          // If server restarted mid-run, mark as failed so it doesn't stay stuck forever
+          if (run.status === 'running' || run.status === 'queued') {
+            run.status = 'failed';
+            run.error = 'Server restarted before run completed.';
+          }
+          taskRuns.set(run.taskId, run);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load persisted runs:', err);
+  }
+}
+
+function persistRuns() {
+  try {
+    const items = [...taskRuns.values()]
+      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+      .slice(0, 200);
+    fs.writeFileSync(RUNS_FILE, JSON.stringify(items, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist runs:', err);
+  }
+}
+
+function updateRun(run: TaskRunRecord, logMessage?: string) {
+  if (logMessage) {
+    run.logs.push({ at: new Date().toISOString(), message: logMessage });
+  }
+  taskRuns.set(run.taskId, run);
+  persistRuns();
+  broadcastRunEvent('run_update', { run });
+}
+
+function isBlockedWebhookHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  return (
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    /^127\./.test(lower) ||
+    /^10\./.test(lower) ||
+    /^192\.168\./.test(lower) ||
+    /^169\.254\./.test(lower) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
+  );
+}
+
 function termsFor(text: string): Set<string> {
   const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   return new Set(
@@ -66,43 +203,88 @@ function termsFor(text: string): Set<string> {
   );
 }
 
-function routeLocally(prompt: string, priority: string, agents: AgentRoutingInput[]) {
+function routeLocally(
+  prompt: string,
+  priority: string,
+  agents: AgentRoutingInput[],
+  overrideHints: OverrideHint[] = [],
+) {
   const taskTerms = termsFor(prompt);
   const urgent = priority === 'high' || priority === 'urgent';
   const eligible = agents.filter((agent) => agent.availability !== 'offline');
   const candidates = eligible.length > 0 ? eligible : agents;
-  const ranked = candidates.map((agent) => {
-    const capabilityTerms = termsFor(agent.capabilities.join(' '));
-    const profileTerms = termsFor(`${agent.name} ${agent.tagline} ${agent.description}`);
-    const capabilityHits = [...taskTerms].filter((term) => capabilityTerms.has(term));
-    const profileHits = [...taskTerms].filter((term) => profileTerms.has(term));
-    const capabilityScore = taskTerms.size
-      ? Math.round(Math.min(100, (capabilityHits.length / Math.max(2, taskTerms.size * 0.45)) * 100))
-      : 0;
-    const profileScore = taskTerms.size
-      ? Math.round(Math.min(100, (profileHits.length / Math.max(3, taskTerms.size * 0.7)) * 100))
-      : 0;
-    const workload = agent.activeTaskCount / Math.max(1, agent.maxConcurrentTasks);
-    const availabilityScore = agent.availability === 'offline'
-      ? 0
-      : Math.max(5, Math.round((agent.availability === 'busy' ? 72 : 100) - Math.min(70, workload * 55)));
-    const matchScore = Math.round(25 + capabilityScore * (urgent ? 0.42 : 0.45)
-      + profileScore * (urgent ? 0.18 : 0.2) + availabilityScore * (urgent ? 0.15 : 0.1));
-    return { agent, capabilityScore, profileScore, availabilityScore, matchScore, hits: capabilityHits };
-  }).sort((a, b) => b.matchScore - a.matchScore || b.availabilityScore - a.availabilityScore || a.agent.name.localeCompare(b.agent.name));
+
+  // Compute override boost per agent from past user overrides with overlapping terms
+  const overrideBoostByAgent = new Map<string, number>();
+  for (const hint of overrideHints.slice(0, 40)) {
+    const hintTerms = termsFor(hint.prompt);
+    const overlap = [...taskTerms].filter((t) => hintTerms.has(t)).length;
+    if (overlap > 0) {
+      const current = overrideBoostByAgent.get(hint.assignedAgentId) ?? 0;
+      overrideBoostByAgent.set(hint.assignedAgentId, Math.min(18, current + overlap * 4));
+    }
+  }
+
+  const ranked = candidates
+    .map((agent) => {
+      const capabilityTerms = termsFor(agent.capabilities.join(' '));
+      const profileTerms = termsFor(`${agent.name} ${agent.tagline} ${agent.description}`);
+      const capabilityHits = [...taskTerms].filter((term) => capabilityTerms.has(term));
+      const profileHits = [...taskTerms].filter((term) => profileTerms.has(term));
+      const capabilityScore = taskTerms.size
+        ? Math.round(Math.min(100, (capabilityHits.length / Math.max(2, taskTerms.size * 0.45)) * 100))
+        : 0;
+      const profileScore = taskTerms.size
+        ? Math.round(Math.min(100, (profileHits.length / Math.max(3, taskTerms.size * 0.7)) * 100))
+        : 0;
+      const workload = agent.activeTaskCount / Math.max(1, agent.maxConcurrentTasks);
+      const availabilityScore =
+        agent.availability === 'offline'
+          ? 0
+          : Math.max(5, Math.round((agent.availability === 'busy' ? 72 : 100) - Math.min(70, workload * 55)));
+      const overrideBoost = overrideBoostByAgent.get(agent.id) ?? 0;
+      const matchScore = Math.min(
+        100,
+        Math.round(
+          25 +
+            capabilityScore * (urgent ? 0.42 : 0.45) +
+            profileScore * (urgent ? 0.18 : 0.2) +
+            availabilityScore * (urgent ? 0.15 : 0.1) +
+            overrideBoost,
+        ),
+      );
+      return {
+        agent,
+        capabilityScore,
+        profileScore,
+        availabilityScore,
+        matchScore,
+        overrideBoost,
+        hits: capabilityHits,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.matchScore - a.matchScore ||
+        b.availabilityScore - a.availabilityScore ||
+        a.agent.name.localeCompare(b.agent.name),
+    );
 
   const best = ranked[0];
   const matchedSkills = best.hits.slice(0, 3);
+  const learnedNote = best.overrideBoost > 0 ? ' (boosted by your past routing preferences)' : '';
   const rationale = matchedSkills.length
-    ? `${best.agent.name} matches ${matchedSkills.join(', ')} and has ${best.agent.availability} capacity (${best.agent.activeTaskCount}/${best.agent.maxConcurrentTasks} active tasks).`
-    : `${best.agent.name} is the best available fit based on its role and current workload.`;
-  const alternatives = ranked.slice(1, 3).map((candidate): RoutingAlternative => ({
-    agentId: candidate.agent.id,
-    matchScore: candidate.matchScore,
-    tradeoffNote: candidate.hits.length
-      ? `Also matches ${candidate.hits.slice(0, 2).join(', ')}.`
-      : `${candidate.agent.availability} with ${candidate.agent.activeTaskCount}/${candidate.agent.maxConcurrentTasks} active tasks.`,
-  }));
+    ? `${best.agent.name} matches ${matchedSkills.join(', ')} and has ${best.agent.availability} capacity (${best.agent.activeTaskCount}/${best.agent.maxConcurrentTasks} active tasks)${learnedNote}.`
+    : `${best.agent.name} is the best available fit based on its role and current workload${learnedNote}.`;
+  const alternatives = ranked.slice(1, 3).map(
+    (candidate): RoutingAlternative => ({
+      agentId: candidate.agent.id,
+      matchScore: candidate.matchScore,
+      tradeoffNote: candidate.hits.length
+        ? `Also matches ${candidate.hits.slice(0, 2).join(', ')}.`
+        : `${candidate.agent.availability} with ${candidate.agent.activeTaskCount}/${candidate.agent.maxConcurrentTasks} active tasks.`,
+    }),
+  );
 
   return {
     suggestedTaskTitle: prompt.split(/\s+/).slice(0, 10).join(' ').replace(/[.!?]+$/, '').slice(0, 100),
@@ -115,6 +297,438 @@ function routeLocally(prompt: string, priority: string, agents: AgentRoutingInpu
   };
 }
 
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal,
+  onRetry?: (attempt: number, status: number) => void,
+): Promise<globalThis.Response> {
+  const maxAttempts = 3;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, { ...init, signal });
+      if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts) {
+        onRetry?.(attempt, response.status);
+        await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt - 1)));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      lastError = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt - 1)));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Request failed after retries.');
+}
+
+function selectRunnerMode(agent: {
+  name: string;
+  endpointUrl: string;
+  connectionType: 'none' | 'web_launch' | 'webhook';
+}): RunnerMode {
+  if (agent.connectionType === 'webhook' && agent.endpointUrl) return 'webhook';
+  const lower = agent.name.toLowerCase();
+  const providers = getConfiguredProviders();
+
+  if ((lower.includes('claude') || lower.includes('anthropic')) && providers.anthropic) return 'anthropic';
+  if ((lower.includes('chatgpt') || lower.includes('openai') || lower.includes('gpt')) && providers.openai) return 'openai';
+  if (lower.includes('grok') && providers.xai) return 'xai';
+  if (lower.includes('ollama') && providers.ollama) return 'ollama';
+  if (lower.includes('gemini') && providers.gemini) return 'gemini';
+
+  // Fallback to any configured autonomous provider
+  if (providers.gemini) return 'gemini';
+  if (providers.openai) return 'openai';
+  if (providers.anthropic) return 'anthropic';
+  if (providers.xai) return 'xai';
+  if (providers.ollama) return 'ollama';
+
+  if (agent.connectionType === 'web_launch' && agent.endpointUrl) return 'web_launch';
+  return 'local';
+}
+
+function buildSystemPrompt(agent: {
+  name: string;
+  tagline: string;
+  description: string;
+  capabilities: string[];
+}): string {
+  return [
+    `You are ${agent.name}, an assistant agent in Switchboard.`,
+    agent.tagline ? `Role: ${agent.tagline}` : '',
+    agent.description ? `Details: ${agent.description}` : '',
+    agent.capabilities.length ? `Capabilities: ${agent.capabilities.join(', ')}` : '',
+    'Execute the assigned task thoroughly and concisely. Use clear headings or bullet points where helpful.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+async function executeProvider(
+  mode: 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama',
+  agent: { name: string; tagline: string; description: string; capabilities: string[] },
+  taskTitle: string,
+  prompt: string,
+  priority: string,
+  signal: AbortSignal,
+  onRetry: (attempt: number, status: number) => void,
+): Promise<string> {
+  const systemInstruction = buildSystemPrompt(agent);
+  const userMessage = `Task: ${taskTitle}\nPriority: ${priority}\n\nRequest:\n${prompt}`;
+
+  if (mode === 'gemini') {
+    const apiKey = process.env.GEMINI_API_KEY!.trim();
+    const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    const res = await fetchWithRetry(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+        }),
+      },
+      signal,
+      onRetry,
+    );
+    const data = (await res.json()) as {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(data.error?.message || `Gemini API returned HTTP ${res.status}`);
+    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('').trim();
+    if (!text) throw new Error('Gemini API returned an empty response.');
+    return text;
+  }
+
+  if (mode === 'openai' || mode === 'xai') {
+    const isXai = mode === 'xai';
+    const apiKey = (isXai ? process.env.XAI_API_KEY : process.env.OPENAI_API_KEY)!.trim();
+    const baseUrl = isXai ? 'https://api.x.ai/v1/chat/completions' : 'https://api.openai.com/v1/chat/completions';
+    const model = isXai
+      ? process.env.XAI_MODEL || 'grok-2-latest'
+      : process.env.OPENAI_MODEL || 'gpt-4o-mini';
+    const res = await fetchWithRetry(
+      baseUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userMessage },
+          ],
+        }),
+      },
+      signal,
+      onRetry,
+    );
+    const data = (await res.json()) as {
+      choices?: { message?: { content?: string } }[];
+      error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(data.error?.message || `${mode.toUpperCase()} API returned HTTP ${res.status}`);
+    const text = data.choices?.[0]?.message?.content?.trim();
+    if (!text) throw new Error(`${mode.toUpperCase()} API returned an empty response.`);
+    return text;
+  }
+
+  if (mode === 'anthropic') {
+    const apiKey = process.env.ANTHROPIC_API_KEY!.trim();
+    const model = process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-latest';
+    const res = await fetchWithRetry(
+      'https://api.anthropic.com/v1/messages',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 2048,
+          system: systemInstruction,
+          messages: [{ role: 'user', content: userMessage }],
+        }),
+      },
+      signal,
+      onRetry,
+    );
+    const data = (await res.json()) as {
+      content?: { text?: string }[];
+      error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(data.error?.message || `Anthropic API returned HTTP ${res.status}`);
+    const text = data.content?.map((c) => c.text || '').join('').trim();
+    if (!text) throw new Error('Anthropic API returned an empty response.');
+    return text;
+  }
+
+  // Ollama local model
+  const ollamaBase = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/$/, '');
+  const model = process.env.OLLAMA_MODEL || 'llama3.2';
+  const res = await fetchWithRetry(
+    `${ollamaBase}/api/chat`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userMessage },
+        ],
+      }),
+    },
+    signal,
+    onRetry,
+  );
+  const data = (await res.json()) as { message?: { content?: string }; error?: string };
+  if (!res.ok) throw new Error(data.error || `Ollama returned HTTP ${res.status}`);
+  const text = data.message?.content?.trim();
+  if (!text) throw new Error('Ollama returned an empty response.');
+  return text;
+}
+
+function buildLocalExecutionBrief(
+  agent: { name: string; tagline: string; capabilities: string[] },
+  taskTitle: string,
+  prompt: string,
+  priority: string,
+): string {
+  const matchedCaps = agent.capabilities.slice(0, 3).join(', ') || 'General execution';
+  return [
+    `Agent: ${agent.name} (${agent.tagline || 'Assistant Agent'})`,
+    `Task: ${taskTitle}`,
+    `Priority: ${priority.toUpperCase()}`,
+    `Active Capabilities: ${matchedCaps}`,
+    '',
+    'Execution Plan:',
+    `1. Parsed request: "${prompt.slice(0, 240)}${prompt.length > 240 ? '...' : ''}"`,
+    `2. Applied ${agent.name} workflow (${matchedCaps}).`,
+    '3. Ready for review — connect a Webhook endpoint or set GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / XAI_API_KEY / OLLAMA_URL in .env for live autonomous AI output.',
+  ].join('\n');
+}
+
+function drainAgentQueue(agentId: string, maxConcurrentTasks: number) {
+  const queue = pendingQueueByAgent.get(agentId);
+  if (!queue || queue.length === 0) return;
+
+  let active = runningCountByAgent.get(agentId) ?? 0;
+  while (active < Math.max(1, maxConcurrentTasks) && queue.length > 0) {
+    const nextJob = queue.shift()!;
+    active += 1;
+    runningCountByAgent.set(agentId, active);
+    void executeQueuedJob(nextJob);
+  }
+}
+
+async function executeQueuedJob(job: QueuedRunJob): Promise<TaskRunRecord | undefined> {
+  const run = taskRuns.get(job.taskId);
+  if (!run || run.status === 'cancelled') {
+    const active = Math.max(0, (runningCountByAgent.get(job.agent.id) ?? 1) - 1);
+    runningCountByAgent.set(job.agent.id, active);
+    drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
+    return run;
+  }
+
+  const controller = new AbortController();
+  activeControllers.set(job.taskId, controller);
+  const timeout = setTimeout(() => controller.abort(), 60000);
+
+  run.status = 'running';
+  updateRun(run, `Started execution on ${job.agent.name} (${job.mode} runner).`);
+
+  try {
+    if (job.mode === 'webhook') {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(job.agent.endpointUrl);
+      } catch {
+        throw new Error('Invalid webhook URL format.');
+      }
+      if (parsedUrl.protocol !== 'https:') {
+        throw new Error('Webhook endpoints must use https://.');
+      }
+      if (isBlockedWebhookHost(parsedUrl.hostname)) {
+        throw new Error('Private network and localhost webhook targets are not permitted.');
+      }
+
+      updateRun(run, `Sending HTTPS POST to ${parsedUrl.hostname}...`);
+      const payload = {
+        event: 'switchboard.task.dispatched',
+        taskId: job.taskId,
+        agentName: job.agent.name,
+        task: {
+          title: job.taskTitle,
+          prompt: job.prompt,
+          priority: job.priority,
+          matchScore: typeof job.matchScore === 'number' ? job.matchScore : null,
+        },
+        text: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
+        content: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
+        sentAt: new Date().toISOString(),
+      };
+
+      const upstream = await fetchWithRetry(
+        parsedUrl.toString(),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'Switchboard-Webhook/1.0',
+          },
+          body: JSON.stringify(payload),
+        },
+        controller.signal,
+        (attempt, status) => updateRun(run, `Webhook returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
+      );
+
+      const rawText = await upstream.text().catch(() => '');
+      if (!upstream.ok) {
+        throw new Error(
+          `Webhook returned HTTP ${upstream.status}${rawText ? `: ${rawText.slice(0, 240)}` : ''}`,
+        );
+      }
+
+      const completedAt = new Date().toISOString();
+      run.status = 'completed';
+      run.completedAt = completedAt;
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+      run.output = rawText.trim()
+        ? rawText.slice(0, 8000)
+        : `Webhook accepted task (HTTP ${upstream.status}).`;
+      updateRun(run, `Webhook responded with HTTP ${upstream.status}.`);
+    } else if (
+      job.mode === 'gemini' ||
+      job.mode === 'openai' ||
+      job.mode === 'anthropic' ||
+      job.mode === 'xai' ||
+      job.mode === 'ollama'
+    ) {
+      updateRun(run, `Calling ${job.mode.toUpperCase()} provider for ${job.agent.name}...`);
+      const output = await executeProvider(
+        job.mode,
+        job.agent,
+        job.taskTitle,
+        job.prompt,
+        job.priority,
+        controller.signal,
+        (attempt, status) => updateRun(run, `Provider returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
+      );
+      const completedAt = new Date().toISOString();
+      run.status = 'completed';
+      run.completedAt = completedAt;
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+      run.output = output.slice(0, 12000);
+      updateRun(run, `Completed in ${(run.durationMs / 1000).toFixed(1)}s.`);
+    } else if (job.mode === 'web_launch') {
+      run.status = 'launched';
+      run.output = `Task routed to ${job.agent.name} (${job.agent.endpointUrl}).\n\nPrompt:\n${job.prompt}\n\nTip: Set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OLLAMA_URL in .env for autonomous execution inside Switchboard.`;
+      updateRun(
+        run,
+        job.launchedInBrowser
+          ? `Opened ${job.agent.name} in a new tab with your prompt ready.`
+          : `Prepared web launch for ${job.agent.name}. Click "Open ${job.agent.name}" to continue.`,
+      );
+    } else {
+      updateRun(run, `Generating structured execution brief for ${job.agent.name}...`);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 450);
+        controller.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('Run cancelled by user.'));
+        });
+      });
+      const completedAt = new Date().toISOString();
+      run.status = 'completed';
+      run.completedAt = completedAt;
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+      run.output = buildLocalExecutionBrief(job.agent, job.taskTitle, job.prompt, job.priority);
+      updateRun(run, 'Execution brief ready.');
+    }
+  } catch (err) {
+    if ((run.status as RunExecutionStatus) !== 'cancelled') {
+      const failedAt = new Date().toISOString();
+      run.status = controller.signal.aborted ? 'cancelled' : 'failed';
+      run.completedAt = failedAt;
+      run.durationMs = new Date(failedAt).getTime() - new Date(run.startedAt).getTime();
+      run.error = controller.signal.aborted
+        ? 'Run cancelled.'
+        : err instanceof Error
+          ? err.message
+          : 'Agent execution failed.';
+      updateRun(run, run.status === 'cancelled' ? 'Run cancelled.' : `Error: ${run.error}`);
+    }
+  } finally {
+    clearTimeout(timeout);
+    activeControllers.delete(job.taskId);
+    const active = Math.max(0, (runningCountByAgent.get(job.agent.id) ?? 1) - 1);
+    runningCountByAgent.set(job.agent.id, active);
+    drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
+  }
+
+  return run;
+}
+
+function enqueueTaskRun(
+  job: QueuedRunJob,
+  meta?: { pipelineId?: string; pipelineStep?: number; pipelineTotal?: number },
+): TaskRunRecord {
+  const startedAt = new Date().toISOString();
+  const active = runningCountByAgent.get(job.agent.id) ?? 0;
+  const isQueued = active >= Math.max(1, job.agent.maxConcurrentTasks);
+
+  const run: TaskRunRecord = {
+    taskId: job.taskId,
+    agentId: job.agent.id,
+    agentName: job.agent.name,
+    taskTitle: job.taskTitle,
+    prompt: job.prompt,
+    priority: job.priority,
+    connectionType: job.agent.connectionType,
+    endpointUrl: job.agent.endpointUrl,
+    status: isQueued ? 'queued' : 'running',
+    mode: job.mode,
+    startedAt,
+    pipelineId: meta?.pipelineId,
+    pipelineStep: meta?.pipelineStep,
+    pipelineTotal: meta?.pipelineTotal,
+    logs: [
+      {
+        at: startedAt,
+        message: isQueued
+          ? `Queued for ${job.agent.name} (${active}/${job.agent.maxConcurrentTasks} slots busy).`
+          : `Dispatched to ${job.agent.name} via ${job.mode} runner.`,
+      },
+    ],
+  };
+
+  taskRuns.set(job.taskId, run);
+  persistRuns();
+  broadcastRunEvent('run_update', { run });
+
+  const queue = pendingQueueByAgent.get(job.agent.id) ?? [];
+  queue.push(job);
+  pendingQueueByAgent.set(job.agent.id, queue);
+  drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
+
+  return run;
+}
+
+loadPersistedRuns();
+
 async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
@@ -122,7 +736,7 @@ async function startServer() {
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({ ok: true, providers: getConfiguredProviders() });
   });
 
   app.post('/api/route-task', async (req, res) => {
@@ -145,18 +759,21 @@ async function startServer() {
         });
       }
 
-      const sanitizedAgents: AgentRoutingInput[] = body.agents.slice(0, 50).map((agent) => ({
-        id: String(agent.id ?? '').slice(0, 128),
-        name: String(agent.name ?? '').slice(0, 60),
-        tagline: String(agent.tagline ?? '').slice(0, 120),
-        description: String(agent.description ?? '').slice(0, 600),
-        capabilities: Array.isArray(agent.capabilities)
-          ? agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
-          : [],
-        availability: VALID_AVAILABILITY.has(agent.availability) ? agent.availability : 'available',
-        activeTaskCount: Math.max(0, Math.min(999, Number(agent.activeTaskCount) || 0)),
-        maxConcurrentTasks: Math.max(1, Math.min(20, Number(agent.maxConcurrentTasks) || 4)),
-      })).filter((a) => a.id.length > 0 && a.name.length > 0);
+      const sanitizedAgents: AgentRoutingInput[] = body.agents
+        .slice(0, 50)
+        .map((agent) => ({
+          id: String(agent.id ?? '').slice(0, 128),
+          name: String(agent.name ?? '').slice(0, 60),
+          tagline: String(agent.tagline ?? '').slice(0, 120),
+          description: String(agent.description ?? '').slice(0, 600),
+          capabilities: Array.isArray(agent.capabilities)
+            ? agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
+            : [],
+          availability: VALID_AVAILABILITY.has(agent.availability) ? agent.availability : 'available',
+          activeTaskCount: Math.max(0, Math.min(999, Number(agent.activeTaskCount) || 0)),
+          maxConcurrentTasks: Math.max(1, Math.min(20, Number(agent.maxConcurrentTasks) || 4)),
+        }))
+        .filter((a) => a.id.length > 0 && a.name.length > 0);
 
       if (sanitizedAgents.length === 0) {
         return res.status(400).json({
@@ -164,7 +781,13 @@ async function startServer() {
         });
       }
 
-      const recommendation = routeLocally(rawPrompt, priority, sanitizedAgents);
+      const overrideHints = Array.isArray(body.overrideHints)
+        ? body.overrideHints
+            .slice(0, 40)
+            .filter((h) => h && typeof h.prompt === 'string' && typeof h.assignedAgentId === 'string')
+        : [];
+
+      const recommendation = routeLocally(rawPrompt, priority, sanitizedAgents, overrideHints);
       return res.json(recommendation);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unexpected routing error.';
@@ -227,20 +850,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Webhook endpoints must use https://.' });
       }
 
-      const host = parsedUrl.hostname.toLowerCase();
-      const isBlockedHost =
-        host === 'localhost' ||
-        host === '0.0.0.0' ||
-        host === '::1' ||
-        host.endsWith('.local') ||
-        host.endsWith('.internal') ||
-        /^127\./.test(host) ||
-        /^10\./.test(host) ||
-        /^192\.168\./.test(host) ||
-        /^169\.254\./.test(host) ||
-        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
-
-      if (isBlockedHost) {
+      if (isBlockedWebhookHost(parsedUrl.hostname)) {
         return res.status(400).json({
           error: 'Private network and localhost webhook targets are not permitted.',
         });
@@ -263,7 +873,6 @@ async function startServer() {
               priority: String(body.priority || 'medium'),
               matchScore: typeof body.matchScore === 'number' ? body.matchScore : null,
             },
-            // Include `text` and `content` aliases so Slack/Discord/Zapier webhooks render cleanly out of the box
             text: `[Switchboard -> ${String(body.agentName || 'Agent').slice(0, 60)}] ${String(body.taskTitle || 'Task').slice(0, 160)}\n${String(body.prompt || '').slice(0, 1000)}`,
             content: `[Switchboard -> ${String(body.agentName || 'Agent').slice(0, 60)}] ${String(body.taskTitle || 'Task').slice(0, 160)}\n${String(body.prompt || '').slice(0, 1000)}`,
             sentAt: new Date().toISOString(),
@@ -299,6 +908,268 @@ async function startServer() {
       return res.status(502).json({
         error: `Webhook delivery failed: ${message}`,
       });
+    }
+  });
+
+  app.get('/api/runs/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const runs = [...taskRuns.values()].sort(
+      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+    );
+    const providers = getConfiguredProviders();
+    res.write(
+      `event: snapshot\ndata: ${JSON.stringify({
+        runs,
+        providers,
+        hasGeminiKey: providers.gemini,
+      })}\n\n`,
+    );
+
+    sseClients.add(res);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(res);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    });
+  });
+
+  app.get('/api/runs', (_req, res) => {
+    const runs = [...taskRuns.values()].sort(
+      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+    );
+    const providers = getConfiguredProviders();
+    res.json({
+      runs,
+      providers,
+      hasGeminiKey: providers.gemini,
+    });
+  });
+
+  app.get('/api/runs/:taskId', (req, res) => {
+    const run = taskRuns.get(req.params.taskId);
+    if (!run) {
+      return res.status(404).json({ error: 'Run not found.' });
+    }
+    return res.json({ run });
+  });
+
+  app.post('/api/runs/:taskId/complete', (req, res) => {
+    const run = taskRuns.get(req.params.taskId);
+    if (!run) {
+      return res.status(404).json({ error: 'Run not found.' });
+    }
+    const now = new Date().toISOString();
+    run.status = 'completed';
+    run.completedAt = now;
+    run.durationMs = Math.max(0, new Date(now).getTime() - new Date(run.startedAt).getTime());
+    updateRun(run, 'Marked completed by user.');
+    return res.json({ run });
+  });
+
+  app.post('/api/runs/:taskId/cancel', (req, res) => {
+    const run = taskRuns.get(req.params.taskId);
+    if (!run) {
+      return res.status(404).json({ error: 'Run not found.' });
+    }
+    const controller = activeControllers.get(req.params.taskId);
+    if (controller) {
+      controller.abort();
+    }
+    // Remove from pending queue if queued
+    const queue = pendingQueueByAgent.get(run.agentId);
+    if (queue) {
+      const idx = queue.findIndex((j) => j.taskId === req.params.taskId);
+      if (idx >= 0) queue.splice(idx, 1);
+    }
+    const now = new Date().toISOString();
+    run.status = 'cancelled';
+    run.completedAt = now;
+    run.durationMs = Math.max(0, new Date(now).getTime() - new Date(run.startedAt).getTime());
+    run.error = 'Cancelled by user.';
+    updateRun(run, 'Cancelled by user.');
+    return res.json({ run });
+  });
+
+  app.post('/api/run-task', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        taskId?: string;
+        taskTitle?: string;
+        prompt?: string;
+        priority?: string;
+        matchScore?: number;
+        launchedInBrowser?: boolean;
+        agent?: {
+          id?: string;
+          name?: string;
+          tagline?: string;
+          description?: string;
+          capabilities?: string[];
+          endpointUrl?: string;
+          connectionType?: 'none' | 'web_launch' | 'webhook';
+          maxConcurrentTasks?: number;
+        };
+      };
+
+      const taskId = String(body.taskId || '').trim().slice(0, 128);
+      const taskTitle = String(body.taskTitle || 'Assigned Task').trim().slice(0, 160);
+      const prompt = String(body.prompt || '').trim().slice(0, 2000);
+      const priority = typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
+        ? body.priority
+        : 'medium';
+
+      if (!taskId || !prompt || !body.agent?.id || !body.agent?.name) {
+        return res.status(400).json({ error: 'taskId, prompt, and agent details are required.' });
+      }
+
+      const agent = {
+        id: String(body.agent.id).slice(0, 128),
+        name: String(body.agent.name).slice(0, 60),
+        tagline: String(body.agent.tagline || '').slice(0, 120),
+        description: String(body.agent.description || '').slice(0, 600),
+        capabilities: Array.isArray(body.agent.capabilities)
+          ? body.agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
+          : [],
+        endpointUrl: String(body.agent.endpointUrl || '').trim().slice(0, 300),
+        connectionType:
+          body.agent.connectionType === 'webhook' || body.agent.connectionType === 'web_launch'
+            ? body.agent.connectionType
+            : ('none' as const),
+        maxConcurrentTasks: Math.max(1, Math.min(20, Number(body.agent.maxConcurrentTasks) || 4)),
+      };
+
+      const mode = selectRunnerMode(agent);
+      const run = enqueueTaskRun({
+        taskId,
+        agent,
+        taskTitle,
+        prompt,
+        priority,
+        matchScore: body.matchScore,
+        launchedInBrowser: body.launchedInBrowser,
+        mode,
+      });
+
+      return res.status(202).json({ run });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unexpected run error.';
+      console.error('Error in POST /api/run-task:', error);
+      return res.status(500).json({ error: `Unable to start task run: ${message}` });
+    }
+  });
+
+  app.post('/api/run-pipeline', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        prompt?: string;
+        priority?: string;
+        steps?: {
+          taskId: string;
+          taskTitle: string;
+          agent: {
+            id: string;
+            name: string;
+            tagline?: string;
+            description?: string;
+            capabilities?: string[];
+            endpointUrl?: string;
+            connectionType?: 'none' | 'web_launch' | 'webhook';
+            maxConcurrentTasks?: number;
+          };
+        }[];
+      };
+
+      const prompt = String(body.prompt || '').trim().slice(0, 2000);
+      const priority = typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
+        ? body.priority
+        : 'medium';
+
+      if (!prompt || !Array.isArray(body.steps) || body.steps.length < 2) {
+        return res.status(400).json({ error: 'A prompt and at least 2 pipeline steps are required.' });
+      }
+
+      const pipelineId = `pipe_${Date.now()}`;
+      const steps = body.steps.slice(0, 5);
+      res.status(202).json({ pipelineId, stepCount: steps.length });
+
+      void (async () => {
+        let previousOutput = '';
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          const stepPrompt =
+            i === 0
+              ? prompt
+              : `${prompt}\n\n--- Output from previous step (${steps[i - 1].agent.name}) ---\n${previousOutput}`;
+
+          const agent = {
+            id: String(step.agent.id).slice(0, 128),
+            name: String(step.agent.name).slice(0, 60),
+            tagline: String(step.agent.tagline || '').slice(0, 120),
+            description: String(step.agent.description || '').slice(0, 600),
+            capabilities: Array.isArray(step.agent.capabilities)
+              ? step.agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
+              : [],
+            endpointUrl: String(step.agent.endpointUrl || '').trim().slice(0, 300),
+            connectionType:
+              step.agent.connectionType === 'webhook' || step.agent.connectionType === 'web_launch'
+                ? step.agent.connectionType
+                : ('none' as const),
+            maxConcurrentTasks: Math.max(1, Math.min(20, Number(step.agent.maxConcurrentTasks) || 4)),
+          };
+
+          const mode = selectRunnerMode(agent);
+          const startedAt = new Date().toISOString();
+          const run: TaskRunRecord = {
+            taskId: step.taskId,
+            agentId: agent.id,
+            agentName: agent.name,
+            taskTitle: step.taskTitle,
+            prompt: stepPrompt.slice(0, 4000),
+            priority,
+            connectionType: agent.connectionType,
+            endpointUrl: agent.endpointUrl,
+            status: 'running',
+            mode,
+            startedAt,
+            pipelineId,
+            pipelineStep: i + 1,
+            pipelineTotal: steps.length,
+            logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${steps.length} started on ${agent.name}.` }],
+          };
+          taskRuns.set(step.taskId, run);
+          persistRuns();
+          broadcastRunEvent('run_update', { run });
+
+          const finished = await executeQueuedJob({
+            taskId: step.taskId,
+            agent,
+            taskTitle: step.taskTitle,
+            prompt: stepPrompt,
+            priority,
+            mode,
+          });
+
+          if (!finished || finished.status === 'failed' || finished.status === 'cancelled') {
+            break;
+          }
+          previousOutput = finished.output || '';
+        }
+      })();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to start pipeline.';
+      return res.status(500).json({ error: message });
     }
   });
 

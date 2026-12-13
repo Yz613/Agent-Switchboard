@@ -268,6 +268,7 @@ export async function assignRoutedTask(params: {
   assignedAgentName: string;
   matchScore: number;
   rationale: string;
+  initialStatus?: TaskStatus;
 }): Promise<string> {
   const {
     uid,
@@ -280,6 +281,7 @@ export async function assignRoutedTask(params: {
     assignedAgentName,
     matchScore,
     rationale,
+    initialStatus = 'queued',
   } = params;
 
   const taskRef = doc(collection(db, 'users', uid, 'tasks'));
@@ -299,7 +301,7 @@ export async function assignRoutedTask(params: {
       title: safeTitle,
       description: safeDescription,
       priority,
-      status: 'queued',
+      status: initialStatus,
       assignedAgentId,
       assignedAgentName: assignedAgentName.trim().slice(0, 60),
       matchScore: safeScore,
