@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STARTER_AGENTS } from './starterAgents';
-import { discoverMcpTools } from './mcpProxy';
+import { callMcpTool, discoverMcpTools } from './mcpProxy';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
   applyMonitorItems,
@@ -285,4 +285,191 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('redactSecrets supports configurable maxLength and empty/undefined secrets', () => {
+  const longText = `${'a'.repeat(500)} secret-123 Bearer auth-456`;
+  assert.equal(redactSecrets(longText, 'secret-123').length, 400);
+
+  const fullRedacted = redactSecrets(longText, 'secret-123', 12000);
+  assert.ok(fullRedacted.length > 500);
+  assert.equal(fullRedacted.includes('secret-123'), false);
+  assert.equal(fullRedacted.includes('auth-456'), false);
+  assert.match(fullRedacted, /\[token\] Bearer \[token\]$/);
+
+  assert.equal(redactSecrets('Header Bearer leaked-val failed', undefined), 'Header Bearer [token] failed');
+  assert.equal(redactSecrets('Header bearer leaked-val failed', ''), 'Header Bearer [token] failed');
+});
+
+test('discoverMcpTools redacts echoed raw bearer tokens in JSON-RPC errors', async () => {
+  const CANARY_TOKEN = 'canary-mcp-token-marker-9f8e7d';
+
+  const initErrorRes = await discoverMcpTools({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32000, message: `Rejected credential ${CANARY_TOKEN} for session` },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(initErrorRes.ok, false);
+  if (!initErrorRes.ok) {
+    assert.equal(initErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(initErrorRes.error, /Rejected credential \[token\] for session/);
+  }
+
+  const listErrorRes = await discoverMcpTools({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/list') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            error: `Unauthorized token ${CANARY_TOKEN}`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(listErrorRes.ok, false);
+  if (!listErrorRes.ok) {
+    assert.equal(listErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(listErrorRes.error, /Unauthorized token \[token\]/);
+  }
+});
+
+test('callMcpTool redacts echoed raw bearer tokens in JSON-RPC errors and tool outputs without truncating over 400 chars', async () => {
+  const CANARY_TOKEN = 'canary-mcp-token-marker-9f8e7d';
+
+  const initErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32000, message: `Init rejected ${CANARY_TOKEN}` },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(initErrorRes.ok, false);
+  if (!initErrorRes.ok) {
+    assert.equal(initErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(initErrorRes.error, /Init rejected \[token\]/);
+  }
+
+  const rpcErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            error: { code: -32001, message: `Tool call failed for ${CANARY_TOKEN}` },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(rpcErrorRes.ok, false);
+  if (!rpcErrorRes.ok) {
+    assert.equal(rpcErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(rpcErrorRes.error, /Tool call failed for \[token\]/);
+  }
+
+  const toolErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: `Upstream rejected ${CANARY_TOKEN} at https://mcp.example.com/debug?t=${CANARY_TOKEN}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(toolErrorRes.ok, true);
+  if (toolErrorRes.ok) {
+    assert.equal(toolErrorRes.isError, true);
+    assert.equal(toolErrorRes.text.includes(CANARY_TOKEN), false);
+    assert.match(toolErrorRes.text, /Upstream rejected \[token\]/);
+    assert.equal(toolErrorRes.links.some((link) => link.includes(CANARY_TOKEN)), false);
+  }
+
+  const padding = 'x'.repeat(550);
+  const longOutputRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            result: {
+              content: [{ type: 'text', text: `${padding} echoed=${CANARY_TOKEN} https://jobs.example.com/role?auth=${CANARY_TOKEN}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(longOutputRes.ok, true);
+  if (longOutputRes.ok) {
+    assert.equal(longOutputRes.isError, false);
+    assert.ok(longOutputRes.text.length > 550);
+    assert.equal(longOutputRes.text.includes(CANARY_TOKEN), false);
+    assert.match(longOutputRes.text, /echoed=\[token\]/);
+    assert.equal(longOutputRes.links.some((link) => link.includes(CANARY_TOKEN)), false);
+  }
 });

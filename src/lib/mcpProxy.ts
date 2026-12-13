@@ -53,7 +53,7 @@ export async function discoverMcpTools(params: {
       lastError = init.error;
       continue;
     }
-    const initError = rpcErrorMessage(init.payload);
+    const initError = rpcErrorMessage(init.payload, token);
     if (initError) {
       lastError = initError;
       continue;
@@ -71,7 +71,7 @@ export async function discoverMcpTools(params: {
       params: {},
     });
     if (!listed.ok) return { ok: false, error: listed.error };
-    const listError = rpcErrorMessage(listed.payload);
+    const listError = rpcErrorMessage(listed.payload, token);
     if (listError) return { ok: false, error: listError };
     return { ok: true, tools: readTools(listed.payload) };
   }
@@ -106,6 +106,8 @@ export async function callMcpTool(params: {
     },
   });
   if (!init.ok) return { ok: false, error: init.error };
+  const initError = rpcErrorMessage(init.payload, token);
+  if (initError) return { ok: false, error: initError };
 
   await rpc(fetchImpl, checked.url, token, init.sessionId, {
     jsonrpc: '2.0',
@@ -122,12 +124,12 @@ export async function callMcpTool(params: {
     },
   });
   if (!called.ok) return called;
-  const callError = rpcErrorMessage(called.payload);
+  const callError = rpcErrorMessage(called.payload, token);
   if (callError) return { ok: false, error: callError };
 
   const result = unwrapResult(called.payload);
   const isError = Boolean(result && typeof result === 'object' && (result as { isError?: boolean }).isError);
-  const text = textFromResult(result).slice(0, 12000);
+  const text = redactSecrets(textFromResult(result), token, 12000);
   return { ok: true, text, links: extractUrls(text).slice(0, 20), isError };
 }
 
@@ -217,11 +219,11 @@ function unwrapResult(payload: unknown): unknown {
   return payload;
 }
 
-function rpcErrorMessage(payload: unknown): string | null {
+function rpcErrorMessage(payload: unknown, token?: string): string | null {
   if (!payload || typeof payload !== 'object' || !('error' in payload)) return null;
   const error = (payload as { error?: { message?: string } | string }).error;
-  if (typeof error === 'string') return redactSecrets(error);
-  if (error && typeof error.message === 'string') return redactSecrets(error.message);
+  if (typeof error === 'string') return redactSecrets(error, token);
+  if (error && typeof error.message === 'string') return redactSecrets(error.message, token);
   return 'The MCP server returned an error.';
 }
 

@@ -54,10 +54,10 @@ function isPrivateIp(host: string): boolean {
   return false;
 }
 
-export function redactSecrets(message: string, secret?: string): string {
+export function redactSecrets(message: string, secret?: string, maxLength = 400): string {
   let out = message;
   if (secret && secret.length > 0) {
     out = out.split(secret).join('[token]');
   }
-  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, 400);
+  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, maxLength);
 }
