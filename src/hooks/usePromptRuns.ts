@@ -14,10 +14,73 @@ import {
 } from '../lib/promptRuns';
 import type { TaskPriority, TaskStatus } from '../types';
 
-interface MirrorHandlers {
+export interface MirrorHandlers {
   rosterIds: Set<string>;
   onAssign: (subtask: LiveSubtask, priority: TaskPriority) => Promise<string>;
   onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
+}
+
+interface MirrorCoordinatorDeps {
+  getHandlers: () => MirrorHandlers | null;
+  getBatch: (batchId: string) => PromptBatch | undefined;
+  findSubtask: (batchId: string, subtaskId: string) => LiveSubtask | undefined;
+  writeSubtask: (batchId: string, subtask: LiveSubtask) => void;
+}
+
+export function createMirrorCoordinator(deps: MirrorCoordinatorDeps) {
+  const inFlightMirrors = new Map<string, Promise<string | null>>();
+
+  const keyFor = (batchId: string, subtaskId: string) => `${batchId}:${subtaskId}`;
+
+  function mirrorStart(batchId: string, subtaskId: string): Promise<string | null> | null {
+    const handlers = deps.getHandlers();
+    const batch = deps.getBatch(batchId);
+    const subtask = batch?.subtasks.find((item) => item.id === subtaskId);
+    if (!handlers || !batch || !subtask || !handlers.rosterIds.has(subtask.agentId) || subtask.firestoreTaskId) {
+      return null;
+    }
+
+    const key = keyFor(batchId, subtaskId);
+    const existing = inFlightMirrors.get(key);
+    if (existing) return existing;
+
+    let promise!: Promise<string | null>;
+    promise = (async (): Promise<string | null> => {
+      try {
+        const taskId = await handlers.onAssign(subtask, batch.priority);
+        const latest = deps.findSubtask(batchId, subtaskId);
+        if (latest) deps.writeSubtask(batchId, { ...latest, firestoreTaskId: taskId });
+        return taskId;
+      } catch {
+        // The card on this page is the record that matters if the workspace sync rejects the write.
+        return null;
+      } finally {
+        if (inFlightMirrors.get(key) === promise) {
+          inFlightMirrors.delete(key);
+        }
+      }
+    })();
+
+    inFlightMirrors.set(key, promise);
+    return promise;
+  }
+
+  async function mirrorFinish(batchId: string, subtaskId: string): Promise<void> {
+    const key = keyFor(batchId, subtaskId);
+    const pending = inFlightMirrors.get(key);
+    const mirroredTaskId = pending ? await pending : null;
+    const handlers = deps.getHandlers();
+    const subtask = deps.findSubtask(batchId, subtaskId);
+    const taskId = subtask?.firestoreTaskId || mirroredTaskId;
+    if (!handlers || !taskId || subtask?.isMonitor) return;
+    try {
+      await handlers.onStatus(taskId, 'completed');
+    } catch {
+      // Leave the visible result in place.
+    }
+  }
+
+  return { mirrorStart, mirrorFinish };
 }
 
 interface McpToolPayload {
@@ -34,6 +97,15 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   const inFlight = useRef(new Set<string>());
   const mirrorRef = useRef(mirror);
   mirrorRef.current = mirror;
+  const mirrorCoordinatorRef = useRef<ReturnType<typeof createMirrorCoordinator> | null>(null);
+  if (!mirrorCoordinatorRef.current) {
+    mirrorCoordinatorRef.current = createMirrorCoordinator({
+      getHandlers: () => mirrorRef.current,
+      getBatch: (batchId) => batchesRef.current.find((item) => item.id === batchId),
+      findSubtask: (batchId, subtaskId) => findSubtask(batchId, subtaskId),
+      writeSubtask: (batchId, subtask) => writeSubtask(batchId, subtask),
+    });
+  }
   const uidRef = useRef(uid);
   uidRef.current = uid;
 
@@ -220,7 +292,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       blockedReason: null,
     });
     try {
-      await mirrorStart(batchId, subtaskId);
+      void mirrorStart(batchId, subtaskId);
       const latest = findSubtask(batchId, subtaskId) || initial;
       const activeUid = uidRef.current;
       const token = activeUid
@@ -303,7 +375,11 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       ? readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl, activeUid)) || undefined
       : undefined;
     writeSubtask(batchId, { ...subtask, lastStep: 'Discovering tools.' });
-    const discovered = await postMcp('/api/mcp/discover', { endpointUrl: subtask.endpointUrl, token });
+    const discovered = await postMcp('/api/mcp/discover', {
+      endpointUrl: subtask.endpointUrl,
+      token,
+      forceRefresh: true,
+    });
     const current = findSubtask(batchId, subtaskId) || subtask;
     if (!discovered.ok || !Array.isArray(discovered.tools)) {
       writeSubtask(batchId, {
@@ -335,30 +411,12 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     });
   }
 
-  async function mirrorStart(batchId: string, subtaskId: string) {
-    const handlers = mirrorRef.current;
-    const batch = batchesRef.current.find((item) => item.id === batchId);
-    const subtask = batch?.subtasks.find((item) => item.id === subtaskId);
-    if (!handlers || !batch || !subtask || !handlers.rosterIds.has(subtask.agentId) || subtask.firestoreTaskId) return;
-    try {
-      const taskId = await handlers.onAssign(subtask, batch.priority);
-      const latest = findSubtask(batchId, subtaskId);
-      if (latest) writeSubtask(batchId, { ...latest, firestoreTaskId: taskId });
-      await handlers.onStatus(taskId, 'in_progress');
-    } catch {
-      // The card on this page is the record that matters if the workspace sync rejects the write.
-    }
+  function mirrorStart(batchId: string, subtaskId: string) {
+    return mirrorCoordinatorRef.current?.mirrorStart(batchId, subtaskId) ?? null;
   }
 
   async function mirrorFinish(batchId: string, subtaskId: string) {
-    const handlers = mirrorRef.current;
-    const subtask = findSubtask(batchId, subtaskId);
-    if (!handlers || !subtask?.firestoreTaskId || subtask.isMonitor) return;
-    try {
-      await handlers.onStatus(subtask.firestoreTaskId, 'completed');
-    } catch {
-      // Leave the visible result in place.
-    }
+    await mirrorCoordinatorRef.current?.mirrorFinish(batchId, subtaskId);
   }
 
   return {

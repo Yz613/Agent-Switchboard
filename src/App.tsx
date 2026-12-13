@@ -192,6 +192,7 @@ export default function App() {
               assignedAgentName: subtask.agentName,
               matchScore: subtask.score,
               rationale: subtask.rationale,
+              initialStatus: 'in_progress',
             });
           },
           onStatus: async (taskId, status) => {
