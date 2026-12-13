@@ -4,6 +4,12 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
+import {
+  WebhookSecurityError,
+  formatWebhookFetchError,
+  isRedirectFetchError,
+  validateWebhookUrl,
+} from './src/lib/webhookSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -288,22 +294,6 @@ function updateRun(run: TaskRunRecord, logMessage?: string) {
   broadcastRunEvent('run_update', { run });
 }
 
-function isBlockedWebhookHost(host: string): boolean {
-  const lower = host.toLowerCase();
-  return (
-    lower === 'localhost' ||
-    lower === '0.0.0.0' ||
-    lower === '::1' ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    /^127\./.test(lower) ||
-    /^10\./.test(lower) ||
-    /^192\.168\./.test(lower) ||
-    /^169\.254\./.test(lower) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
-  );
-}
-
 function termsFor(text: string): Set<string> {
   const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   return new Set(
@@ -412,12 +402,16 @@ async function fetchWithRetry(
   init: RequestInit,
   signal: AbortSignal,
   onRetry?: (attempt: number, status: number) => void,
+  beforeAttempt?: () => Promise<void>,
 ): Promise<globalThis.Response> {
   const maxAttempts = 3;
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const response = await fetch(url, { ...init, signal });
+      if (beforeAttempt) {
+        await beforeAttempt();
+      }
+      const response = await fetch(url, { ...init, redirect: init.redirect ?? 'error', signal });
       if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts) {
         onRetry?.(attempt, response.status);
         await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt - 1)));
@@ -426,6 +420,10 @@ async function fetchWithRetry(
       return response;
     } catch (err) {
       if (signal.aborted) throw err;
+      if (err instanceof WebhookSecurityError) throw err;
+      if (isRedirectFetchError(err)) {
+        throw new WebhookSecurityError('Webhook redirects are not permitted.');
+      }
       lastError = err;
       if (attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt - 1)));
@@ -662,18 +660,11 @@ async function executeQueuedJob(job: QueuedRunJob): Promise<TaskRunRecord | unde
 
   try {
     if (job.mode === 'webhook') {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(job.agent.endpointUrl);
-      } catch {
-        throw new Error('Invalid webhook URL format.');
+      const validation = await validateWebhookUrl(job.agent.endpointUrl, { maxLength: 300 });
+      if (!validation.ok) {
+        throw new WebhookSecurityError(validation.error);
       }
-      if (parsedUrl.protocol !== 'https:') {
-        throw new Error('Webhook endpoints must use https://.');
-      }
-      if (isBlockedWebhookHost(parsedUrl.hostname)) {
-        throw new Error('Private network and localhost webhook targets are not permitted.');
-      }
+      const parsedUrl = validation.url;
 
       updateRun(run, `Sending HTTPS POST to ${parsedUrl.hostname}...`);
       const payload = {
@@ -700,9 +691,16 @@ async function executeQueuedJob(job: QueuedRunJob): Promise<TaskRunRecord | unde
             'User-Agent': 'Switchboard-Webhook/1.0',
           },
           body: JSON.stringify(payload),
+          redirect: 'error',
         },
         controller.signal,
         (attempt, status) => updateRun(run, `Webhook returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
+        async () => {
+          const recheck = await validateWebhookUrl(parsedUrl.toString(), { maxLength: 300 });
+          if (!recheck.ok) {
+            throw new WebhookSecurityError(recheck.error);
+          }
+        },
       );
 
       const rawText = await upstream.text().catch(() => '');
@@ -943,26 +941,11 @@ function createApp() {
       };
 
       const rawUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl.trim() : '';
-      if (!rawUrl || rawUrl.length > 300) {
-        return res.status(400).json({ error: 'A valid HTTPS webhook URL is required.' });
+      const validation = await validateWebhookUrl(rawUrl, { maxLength: 300 });
+      if (!validation.ok) {
+        return res.status(400).json({ error: validation.error });
       }
-
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(rawUrl);
-      } catch {
-        return res.status(400).json({ error: 'Invalid webhook URL format.' });
-      }
-
-      if (parsedUrl.protocol !== 'https:') {
-        return res.status(400).json({ error: 'Webhook endpoints must use https://.' });
-      }
-
-      if (isBlockedWebhookHost(parsedUrl.hostname)) {
-        return res.status(400).json({
-          error: 'Private network and localhost webhook targets are not permitted.',
-        });
-      }
+      const parsedUrl = validation.url;
 
       const isTest = Boolean(body.isTest);
       const payload = isTest
@@ -993,6 +976,7 @@ function createApp() {
           'User-Agent': 'Switchboard-Webhook/1.0',
         },
         body: JSON.stringify(payload),
+        redirect: 'error',
         signal: AbortSignal.timeout(10000),
       });
 
@@ -1012,7 +996,7 @@ function createApp() {
           : `Dispatched to ${String(body.agentName || 'agent')} (HTTP ${upstream.status}).`,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to reach webhook endpoint.';
+      const message = formatWebhookFetchError(error);
       return res.status(502).json({
         error: `Webhook delivery failed: ${message}`,
       });
@@ -1106,7 +1090,7 @@ function createApp() {
     return res.json({ run });
   });
 
-  app.post('/api/run-task', (req, res) => {
+  app.post('/api/run-task', async (req, res) => {
     try {
       const body = (req.body ?? {}) as {
         taskId?: string;
@@ -1155,6 +1139,13 @@ function createApp() {
       };
 
       const mode = selectRunnerMode(agent);
+      if (mode === 'webhook') {
+        const validation = await validateWebhookUrl(agent.endpointUrl, { maxLength: 300 });
+        if (!validation.ok) {
+          return res.status(400).json({ error: validation.error });
+        }
+      }
+
       const run = enqueueTaskRun({
         taskId,
         agent,
@@ -1174,7 +1165,7 @@ function createApp() {
     }
   });
 
-  app.post('/api/run-pipeline', (req, res) => {
+  app.post('/api/run-pipeline', async (req, res) => {
     try {
       const body = (req.body ?? {}) as {
         prompt?: string;
@@ -1205,41 +1196,67 @@ function createApp() {
       }
 
       const pipelineId = `pipe_${Date.now()}`;
-      const steps = body.steps.slice(0, 5);
-      res.status(202).json({ pipelineId, stepCount: steps.length });
+      const rawSteps = body.steps.slice(0, 5);
+      const preparedSteps: {
+        taskId: string;
+        taskTitle: string;
+        agent: QueuedRunJob['agent'];
+        mode: RunnerMode;
+      }[] = [];
+
+      for (const step of rawSteps) {
+        if (!step || !step.agent?.id || !step.agent?.name) {
+          return res.status(400).json({ error: 'Each pipeline step must include valid agent details.' });
+        }
+        const agent: QueuedRunJob['agent'] = {
+          id: String(step.agent.id).slice(0, 128),
+          name: String(step.agent.name).slice(0, 60),
+          tagline: String(step.agent.tagline || '').slice(0, 120),
+          description: String(step.agent.description || '').slice(0, 600),
+          capabilities: Array.isArray(step.agent.capabilities)
+            ? step.agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
+            : [],
+          endpointUrl: String(step.agent.endpointUrl || '').trim().slice(0, 300),
+          connectionType:
+            step.agent.connectionType === 'webhook' || step.agent.connectionType === 'web_launch'
+              ? step.agent.connectionType
+              : ('none' as const),
+          maxConcurrentTasks: Math.max(1, Math.min(20, Number(step.agent.maxConcurrentTasks) || 4)),
+        };
+
+        const mode = selectRunnerMode(agent);
+        if (mode === 'webhook') {
+          const validation = await validateWebhookUrl(agent.endpointUrl, { maxLength: 300 });
+          if (!validation.ok) {
+            return res.status(400).json({ error: validation.error });
+          }
+        }
+
+        preparedSteps.push({
+          taskId: String(step.taskId || '').trim().slice(0, 128),
+          taskTitle: String(step.taskTitle || 'Assigned Task').trim().slice(0, 160),
+          agent,
+          mode,
+        });
+      }
+
+      res.status(202).json({ pipelineId, stepCount: preparedSteps.length });
 
       void (async () => {
         let previousOutput = '';
-        for (let i = 0; i < steps.length; i++) {
-          const step = steps[i];
+        for (let i = 0; i < preparedSteps.length; i++) {
+          const { taskId, taskTitle, agent, mode } = preparedSteps[i];
           const stepPrompt =
             i === 0
               ? prompt
-              : `${prompt}\n\n--- Output from previous step (${steps[i - 1].agent.name}) ---\n${previousOutput}`;
+              : `${prompt}\n\n--- Output from previous step (${preparedSteps[i - 1].agent.name}) ---\n${previousOutput}`;
 
-          const agent = {
-            id: String(step.agent.id).slice(0, 128),
-            name: String(step.agent.name).slice(0, 60),
-            tagline: String(step.agent.tagline || '').slice(0, 120),
-            description: String(step.agent.description || '').slice(0, 600),
-            capabilities: Array.isArray(step.agent.capabilities)
-              ? step.agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
-              : [],
-            endpointUrl: String(step.agent.endpointUrl || '').trim().slice(0, 300),
-            connectionType:
-              step.agent.connectionType === 'webhook' || step.agent.connectionType === 'web_launch'
-                ? step.agent.connectionType
-                : ('none' as const),
-            maxConcurrentTasks: Math.max(1, Math.min(20, Number(step.agent.maxConcurrentTasks) || 4)),
-          };
-
-          const mode = selectRunnerMode(agent);
           const startedAt = new Date().toISOString();
           const run: TaskRunRecord = {
-            taskId: step.taskId,
+            taskId,
             agentId: agent.id,
             agentName: agent.name,
-            taskTitle: step.taskTitle,
+            taskTitle,
             prompt: stepPrompt.slice(0, 4000),
             priority,
             connectionType: agent.connectionType,
@@ -1249,18 +1266,18 @@ function createApp() {
             startedAt,
             pipelineId,
             pipelineStep: i + 1,
-            pipelineTotal: steps.length,
-            logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${steps.length} started on ${agent.name}.` }],
+            pipelineTotal: preparedSteps.length,
+            logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${preparedSteps.length} started on ${agent.name}.` }],
           };
-          taskRuns.set(step.taskId, run);
+          taskRuns.set(taskId, run);
           pruneTaskRuns();
           persistRuns();
           broadcastRunEvent('run_update', { run });
 
           const finished = await executeQueuedJob({
-            taskId: step.taskId,
+            taskId,
             agent,
-            taskTitle: step.taskTitle,
+            taskTitle,
             prompt: stepPrompt,
             priority,
             mode,
