@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -17,6 +17,7 @@ import {
 import {
   buildLaunchUrl,
   copyPromptToClipboard,
+  fetchTaskRunDetail,
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
@@ -29,6 +30,7 @@ interface TaskRunsViewProps {
   agents: AgentRecord[];
   runsByTaskId: Record<string, TaskRunRecord>;
   providers: ProviderStatusMap;
+  onHydrateRun?: (run: TaskRunRecord) => void;
   onRunTask: (task: TaskRecord, agent: AgentRecord, launchedInBrowser?: boolean) => Promise<void>;
   onCancelRun: (taskId: string) => Promise<void>;
   onChainToAgent: (sourceTask: TaskRecord, output: string, targetAgent: AgentRecord) => Promise<void>;
@@ -51,6 +53,7 @@ export function TaskRunsView({
   agents,
   runsByTaskId,
   providers,
+  onHydrateRun,
   onRunTask,
   onCancelRun,
   onChainToAgent,
@@ -63,6 +66,57 @@ export function TaskRunsView({
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [startingTaskId, setStartingTaskId] = useState<string | null>(null);
+  const [loadingDetailTaskId, setLoadingDetailTaskId] = useState<string | null>(null);
+  const [localDetailsByTaskId, setLocalDetailsByTaskId] = useState<Record<string, TaskRunRecord>>({});
+  const expandedTaskIdRef = useRef<string | null>(null);
+  const detailRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    expandedTaskIdRef.current = expandedTaskId;
+  }, [expandedTaskId]);
+
+  const handleToggleExpand = (taskId: string) => {
+    if (expandedTaskIdRef.current === taskId) {
+      expandedTaskIdRef.current = null;
+      setExpandedTaskId(null);
+      setLoadingDetailTaskId(null);
+      return;
+    }
+
+    expandedTaskIdRef.current = taskId;
+    setExpandedTaskId(taskId);
+
+    const run = runsByTaskId[taskId] ?? localDetailsByTaskId[taskId];
+    if (!run || run.output !== undefined || run.logs !== undefined) {
+      setLoadingDetailTaskId(null);
+      return;
+    }
+
+    const requestId = ++detailRequestIdRef.current;
+    setLoadingDetailTaskId(taskId);
+
+    void fetchTaskRunDetail(taskId)
+      .then((detail) => {
+        if (expandedTaskIdRef.current !== taskId || detailRequestIdRef.current !== requestId) {
+          return;
+        }
+        if (detail) {
+          if (onHydrateRun) {
+            onHydrateRun(detail);
+          } else {
+            setLocalDetailsByTaskId((prev) => ({ ...prev, [taskId]: detail }));
+          }
+        }
+      })
+      .catch(() => {
+        // Fallback to empty/error output state without throwing
+      })
+      .finally(() => {
+        if (detailRequestIdRef.current === requestId) {
+          setLoadingDetailTaskId((prev) => (prev === taskId ? null : prev));
+        }
+      });
+  };
 
   const activeProviderNames = useMemo(
     () =>
@@ -205,8 +259,9 @@ export function TaskRunsView({
         <div className="space-y-3">
           {filteredTasks.map((task) => {
             const agent = agentMap.get(task.assignedAgentId);
-            const run = runsByTaskId[task.id];
+            const run = runsByTaskId[task.id] ?? localDetailsByTaskId[task.id];
             const isExpanded = expandedTaskId === task.id;
+            const isLoadingDetail = loadingDetailTaskId === task.id;
             const isRunning = run?.status === 'running' || startingTaskId === task.id;
             const isFailed = run?.status === 'failed';
             const isLaunched = run?.status === 'launched' && task.status !== 'completed';
@@ -237,7 +292,7 @@ export function TaskRunsView({
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
+                          onClick={() => handleToggleExpand(task.id)}
                           className="text-sm sm:text-base font-semibold text-slate-950 hover:text-blue-700 text-left truncate cursor-pointer"
                         >
                           {task.title}
@@ -343,7 +398,7 @@ export function TaskRunsView({
 
                     <button
                       type="button"
-                      onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
+                      onClick={() => handleToggleExpand(task.id)}
                       aria-label={isExpanded ? 'Collapse details' : 'Expand details'}
                       className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
                     >
@@ -381,6 +436,11 @@ export function TaskRunsView({
                         ) : run?.output ? (
                           <div className="text-xs sm:text-sm text-slate-800 bg-white border border-slate-200 rounded-xl p-3 whitespace-pre-wrap max-h-72 overflow-y-auto">
                             {run.output}
+                          </div>
+                        ) : isLoadingDetail ? (
+                          <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-xl p-3 flex items-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin shrink-0 text-slate-400" />
+                            <span>Loading run output and logs...</span>
                           </div>
                         ) : isRunning ? (
                           <div className="text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded-xl p-3 flex items-center gap-2">

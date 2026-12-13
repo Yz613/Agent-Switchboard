@@ -122,7 +122,7 @@ export interface TaskRunRecord {
   agentId: string;
   agentName: string;
   taskTitle: string;
-  prompt: string;
+  prompt?: string;
   priority: string;
   connectionType: AgentConnectionType;
   endpointUrl: string;
@@ -136,5 +136,5 @@ export interface TaskRunRecord {
   pipelineId?: string;
   pipelineStep?: number;
   pipelineTotal?: number;
-  logs: { at: string; message: string }[];
+  logs?: { at: string; message: string }[];
 }

@@ -40,7 +40,7 @@ interface RoutingAlternative {
 type RunExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'launched' | 'cancelled';
 type RunnerMode = 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'web_launch' | 'local';
 
-interface TaskRunRecord {
+export interface TaskRunRecord {
   taskId: string;
   agentId: string;
   agentName: string;
@@ -61,6 +61,8 @@ interface TaskRunRecord {
   pipelineTotal?: number;
   logs: { at: string; message: string }[];
 }
+
+export type TaskRunSummary = Omit<TaskRunRecord, 'output' | 'prompt' | 'logs'>;
 
 interface QueuedRunJob {
   taskId: string;
@@ -108,12 +110,58 @@ for (const group of TERM_GROUPS) {
   for (const term of group) TERM_TO_GROUP.set(term, canonical);
 }
 
+export const MAX_TASK_RUNS = 200;
 const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
-const taskRuns = new Map<string, TaskRunRecord>();
+export const taskRuns = new Map<string, TaskRunRecord>();
 const activeControllers = new Map<string, AbortController>();
 const runningCountByAgent = new Map<string, number>();
 const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
 const sseClients = new Set<Response>();
+
+function isActiveRunStatus(status: RunExecutionStatus): boolean {
+  return status === 'running' || status === 'queued';
+}
+
+function getStartedAtMs(run: TaskRunRecord): number {
+  const ts = new Date(run.startedAt).getTime();
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+export function upsertTaskRun(run: TaskRunRecord): void {
+  taskRuns.set(run.taskId, run);
+  if (taskRuns.size <= MAX_TASK_RUNS) return;
+
+  const terminalRuns = [...taskRuns.values()]
+    .filter((entry) => !isActiveRunStatus(entry.status))
+    .sort((a, b) => getStartedAtMs(a) - getStartedAtMs(b));
+
+  for (const candidate of terminalRuns) {
+    if (taskRuns.size <= MAX_TASK_RUNS) break;
+    taskRuns.delete(candidate.taskId);
+  }
+}
+
+export function toTaskRunSummary(run: TaskRunRecord): TaskRunSummary {
+  const summary: TaskRunSummary = {
+    taskId: run.taskId,
+    agentId: run.agentId,
+    agentName: run.agentName,
+    taskTitle: run.taskTitle,
+    priority: run.priority,
+    connectionType: run.connectionType,
+    endpointUrl: run.endpointUrl,
+    status: run.status,
+    mode: run.mode,
+    startedAt: run.startedAt,
+  };
+  if (run.completedAt !== undefined) summary.completedAt = run.completedAt;
+  if (run.durationMs !== undefined) summary.durationMs = run.durationMs;
+  if (run.error !== undefined) summary.error = run.error;
+  if (run.pipelineId !== undefined) summary.pipelineId = run.pipelineId;
+  if (run.pipelineStep !== undefined) summary.pipelineStep = run.pipelineStep;
+  if (run.pipelineTotal !== undefined) summary.pipelineTotal = run.pipelineTotal;
+  return summary;
+}
 
 function getConfiguredProviders() {
   return {
@@ -142,14 +190,14 @@ function loadPersistedRuns() {
     const raw = fs.readFileSync(RUNS_FILE, 'utf8');
     const parsed = JSON.parse(raw) as TaskRunRecord[];
     if (Array.isArray(parsed)) {
-      for (const run of parsed.slice(0, 200)) {
+      for (const run of parsed.slice(0, MAX_TASK_RUNS)) {
         if (run && typeof run.taskId === 'string') {
           // If server restarted mid-run, mark as failed so it doesn't stay stuck forever
           if (run.status === 'running' || run.status === 'queued') {
             run.status = 'failed';
             run.error = 'Server restarted before run completed.';
           }
-          taskRuns.set(run.taskId, run);
+          upsertTaskRun(run);
         }
       }
     }
@@ -162,7 +210,7 @@ function persistRuns() {
   try {
     const items = [...taskRuns.values()]
       .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .slice(0, 200);
+      .slice(0, MAX_TASK_RUNS);
     fs.writeFileSync(RUNS_FILE, JSON.stringify(items, null, 2), 'utf8');
   } catch (err) {
     console.warn('Could not persist runs:', err);
@@ -173,7 +221,7 @@ function updateRun(run: TaskRunRecord, logMessage?: string) {
   if (logMessage) {
     run.logs.push({ at: new Date().toISOString(), message: logMessage });
   }
-  taskRuns.set(run.taskId, run);
+  upsertTaskRun(run);
   persistRuns();
   broadcastRunEvent('run_update', { run });
 }
@@ -715,7 +763,7 @@ function enqueueTaskRun(
     ],
   };
 
-  taskRuns.set(job.taskId, run);
+  upsertTaskRun(run);
   persistRuns();
   broadcastRunEvent('run_update', { run });
 
@@ -727,11 +775,8 @@ function enqueueTaskRun(
   return run;
 }
 
-loadPersistedRuns();
-
-async function startServer() {
+export function createApiApp() {
   const app = express();
-  const port = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '256kb' }));
 
@@ -917,9 +962,9 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const runs = [...taskRuns.values()].sort(
-      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
-    );
+    const runs = [...taskRuns.values()]
+      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+      .map(toTaskRunSummary);
     const providers = getConfiguredProviders();
     res.write(
       `event: snapshot\ndata: ${JSON.stringify({
@@ -946,9 +991,9 @@ async function startServer() {
   });
 
   app.get('/api/runs', (_req, res) => {
-    const runs = [...taskRuns.values()].sort(
-      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
-    );
+    const runs = [...taskRuns.values()]
+      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+      .map(toTaskRunSummary);
     const providers = getConfiguredProviders();
     res.json({
       runs,
@@ -1148,7 +1193,7 @@ async function startServer() {
             pipelineTotal: steps.length,
             logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${steps.length} started on ${agent.name}.` }],
           };
-          taskRuns.set(step.taskId, run);
+          upsertTaskRun(run);
           persistRuns();
           broadcastRunEvent('run_update', { run });
 
@@ -1172,6 +1217,13 @@ async function startServer() {
       return res.status(500).json({ error: message });
     }
   });
+
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+  const port = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1198,7 +1250,13 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Switchboard server:', err);
-  process.exit(1);
-});
+const isMainModule =
+  typeof process.argv[1] === 'string' && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  loadPersistedRuns();
+  startServer().catch((err) => {
+    console.error('Failed to start Switchboard server:', err);
+    process.exit(1);
+  });
+}

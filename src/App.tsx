@@ -241,11 +241,26 @@ export default function App() {
     return subscribeToRunStream({
       onSnapshot: (runs, nextProviders) => {
         setProviders(nextProviders);
-        const nextMap: Record<string, TaskRunRecord> = {};
-        for (const run of runs) {
-          nextMap[run.taskId] = run;
-        }
-        setRunsByTaskId(nextMap);
+        setRunsByTaskId((prev) => {
+          const nextMap: Record<string, TaskRunRecord> = {};
+          for (const run of runs) {
+            const existing = prev[run.taskId];
+            const isUnchanged =
+              existing &&
+              existing.status === run.status &&
+              existing.startedAt === run.startedAt &&
+              existing.completedAt === run.completedAt;
+            nextMap[run.taskId] = isUnchanged
+              ? {
+                  ...run,
+                  ...(existing.prompt !== undefined ? { prompt: existing.prompt } : {}),
+                  ...(existing.output !== undefined ? { output: existing.output } : {}),
+                  ...(existing.logs !== undefined ? { logs: existing.logs } : {}),
+                }
+              : run;
+          }
+          return nextMap;
+        });
       },
       onRunUpdate: (run) => {
         setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }));
@@ -727,6 +742,21 @@ export default function App() {
               agents={agents}
               runsByTaskId={runsByTaskId}
               providers={providers}
+              onHydrateRun={(run) => {
+                setRunsByTaskId((prev) => {
+                  const current = prev[run.taskId];
+                  if (
+                    current &&
+                    current.startedAt === run.startedAt &&
+                    current.logs &&
+                    run.logs &&
+                    current.logs.length > run.logs.length
+                  ) {
+                    return prev;
+                  }
+                  return { ...prev, [run.taskId]: run };
+                });
+              }}
               onRunTask={handleRunTask}
               onCancelRun={handleCancelRun}
               onChainToAgent={handleChainToAgent}
