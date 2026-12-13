@@ -30,6 +30,21 @@ export interface PlanInput {
   value: string;
 }
 
+export interface OverrideHint {
+  prompt: string;
+  assignedAgentId: string;
+}
+
+export interface RationaleSignals {
+  matchedDomain: string | null;
+  matchedCapabilities: string[];
+  connectionBonus: number;
+  availability: RouterAgent['availability'];
+  scoreLead: number | null;
+  runnerUpName: string | null;
+  overrideBoost: number;
+}
+
 export interface AgentChoice {
   agentId: string;
   agentName: string;
@@ -38,8 +53,23 @@ export interface AgentChoice {
   authRequired: boolean;
   score: number;
   rationale: string;
+  rationaleSignals: RationaleSignals;
   mode: 'mcp' | 'launch' | 'unassigned' | 'capability_gap';
   launchUrl: string | null;
+}
+
+export interface AgentAlternative {
+  agentId: string;
+  agentName: string;
+  connectionType: AgentConnectionType;
+  endpointUrl: string;
+  authRequired: boolean;
+  mode: 'mcp' | 'launch' | 'unassigned';
+  launchUrl: string | null;
+  score: number;
+  fitSummary: string;
+  rationale: string;
+  rationaleSignals: RationaleSignals;
 }
 
 export interface PlannedSubtask {
@@ -53,8 +83,10 @@ export interface PlannedSubtask {
   approvalReason: ApprovalReason | null;
   isMonitor: boolean;
   cap: number | null;
+  recommendedAgentId: string;
+  recommendedAgentName: string;
   assignment: AgentChoice;
-  alternatives: Array<Pick<AgentChoice, 'agentName' | 'connectionType' | 'score'>>;
+  alternatives: AgentAlternative[];
   recommendations: PresetRecommendation[];
 }
 
@@ -197,7 +229,12 @@ export function rosterForRouting(
   });
 }
 
-export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskPriority = 'medium'): RoutePlan {
+export function buildPlan(
+  prompt: string,
+  agents: RouterAgent[],
+  priority: TaskPriority = 'medium',
+  overrideHints: OverrideHint[] = [],
+): RoutePlan {
   const cleaned = prompt.replace(/\s+/g, ' ').trim();
   const clauses = splitClauses(prompt);
   const cap = extractCap(cleaned);
@@ -212,8 +249,9 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
     const topic = extractTopic(clause.text);
     const item = kind === 'purchase' ? extractItem(clause.text) : '';
     const inputs = inputsFor(kind, { topic, item, location, deadline, cap, address, instruction: clause.text });
-    const scored = scoreAgents(kind, clause.text, agents);
+    const scored = scoreAgents(kind, clause.text, agents, overrideHints);
     const assignment = chooseAgent(kind, clause.text, scored);
+    const alternatives = buildAlternatives(scored, assignment.agentId, clause.text);
     const recommendations =
       assignment.mode === 'capability_gap'
         ? recommendPresetsForSubtask(kind, clause.text, agents)
@@ -229,20 +267,15 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
       approvalReason,
       isMonitor,
       cap: kind === 'purchase' ? cap : null,
+      recommendedAgentId: assignment.agentId,
+      recommendedAgentName: assignment.agentName,
       assignment,
-      alternatives: scored
-        .filter((entry) => entry.agent.availability !== 'offline' && entry.agent.id !== assignment.agentId)
-        .slice(0, 2)
-        .map((entry) => ({
-          agentName: entry.agent.name,
-          connectionType: entry.agent.connectionType,
-          score: entry.score,
-        })),
+      alternatives,
       recommendations,
     } satisfies PlannedSubtask;
   });
 
-  const subtasks = drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents)];
+  const subtasks = drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents, overrideHints)];
 
   const confirmReasons: string[] = [];
   const gapCount = subtasks.filter((subtask) => subtask.assignment.mode === 'capability_gap').length;
@@ -269,6 +302,49 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
     needsConfirm: confirmReasons.length > 0,
     confirmReasons,
     subtasks,
+  };
+}
+
+export function swapPlannedSubtaskAgent(
+  subtask: PlannedSubtask,
+  alternative: AgentAlternative,
+): PlannedSubtask {
+  if (alternative.agentId === subtask.assignment.agentId) return subtask;
+  const previousMode: AgentAlternative['mode'] =
+    subtask.assignment.mode === 'capability_gap' ? 'unassigned' : subtask.assignment.mode;
+  const previousAsAlt: AgentAlternative = {
+    agentId: subtask.assignment.agentId,
+    agentName: subtask.assignment.agentName,
+    connectionType: subtask.assignment.connectionType,
+    endpointUrl: subtask.assignment.endpointUrl,
+    authRequired: subtask.assignment.authRequired,
+    mode: previousMode,
+    launchUrl: subtask.assignment.launchUrl,
+    score: subtask.assignment.score,
+    fitSummary: summarizeSignals(subtask.assignment.rationaleSignals, previousMode),
+    rationale: subtask.assignment.rationale,
+    rationaleSignals: subtask.assignment.rationaleSignals,
+  };
+  const nextAlternatives = [
+    ...(subtask.assignment.agentId ? [previousAsAlt] : []),
+    ...subtask.alternatives.filter((entry) => entry.agentId !== alternative.agentId),
+  ].sort((a, b) => b.score - a.score || a.agentName.localeCompare(b.agentName));
+
+  return {
+    ...subtask,
+    assignment: {
+      agentId: alternative.agentId,
+      agentName: alternative.agentName,
+      connectionType: alternative.connectionType,
+      endpointUrl: alternative.endpointUrl,
+      authRequired: alternative.authRequired,
+      score: alternative.score,
+      rationale: alternative.rationale,
+      rationaleSignals: alternative.rationaleSignals,
+      mode: alternative.mode,
+      launchUrl: alternative.launchUrl,
+    },
+    alternatives: nextAlternatives,
   };
 }
 
@@ -755,10 +831,31 @@ function successFor(kind: SubtaskKind, isMonitor: boolean): string {
   return 'The result of this subtask is visible on this card.';
 }
 
+const DOMAIN_LABELS: Record<Domain, string> = {
+  jobs: 'Jobs',
+  news: 'News',
+  purchase: 'Purchase',
+  errand: 'Errand',
+  writing: 'Writing',
+  research: 'Research',
+  general: 'General',
+};
+
+const MAX_OVERRIDE_BOOST = 15;
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'about', 'from', 'that', 'this', 'into', 'your', 'please',
+  'find', 'get', 'make', 'help', 'want', 'need', 'some', 'more', 'then', 'have', 'will',
+]);
+
 interface ScoredAgent {
   agent: RouterAgent;
   score: number;
   domainHit: boolean;
+  matchedDomain: string | null;
+  matchedCapabilities: string[];
+  connectionBonus: number;
+  overrideBoost: number;
   loadRatio: number;
   activeTaskCount: number;
 }
@@ -769,27 +866,130 @@ const AVAILABILITY_RANK: Record<RouterAgent['availability'], number> = {
   offline: 2,
 };
 
-function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent[]): ScoredAgent[] {
+function tokenizePrompt(text: string): Set<string> {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  const tokens = new Set<string>();
+  for (const word of words) {
+    if (!STOP_WORDS.has(word)) tokens.add(word);
+  }
+  return tokens;
+}
+
+function hasTokenOverlap(a: string, b: string): boolean {
+  const tokensA = tokenizePrompt(a);
+  if (tokensA.size === 0) return false;
+  const tokensB = tokenizePrompt(b);
+  for (const token of tokensA) {
+    if (tokensB.has(token)) return true;
+  }
+  return false;
+}
+
+function computeOverrideBoost(
+  agent: RouterAgent,
+  kind: SubtaskKind,
+  instruction: string,
+  domainHit: boolean,
+  overrideHints: OverrideHint[],
+): number {
+  if (!domainHit || agent.availability === 'offline' || overrideHints.length === 0) {
+    return 0;
+  }
+  let rawBoost = 0;
+  for (const hint of overrideHints) {
+    if (hint.assignedAgentId !== agent.id) continue;
+    const sameKind = detectKind(hint.prompt) === kind;
+    const sharedTokens = hasTokenOverlap(hint.prompt, instruction);
+    if (sameKind && sharedTokens) {
+      rawBoost += 10;
+    } else if (sameKind) {
+      rawBoost += 8;
+    } else if (sharedTokens) {
+      rawBoost += 5;
+    }
+    if (rawBoost >= MAX_OVERRIDE_BOOST) break;
+  }
+  return Math.min(MAX_OVERRIDE_BOOST, rawBoost);
+}
+
+function selectMatchedCapabilities(
+  agent: RouterAgent,
+  kind: SubtaskKind,
+  instruction: string,
+  domainHit: boolean,
+): string[] {
+  const caps = agent.capabilities.filter((cap) => cap.trim().length > 0);
+  if (caps.length === 0) return [];
+  const instructionTokens = tokenizePrompt(`${instruction} ${KIND_DOMAIN[kind]}`);
+  const directlyMatched = caps.filter((cap) => {
+    const capTokens = tokenizePrompt(cap);
+    for (const token of capTokens) {
+      if (instructionTokens.has(token)) return true;
+    }
+    return false;
+  });
+  if (directlyMatched.length > 0) return directlyMatched.slice(0, 3);
+  if (domainHit) return caps.slice(0, 2);
+  return caps.slice(0, 1);
+}
+
+function scoreAgents(
+  kind: SubtaskKind,
+  instruction: string,
+  agents: RouterAgent[],
+  overrideHints: OverrideHint[] = [],
+): ScoredAgent[] {
   const domain = KIND_DOMAIN[kind];
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
   return agents
     .map((agent) => {
-      const domainHit = agent.domains.includes(domain) || (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
+      const exactDomain = agent.domains.includes(domain);
+      const generalResearchFallback = kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research'));
+      const domainHit = exactDomain || generalResearchFallback;
+      const matchedDomain = exactDomain
+        ? DOMAIN_LABELS[domain]
+        : generalResearchFallback
+          ? DOMAIN_LABELS[agent.domains.includes('research') ? 'research' : 'general']
+          : null;
       const activeTaskCount = Math.max(0, agent.activeTaskCount ?? 0);
       const capacity = Math.max(1, agent.maxConcurrentTasks ?? 1);
       const loadRatio = activeTaskCount / capacity;
 
       let score = domainHit ? 60 : 0;
-      if (domainHit && agent.connectionType === 'mcp') score += 30;
-      if (domainHit && toolKind && agent.connectionType !== 'mcp') score -= 35;
-      if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch') score += 15;
+      let connectionBonus = 0;
+      if (domainHit && agent.connectionType === 'mcp') {
+        connectionBonus = 30;
+        score += 30;
+      } else if (domainHit && toolKind && agent.connectionType !== 'mcp') {
+        connectionBonus = -35;
+        score -= 35;
+      } else if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch') {
+        connectionBonus = 15;
+        score += 15;
+      }
       score += agent.preference[kind] ?? 0;
       if (agent.availability === 'offline') score -= 10;
       if (agent.availability === 'busy') score -= 12;
       if (loadRatio > 0) score -= Math.round(loadRatio * 10);
       if (activeTaskCount >= capacity) score -= 15;
       if (instruction && agent.description.toLowerCase().includes(kind === 'purchase' ? 'order' : kind)) score += 2;
-      return { agent, score, domainHit, loadRatio, activeTaskCount };
+
+      const overrideBoost = computeOverrideBoost(agent, kind, instruction, domainHit, overrideHints);
+      score += overrideBoost;
+
+      const matchedCapabilities = selectMatchedCapabilities(agent, kind, instruction, domainHit);
+
+      return {
+        agent,
+        score,
+        domainHit,
+        matchedDomain,
+        matchedCapabilities,
+        connectionBonus,
+        overrideBoost,
+        loadRatio,
+        activeTaskCount,
+      };
     })
     .sort((a, b) =>
       b.score - a.score
@@ -816,17 +1016,20 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
   const bestLaunch = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl);
   const bestOnline = onlineScored[0];
 
+  const runnerUpFor = (selected: ScoredAgent): ScoredAgent | null =>
+    onlineScored.find((entry) => entry.agent.id !== selected.agent.id) ?? null;
+
   if (toolKind && bestMcp) {
-    return toChoice(bestMcp, 'mcp', instruction);
+    return toChoice(bestMcp, 'mcp', instruction, runnerUpFor(bestMcp));
   }
   if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'web_launch' && bestOnline.agent.endpointUrl) {
-    return toChoice(bestOnline, 'launch', instruction);
+    return toChoice(bestOnline, 'launch', instruction, runnerUpFor(bestOnline));
   }
   if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'mcp') {
-    return toChoice(bestOnline, 'mcp', instruction);
+    return toChoice(bestOnline, 'mcp', instruction, runnerUpFor(bestOnline));
   }
   if (!toolKind && bestLaunch) {
-    return toChoice(bestLaunch, 'launch', instruction);
+    return toChoice(bestLaunch, 'launch', instruction, runnerUpFor(bestLaunch));
   }
   if (toolKind && bestLaunch) {
     return {
@@ -837,11 +1040,21 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
       authRequired: false,
       score: bestLaunch.score,
       rationale: `No MCP executor can run this. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.`,
+      rationaleSignals: buildSignals(bestLaunch, runnerUpFor(bestLaunch)),
       mode: 'unassigned',
       launchUrl: buildLaunchUrl(bestLaunch.agent.endpointUrl, instruction),
     };
   }
 
+  const gapSignals: RationaleSignals = {
+    matchedDomain: null,
+    matchedCapabilities: [],
+    connectionBonus: 0,
+    availability: 'offline',
+    scoreLead: null,
+    runnerUpName: null,
+    overrideBoost: 0,
+  };
   return {
     agentId: '',
     agentName: 'No connected agent',
@@ -852,16 +1065,130 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
     rationale: toolKind
       ? `No connected MCP executor covers ${KIND_LABELS[kind]}.`
       : `No connected agent covers ${KIND_LABELS[kind]}.`,
+    rationaleSignals: gapSignals,
     mode: 'capability_gap',
     launchUrl: null,
   };
 }
 
-function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: string): AgentChoice {
+function buildSignals(entry: ScoredAgent, runnerUp: ScoredAgent | null): RationaleSignals {
+  return {
+    matchedDomain: entry.matchedDomain,
+    matchedCapabilities: entry.matchedCapabilities,
+    connectionBonus: entry.connectionBonus,
+    availability: entry.agent.availability,
+    scoreLead: runnerUp ? entry.score - runnerUp.score : null,
+    runnerUpName: runnerUp ? runnerUp.agent.name : null,
+    overrideBoost: entry.overrideBoost,
+  };
+}
+
+function buildRationale(entry: ScoredAgent, mode: 'mcp' | 'launch' | 'unassigned', signals: RationaleSignals): string {
+  const parts: string[] = [];
+
+  if (signals.matchedDomain) {
+    if (signals.matchedCapabilities.length > 0) {
+      parts.push(`Matched ${signals.matchedDomain} domain (${signals.matchedCapabilities.join(', ')})`);
+    } else {
+      parts.push(`Matched ${signals.matchedDomain} domain`);
+    }
+  } else if (signals.matchedCapabilities.length > 0) {
+    parts.push(`Fallback candidate (${signals.matchedCapabilities.join(', ')})`);
+  } else {
+    parts.push('General fallback candidate');
+  }
+
+  if (mode === 'mcp') {
+    parts.push(
+      signals.connectionBonus > 0
+        ? `direct MCP execution (+${signals.connectionBonus})`
+        : 'direct MCP execution',
+    );
+  } else if (mode === 'launch') {
+    parts.push(
+      signals.connectionBonus > 0
+        ? `launch link opening ${entry.agent.name} (+${signals.connectionBonus})`
+        : `launch link opening ${entry.agent.name}`,
+    );
+  } else {
+    parts.push('no executable endpoint');
+  }
+
+  parts.push(`status ${signals.availability}`);
+
+  if (signals.overrideBoost > 0) {
+    parts.push(`boosted +${signals.overrideBoost} from prior user override`);
+  }
+
+  if (signals.runnerUpName && signals.scoreLead != null) {
+    if (signals.scoreLead > 0) {
+      parts.push(`+${signals.scoreLead} over ${signals.runnerUpName}`);
+    } else if (signals.scoreLead === 0) {
+      parts.push(`tied with ${signals.runnerUpName}`);
+    }
+  }
+
+  return `${parts.join(' · ')}.`;
+}
+
+function summarizeSignals(signals: RationaleSignals, mode: 'mcp' | 'launch' | 'unassigned'): string {
+  const bits: string[] = [];
+  if (signals.matchedDomain) bits.push(`${signals.matchedDomain} fit`);
+  else bits.push('Fallback');
+  if (signals.matchedCapabilities.length > 0) bits.push(signals.matchedCapabilities.slice(0, 2).join(', '));
+  bits.push(mode === 'mcp' ? 'MCP' : mode === 'launch' ? 'Launch' : 'Unassigned');
+  if (signals.overrideBoost > 0) bits.push(`+${signals.overrideBoost} override`);
+  bits.push(signals.availability);
+  return bits.join(' · ');
+}
+
+function modeForAlternative(agent: RouterAgent): 'mcp' | 'launch' | 'unassigned' {
+  if (agent.connectionType === 'mcp' && agent.endpointUrl) return 'mcp';
+  if (agent.connectionType === 'web_launch' && agent.endpointUrl) return 'launch';
+  return 'unassigned';
+}
+
+function buildAlternatives(
+  scored: ScoredAgent[],
+  selectedAgentId: string,
+  instruction: string,
+): AgentAlternative[] {
+  const onlineScored = scored.filter((entry) => entry.agent.availability !== 'offline');
+  return onlineScored
+    .filter((entry) => entry.agent.id !== selectedAgentId)
+    .slice(0, 3)
+    .map((entry) => {
+      const mode = modeForAlternative(entry.agent);
+      const runnerUp = onlineScored.find((other) => other.agent.id !== entry.agent.id) ?? null;
+      const signals = buildSignals(entry, runnerUp);
+      const launchUrl = entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl
+        ? buildLaunchUrl(entry.agent.endpointUrl, instruction)
+        : null;
+      return {
+        agentId: entry.agent.id,
+        agentName: entry.agent.name,
+        connectionType: entry.agent.connectionType,
+        endpointUrl: entry.agent.endpointUrl,
+        authRequired: entry.agent.authRequired,
+        mode,
+        launchUrl,
+        score: entry.score,
+        fitSummary: summarizeSignals(signals, mode),
+        rationale: buildRationale(entry, mode, signals),
+        rationaleSignals: signals,
+      };
+    });
+}
+
+function toChoice(
+  entry: ScoredAgent,
+  mode: 'mcp' | 'launch',
+  instruction: string,
+  runnerUp: ScoredAgent | null,
+): AgentChoice {
   const launchUrl = entry.agent.connectionType === 'web_launch' ? buildLaunchUrl(entry.agent.endpointUrl, instruction) : null;
-  const rationale = mode === 'mcp'
-    ? `${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.`
-    : `${entry.agent.name} is a launch link, clearly labeled as opening ${entry.agent.name}. The result does not return to Switchboard, and this is not marked running.`;
+  const signals = buildSignals(entry, runnerUp);
+  const rationale = buildRationale(entry, mode, signals);
   return {
     agentId: entry.agent.id,
     agentName: entry.agent.name,
@@ -870,14 +1197,15 @@ function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: strin
     authRequired: entry.agent.authRequired,
     score: entry.score,
     rationale,
+    rationaleSignals: signals,
     mode,
     launchUrl,
   };
 }
 
-function fallbackSubtask(prompt: string, agents: RouterAgent[]): PlannedSubtask {
+function fallbackSubtask(prompt: string, agents: RouterAgent[], overrideHints: OverrideHint[] = []): PlannedSubtask {
   const kind = detectKind(prompt);
-  const scored = scoreAgents(kind, prompt, agents);
+  const scored = scoreAgents(kind, prompt, agents, overrideHints);
   const assignment = chooseAgent(kind, prompt, scored);
   return {
     title: toTitle(prompt || 'New request'),
@@ -890,8 +1218,10 @@ function fallbackSubtask(prompt: string, agents: RouterAgent[]): PlannedSubtask 
     approvalReason: approvalFor(kind, prompt),
     isMonitor: false,
     cap: null,
+    recommendedAgentId: assignment.agentId,
+    recommendedAgentName: assignment.agentName,
     assignment,
-    alternatives: [],
+    alternatives: buildAlternatives(scored, assignment.agentId, prompt),
     recommendations:
       assignment.mode === 'capability_gap'
         ? recommendPresetsForSubtask(kind, prompt, agents)

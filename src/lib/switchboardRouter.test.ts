@@ -9,6 +9,7 @@ import { isNonPublicIp, parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import { ONE_CLICK_CONNECTORS, recommendPresetsForSubtask } from './agentConnectors';
 import {
   applyMonitorItems,
+  applySubtaskReassignment,
   attemptSpendApproval,
   createBatch,
   filterPlanToCoveredSubtasks,
@@ -28,6 +29,7 @@ import {
   pickTool,
   rosterForRouting,
   sanitizeHttpsUrl,
+  swapPlannedSubtaskAgent,
 } from './switchboardRouter';
 
 const EXAMPLE = 'Find me a new job, monitor news about X, and order Y on Amazon';
@@ -292,6 +294,136 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('buildPlan emits structured fit rationale without static boilerplate and populates executable alternatives', () => {
+  const plan = buildPlan(EXAMPLE, catalogAgents(), 'high');
+  for (const subtask of plan.subtasks) {
+    assert.doesNotMatch(subtask.assignment.rationale, /so Switchboard can run it here and show the result/i);
+    assert.doesNotMatch(subtask.assignment.rationale, /clearly labeled as opening/i);
+    assert.ok(subtask.assignment.rationaleSignals.matchedDomain, subtask.title);
+    assert.ok(subtask.assignment.rationaleSignals.matchedCapabilities.length > 0, subtask.title);
+    assert.match(subtask.assignment.rationale, /Matched .+ domain/i);
+    assert.match(subtask.assignment.rationale, /status available/i);
+    assert.equal(subtask.recommendedAgentId, subtask.assignment.agentId);
+    assert.equal(subtask.recommendedAgentName, subtask.assignment.agentName);
+    assert.ok(subtask.alternatives.length > 0, subtask.title);
+    for (const alt of subtask.alternatives) {
+      assert.notEqual(alt.agentId, subtask.assignment.agentId);
+      assert.ok(alt.agentId.length > 0);
+      assert.ok(alt.agentName.length > 0);
+      assert.ok(alt.fitSummary.length > 0);
+      assert.ok(alt.rationale.length > 0);
+    }
+  }
+  // Purchase subtask should include Zinc as an executable MCP alternative.
+  const purchaseAlt = plan.subtasks[2].alternatives.find((alt) => alt.agentName === 'Zinc');
+  assert.ok(purchaseAlt);
+  assert.equal(purchaseAlt.mode, 'mcp');
+  assert.equal(purchaseAlt.endpointUrl, 'https://mcp.zinc.com/mcp');
+});
+
+test('createBatch preserves alternatives, recommendedAgent, and rationaleSignals, and reassignment preserves approval gates and firestoreTaskId', () => {
+  const plan = buildPlan('Order coffee on Amazon under $25', catalogAgents());
+  const batch = createBatch(plan);
+  const subtask = batch.subtasks[0];
+  assert.equal(subtask.recommendedAgentName, 'Fo');
+  assert.equal(subtask.agentName, 'Fo');
+  assert.ok(subtask.rationaleSignals);
+  assert.equal(subtask.rationaleSignals.matchedDomain, 'Purchase');
+  assert.ok((subtask.alternatives?.length ?? 0) > 0);
+
+  const zinc = subtask.alternatives?.find((alt) => alt.agentName === 'Zinc');
+  assert.ok(zinc);
+
+  const inProgress = {
+    ...subtask,
+    firestoreTaskId: 'fs-task-123',
+    status: 'running' as const,
+    resultText: 'stale output',
+    resultLinks: ['https://example.com/stale'],
+    tools: [{ name: 'old_tool', description: 'Old' }],
+  };
+  const reassigned = applySubtaskReassignment(inProgress, zinc);
+  assert.equal(reassigned.agentId, zinc.agentId);
+  assert.equal(reassigned.agentName, 'Zinc');
+  assert.equal(reassigned.recommendedAgentId, subtask.recommendedAgentId);
+  assert.equal(reassigned.recommendedAgentName, 'Fo');
+  assert.equal(reassigned.firestoreTaskId, 'fs-task-123');
+  assert.equal(reassigned.requiresApproval, true);
+  assert.equal(reassigned.approvalReason, 'spend');
+  assert.equal(reassigned.approved, false);
+  assert.equal(reassigned.status, 'queued');
+  assert.equal(reassigned.resultText, '');
+  assert.deepEqual(reassigned.resultLinks, []);
+  assert.deepEqual(reassigned.tools, []);
+  assert.ok(reassigned.alternatives?.some((alt) => alt.agentName === 'Fo'));
+
+  const resettled = settleSubtask(reassigned, [reassigned], false);
+  assert.equal(resettled.status, 'waiting_approval');
+});
+
+test('swapPlannedSubtaskAgent preserves recommendedAgentId and requiresApproval before start', () => {
+  const plan = buildPlan('Order coffee on Amazon', catalogAgents());
+  const planned = plan.subtasks[0];
+  const zinc = planned.alternatives.find((alt) => alt.agentName === 'Zinc');
+  assert.ok(zinc);
+  const swapped = swapPlannedSubtaskAgent(planned, zinc);
+  assert.equal(swapped.assignment.agentName, 'Zinc');
+  assert.equal(swapped.recommendedAgentName, 'Fo');
+  assert.equal(swapped.requiresApproval, true);
+  assert.equal(swapped.approvalReason, 'spend');
+  assert.ok(swapped.alternatives.some((alt) => alt.agentName === 'Fo'));
+});
+
+test('overrideHints applies a bounded +15 domain-scoped boost and never overrides offline or cross-domain agents', () => {
+  const agents = [
+    ...catalogAgents(),
+    {
+      id: 'custom-jobs-mcp',
+      name: 'RemoteOK MCP',
+      description: 'Searches remote job listings via MCP.',
+      capabilities: ['Job Search', 'Remote Roles'],
+      connectionType: 'mcp' as const,
+      endpointUrl: 'https://remoteok.example/mcp',
+      availability: 'available' as const,
+      domains: ['jobs' as const],
+      authRequired: false,
+      preference: { jobs: 10 },
+      matchNames: ['remoteok mcp'],
+    },
+  ];
+
+  // Without overrideHints, Himalayas (pref 20) beats RemoteOK MCP (pref 10).
+  const baseline = buildPlan('Find remote product design jobs', agents);
+  assert.equal(baseline.subtasks[0].assignment.agentName, 'Himalayas');
+
+  // With repeated matching overrideHints, RemoteOK MCP receives a capped +15 boost and wins.
+  const hints = [
+    { prompt: 'Find remote design jobs', assignedAgentId: 'custom-jobs-mcp' },
+    { prompt: 'Find remote product roles', assignedAgentId: 'custom-jobs-mcp' },
+    { prompt: 'Find remote engineering jobs', assignedAgentId: 'custom-jobs-mcp' },
+  ];
+  const boosted = buildPlan('Find remote product design jobs', agents, 'medium', hints);
+  assert.equal(boosted.subtasks[0].assignment.agentName, 'RemoteOK MCP');
+  assert.equal(boosted.subtasks[0].assignment.rationaleSignals.overrideBoost, 15);
+  assert.match(boosted.subtasks[0].assignment.rationale, /boosted \+15 from prior user override/i);
+
+  // Offline agent must never receive an override boost.
+  const offlineAgents = agents.map((agent) =>
+    agent.id === 'custom-jobs-mcp' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const withOffline = buildPlan('Find remote product design jobs', offlineAgents, 'medium', hints);
+  assert.equal(withOffline.subtasks[0].assignment.agentName, 'Himalayas');
+  const offlineAlt = withOffline.subtasks[0].alternatives.find((alt) => alt.agentId === 'custom-jobs-mcp');
+  assert.equal(offlineAlt?.rationaleSignals.overrideBoost ?? 0, 0);
+
+  // Cross-domain override hint must not boost an agent outside the subtask domain.
+  const crossDomain = buildPlan('Monitor news about AI', agents, 'medium', [
+    { prompt: 'Monitor news about AI', assignedAgentId: 'custom-jobs-mcp' },
+  ]);
+  assert.equal(crossDomain.subtasks[0].assignment.agentName, 'RSS News');
+  assert.equal(crossDomain.subtasks[0].assignment.rationaleSignals.overrideBoost, 0);
 });
 
 test('routes all built-in example prompts without false approvals or bogus splits', () => {

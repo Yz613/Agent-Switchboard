@@ -280,6 +280,37 @@ export async function deleteTask(uid: string, taskId: string): Promise<void> {
   writeWorkspace(uid, ws);
 }
 
+export async function recordRoutingLog(params: {
+  uid: string;
+  prompt: string;
+  priority: TaskPriority;
+  recommendedAgentId: string;
+  recommendedAgentName: string;
+  assignedAgentId: string;
+  assignedAgentName: string;
+  matchScore: number;
+  rationale: string;
+}): Promise<string> {
+  const ws = readWorkspace(params.uid);
+  const logId = newId('log');
+  const safeScore = Math.max(0, Math.min(100, Math.round(params.matchScore)));
+  ws.logs.unshift({
+    id: logId,
+    ownerId: params.uid,
+    prompt: params.prompt.trim().slice(0, 1000) || 'Untitled task',
+    priority: params.priority,
+    recommendedAgentId: params.recommendedAgentId,
+    recommendedAgentName: params.recommendedAgentName.trim().slice(0, 60),
+    assignedAgentId: params.assignedAgentId,
+    assignedAgentName: params.assignedAgentName.trim().slice(0, 60),
+    matchScore: safeScore,
+    rationale: params.rationale.trim().slice(0, 500),
+    wasOverridden: params.recommendedAgentId !== params.assignedAgentId,
+  });
+  writeWorkspace(params.uid, ws);
+  return logId;
+}
+
 export async function deleteRoutingLog(uid: string, logId: string): Promise<void> {
   const ws = readWorkspace(uid);
   ws.logs = ws.logs.filter((l) => l.id !== logId);

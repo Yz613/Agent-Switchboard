@@ -4,11 +4,20 @@ import type { ConnectorPreset } from '../lib/agentConnectors';
 import { filterPlanToCoveredSubtasks } from '../lib/promptRuns';
 import { InlineFeedback } from './InlineFeedback';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
-import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
+import {
+  buildPlan,
+  rosterForRouting,
+  swapPlannedSubtaskAgent,
+  type AgentAlternative,
+  type OverrideHint,
+  type RoutePlan,
+} from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
+import { AgentSwitcherStrip, FitSignalChips, formatAgentMetaLine } from './RoutingSignalsStrip';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
+  overrideHints?: OverrideHint[];
   activeTaskCountByAgent?: Record<string, number>;
   draftPrompt: string;
   draftPriority: TaskPriority;
@@ -22,6 +31,7 @@ interface TaskCommandBarProps {
 
 export function TaskCommandBar({
   agents,
+  overrideHints = [],
   activeTaskCountByAgent,
   draftPrompt,
   draftPriority,
@@ -33,6 +43,8 @@ export function TaskCommandBar({
   onOpenConnections,
 }: TaskCommandBarProps) {
   const [pendingReview, setPendingReview] = useState<{ prompt: string; priority: TaskPriority } | null>(null);
+  const [swappedAgents, setSwappedAgents] = useState<Record<number, string>>({});
+  const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const roster = useMemo(
     () => rosterForRouting(agents.map((agent) => ({
@@ -49,10 +61,24 @@ export function TaskCommandBar({
     [agents, activeTaskCountByAgent],
   );
 
-  const plan = useMemo(
-    () => (pendingReview ? buildPlan(pendingReview.prompt, roster, pendingReview.priority) : null),
-    [pendingReview, roster],
+  const basePlan = useMemo(
+    () => (pendingReview ? buildPlan(pendingReview.prompt, roster, pendingReview.priority, overrideHints) : null),
+    [pendingReview, roster, overrideHints],
   );
+
+  const plan = useMemo(() => {
+    if (!basePlan) return null;
+    if (Object.keys(swappedAgents).length === 0) return basePlan;
+    return {
+      ...basePlan,
+      subtasks: basePlan.subtasks.map((subtask, index) => {
+        const chosenId = swappedAgents[index];
+        if (!chosenId || chosenId === subtask.assignment.agentId) return subtask;
+        const alt = subtask.alternatives.find((entry) => entry.agentId === chosenId);
+        return alt ? swapPlannedSubtaskAgent(subtask, alt) : subtask;
+      }),
+    };
+  }, [basePlan, swappedAgents]);
 
   const coveredCount = useMemo(
     () => (plan ? plan.subtasks.filter((subtask) => subtask.assignment.mode !== 'capability_gap').length : 0),
@@ -69,23 +95,34 @@ export function TaskCommandBar({
     if (!trimmed) {
       setErrorMessage('Describe what you want done. Switchboard will split it from there.');
       setPendingReview(null);
+      setSwappedAgents({});
       return;
     }
-    const next = buildPlan(trimmed, roster, priority);
+    const next = buildPlan(trimmed, roster, priority, overrideHints);
     setErrorMessage(null);
-    if (next.needsConfirm) {
+    if (next.needsConfirm || reviewBeforeRun) {
+      setSwappedAgents({});
       setPendingReview({ prompt: trimmed, priority });
       return;
     }
     setPendingReview(null);
+    setSwappedAgents({});
     onDraftPromptChange('');
     onStart(next);
+  };
+
+  const handleSwapPlannedAgent = (subtaskIndex: number, alternative: AgentAlternative) => {
+    setSwappedAgents((current) => ({
+      ...current,
+      [subtaskIndex]: alternative.agentId,
+    }));
   };
 
   const handlePrimaryAction = () => {
     if (!plan || coveredCount === 0) return;
     const planToRun = gapCount > 0 ? filterPlanToCoveredSubtasks(plan) : plan;
     setPendingReview(null);
+    setSwappedAgents({});
     onDraftPromptChange('');
     onStart(planToRun);
   };
@@ -146,25 +183,51 @@ export function TaskCommandBar({
         </div>
       </form>
 
-      {!plan && (
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1.5">
-          <span className="text-xs text-slate-400">Try:</span>
-          {EXAMPLE_ROUTING_PROMPTS.map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              onClick={() => {
-                onDraftPromptChange(item.prompt);
-                onDraftPriorityChange(item.priority);
-                routePrompt(item.prompt, item.priority);
-              }}
-              className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-950 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {item.label}
-            </button>
-          ))}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={reviewBeforeRun}
+            aria-label="Review before run"
+            onClick={() => setReviewBeforeRun((prev) => !prev)}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+              reviewBeforeRun
+                ? 'bg-slate-900 border-slate-900'
+                : 'bg-slate-100 border-slate-300'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                reviewBeforeRun
+                  ? 'translate-x-4.5 bg-white'
+                  : 'translate-x-0.5 bg-slate-500'
+              }`}
+            />
+          </button>
+          <span className="text-xs font-medium text-slate-600">Review before run</span>
         </div>
-      )}
+
+        {!plan && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+            <span className="text-xs text-slate-400">Try:</span>
+            {EXAMPLE_ROUTING_PROMPTS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => {
+                  onDraftPromptChange(item.prompt);
+                  onDraftPriorityChange(item.priority);
+                  routePrompt(item.prompt, item.priority);
+                }}
+                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-950 bg-slate-100 hover:bg-slate-200/80 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
       <InlineFeedback
         variant="error"
@@ -180,8 +243,9 @@ export function TaskCommandBar({
               <h2 className="text-base font-bold text-slate-950">Confirm this split</h2>
               {gapCount === 0 && (
                 <p className="mt-1 text-sm text-slate-600">
-                  All {plan.subtasks.length} {plan.subtasks.length === 1 ? 'subtask is' : 'subtasks are'} covered.
-                  Orders and messages still pause again before anything is sent.
+                  {plan.confirmReasons.length > 0
+                    ? `All ${plan.subtasks.length} ${plan.subtasks.length === 1 ? 'subtask is' : 'subtasks are'} covered. Orders and messages still pause again before anything is sent.`
+                    : 'Review before run is enabled. Inspect fit signals or swap agents before starting.'}
                 </p>
               )}
             </div>
@@ -191,7 +255,10 @@ export function TaskCommandBar({
               </span>
               <button
                 type="button"
-                onClick={() => setPendingReview(null)}
+                onClick={() => {
+                  setPendingReview(null);
+                  setSwappedAgents({});
+                }}
                 aria-label="Dismiss split"
                 className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
               >
@@ -226,6 +293,10 @@ export function TaskCommandBar({
           <ol className="mt-4 space-y-3">
             {plan.subtasks.map((subtask, index) => {
               const isGap = subtask.assignment.mode === 'capability_gap';
+              const overriddenFrom =
+                subtask.recommendedAgentId && subtask.recommendedAgentId !== subtask.assignment.agentId
+                  ? subtask.recommendedAgentName
+                  : null;
               return (
                 <li key={`${subtask.title}-${index}`} className="border border-slate-200 rounded-xl p-4 bg-white">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -238,7 +309,35 @@ export function TaskCommandBar({
                     <ConnectionBadge mode={subtask.assignment.mode} name={subtask.assignment.agentName} />
                   </div>
 
-                  <p className="mt-1 sm:ml-7 text-xs text-slate-600">{subtask.assignment.rationale}</p>
+                  {!isGap && (
+                    <div className="mt-1 sm:ml-7">
+                      <p className="text-xs text-slate-600 tabular-nums">
+                        {formatAgentMetaLine({
+                          agentName: subtask.assignment.agentName,
+                          mode: subtask.assignment.mode,
+                          score: subtask.assignment.score,
+                          signals: subtask.assignment.rationaleSignals,
+                        })}
+                      </p>
+                      <FitSignalChips
+                        signals={subtask.assignment.rationaleSignals}
+                        overriddenFrom={overriddenFrom}
+                      />
+                    </div>
+                  )}
+
+                  <p className="mt-2 sm:ml-7 text-xs text-slate-600">{subtask.assignment.rationale}</p>
+
+                  {!isGap && (
+                    <div className="sm:ml-7">
+                      <AgentSwitcherStrip
+                        currentAgentName={subtask.assignment.agentName}
+                        currentScore={subtask.assignment.score}
+                        alternatives={subtask.alternatives}
+                        onSelect={(alternative) => handleSwapPlannedAgent(index, alternative)}
+                      />
+                    </div>
+                  )}
 
                   {isGap && subtask.recommendations.length > 0 && (
                     <div className="mt-3 sm:ml-7 bg-slate-50/80 border border-slate-200 rounded-xl p-3">
@@ -293,7 +392,7 @@ export function TaskCommandBar({
                   )}
 
                   {!isGap && (
-                    <div className="mt-2 sm:ml-7 space-y-1.5">
+                    <div className="mt-2.5 sm:ml-7 space-y-1.5">
                       <p className="text-xs text-slate-500">Done when: {subtask.successCondition}</p>
                       <dl className="grid gap-0.5">
                         {subtask.inputs.map((input) => (

@@ -3,11 +3,13 @@ import {
   decideSpendApproval,
   diffFeed,
   sanitizeHttpsUrl,
+  type AgentAlternative,
   type AgentChoice,
   type ApprovalReason,
   type FeedItem,
   type PlanInput,
   type PlannedSubtask,
+  type RationaleSignals,
   type RoutePlan,
   type SubtaskKind,
 } from './switchboardRouter';
@@ -46,6 +48,8 @@ export interface LiveSubtask {
   approvalReason: ApprovalReason | null;
   approved: boolean;
   isMonitor: boolean;
+  recommendedAgentId?: string;
+  recommendedAgentName?: string;
   agentId: string;
   agentName: string;
   connectionType: AgentChoice['connectionType'];
@@ -54,6 +58,8 @@ export interface LiveSubtask {
   mode: AgentChoice['mode'];
   score: number;
   rationale: string;
+  rationaleSignals?: RationaleSignals;
+  alternatives?: AgentAlternative[];
   launchUrl: string | null;
   status: LiveStatus;
   blockKind: BlockKind;
@@ -376,6 +382,90 @@ export function statusLabel(subtask: LiveSubtask): string {
   return 'Queued';
 }
 
+export function applySubtaskReassignment(
+  subtask: LiveSubtask,
+  alternative: AgentAlternative,
+): LiveSubtask {
+  if (alternative.agentId === subtask.agentId) return subtask;
+
+  const currentSignals: RationaleSignals = subtask.rationaleSignals ?? {
+    matchedDomain: null,
+    matchedCapabilities: [],
+    connectionBonus: 0,
+    availability: 'available',
+    scoreLead: null,
+    runnerUpName: null,
+    overrideBoost: 0,
+  };
+
+  const previousMode: AgentAlternative['mode'] =
+    subtask.mode === 'capability_gap' ? 'unassigned' : subtask.mode;
+
+  const previousAsAlt: AgentAlternative = {
+    agentId: subtask.agentId,
+    agentName: subtask.agentName,
+    connectionType: subtask.connectionType,
+    endpointUrl: subtask.endpointUrl,
+    authRequired: subtask.authRequired,
+    mode: previousMode,
+    launchUrl: subtask.launchUrl,
+    score: subtask.score,
+    fitSummary: buildSummaryFromSignals(currentSignals, previousMode),
+    rationale: subtask.rationale,
+    rationaleSignals: currentSignals,
+  };
+
+  const existingAlternatives = Array.isArray(subtask.alternatives) ? subtask.alternatives : [];
+  const nextAlternatives = [
+    ...(subtask.agentId ? [previousAsAlt] : []),
+    ...existingAlternatives.filter((entry) => entry.agentId !== alternative.agentId),
+  ].sort((a, b) => b.score - a.score || a.agentName.localeCompare(b.agentName));
+
+  return {
+    ...subtask,
+    recommendedAgentId: subtask.recommendedAgentId || subtask.agentId,
+    recommendedAgentName: subtask.recommendedAgentName || subtask.agentName,
+    agentId: alternative.agentId,
+    agentName: alternative.agentName,
+    connectionType: alternative.connectionType,
+    endpointUrl: alternative.endpointUrl,
+    authRequired: alternative.authRequired,
+    mode: alternative.mode,
+    score: alternative.score,
+    rationale: alternative.rationale,
+    rationaleSignals: alternative.rationaleSignals,
+    alternatives: nextAlternatives,
+    launchUrl: alternative.launchUrl,
+    approved: subtask.requiresApproval ? false : subtask.approved,
+    status: 'queued',
+    blockKind: null,
+    blockedReason: null,
+    unblockAction: null,
+    lastStep: `Switched to ${alternative.agentName}.`,
+    startedAt: null,
+    resultText: '',
+    resultLinks: [],
+    tools: [],
+    monitor: subtask.monitor
+      ? { ...subtask.monitor, lastCheckAt: null, newCount: 0, seenIds: [], latestItems: [] }
+      : null,
+  };
+}
+
+function buildSummaryFromSignals(
+  signals: RationaleSignals,
+  mode: AgentChoice['mode'],
+): string {
+  const bits: string[] = [];
+  if (signals.matchedDomain) bits.push(`${signals.matchedDomain} fit`);
+  else bits.push('Fallback');
+  if (signals.matchedCapabilities.length > 0) bits.push(signals.matchedCapabilities.slice(0, 2).join(', '));
+  bits.push(mode === 'mcp' ? 'MCP' : mode === 'launch' ? 'Launch' : 'Unassigned');
+  if (signals.overrideBoost > 0) bits.push(`+${signals.overrideBoost} override`);
+  bits.push(signals.availability);
+  return bits.join(' · ');
+}
+
 function fromPlanned(planned: PlannedSubtask, id: string, dependsOn: string[]): LiveSubtask {
   const item = planned.inputs.find((input) => input.label === 'Item')?.value || planned.instruction;
   const address = planned.inputs.find((input) => input.label === 'Delivery address')?.value || '';
@@ -391,6 +481,8 @@ function fromPlanned(planned: PlannedSubtask, id: string, dependsOn: string[]): 
     approvalReason: planned.approvalReason,
     approved: false,
     isMonitor: planned.isMonitor,
+    recommendedAgentId: planned.recommendedAgentId || planned.assignment.agentId,
+    recommendedAgentName: planned.recommendedAgentName || planned.assignment.agentName,
     agentId: planned.assignment.agentId,
     agentName: planned.assignment.agentName,
     connectionType: planned.assignment.connectionType,
@@ -399,6 +491,8 @@ function fromPlanned(planned: PlannedSubtask, id: string, dependsOn: string[]): 
     mode: planned.assignment.mode,
     score: planned.assignment.score,
     rationale: planned.assignment.rationale,
+    rationaleSignals: planned.assignment.rationaleSignals,
+    alternatives: planned.alternatives,
     launchUrl: planned.assignment.launchUrl,
     status: 'queued',
     blockKind: null,

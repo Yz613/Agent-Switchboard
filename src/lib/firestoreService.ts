@@ -331,6 +331,55 @@ export async function assignRoutedTask(params: {
   }
 }
 
+export async function recordRoutingLog(params: {
+  uid: string;
+  prompt: string;
+  priority: TaskPriority;
+  recommendedAgentId: string;
+  recommendedAgentName: string;
+  assignedAgentId: string;
+  assignedAgentName: string;
+  matchScore: number;
+  rationale: string;
+}): Promise<string> {
+  const {
+    uid,
+    prompt,
+    priority,
+    recommendedAgentId,
+    recommendedAgentName,
+    assignedAgentId,
+    assignedAgentName,
+    matchScore,
+    rationale,
+  } = params;
+
+  const logRef = doc(collection(db, 'users', uid, 'routingLogs'));
+  const path = `users/${uid}/routingLogs/${logRef.id}`;
+  const safePrompt = prompt.trim().slice(0, 1000) || 'Untitled task';
+  const safeScore = Math.max(0, Math.min(100, Math.round(matchScore)));
+  const safeRationale = rationale.trim().slice(0, 500);
+
+  try {
+    await setDoc(logRef, {
+      ownerId: uid,
+      prompt: safePrompt,
+      priority,
+      recommendedAgentId,
+      recommendedAgentName: recommendedAgentName.trim().slice(0, 60),
+      assignedAgentId,
+      assignedAgentName: assignedAgentName.trim().slice(0, 60),
+      matchScore: safeScore,
+      rationale: safeRationale,
+      wasOverridden: recommendedAgentId !== assignedAgentId,
+      createdAt: serverTimestamp(),
+    });
+    return logRef.id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 export async function updateTaskStatus(uid: string, taskId: string, status: TaskStatus): Promise<void> {
   const path = `users/${uid}/tasks/${taskId}`;
   try {
