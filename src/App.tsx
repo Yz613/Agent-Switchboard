@@ -153,6 +153,7 @@ export default function App() {
   }, []);
 
   const uid = user?.uid ?? null;
+  const rosterIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
 
   const waitForProfileReady = async () => {
     if (profileReadyRef.current) {
@@ -876,7 +877,6 @@ export default function App() {
 
             <PromptBoard
               batches={runs.batches}
-              now={runs.now}
               tokenEpoch={runs.tokenEpoch}
               onApprove={runs.approve}
               onReconfirm={runs.reconfirm}

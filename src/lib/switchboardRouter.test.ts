@@ -665,7 +665,6 @@ test('PromptBoard only renders https links in resultLinks anchors', () => {
   const html = renderToStaticMarkup(
     createElement(PromptBoard, {
       batches: [{ ...batch, subtasks: [subtask] }],
-      now: 1_700_000_001_000,
       tokenEpoch: 0,
       onApprove: noop,
       onReconfirm: noop,

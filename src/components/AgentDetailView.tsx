@@ -61,15 +61,17 @@ interface AgentDetailViewProps {
 
 type DetailTab = 'active' | 'completed' | 'all';
 
+const TASK_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 function formatTaskTime(task: TaskRecord): string {
   const date = task.createdAt?.toDate();
   if (!date) return 'Just now';
-  return new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  }).format(date);
+  return TASK_TIME_FORMATTER.format(date);
 }
 
 export function AgentDetailView({

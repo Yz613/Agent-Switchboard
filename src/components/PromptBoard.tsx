@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { InlineFeedback } from './InlineFeedback';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
@@ -6,7 +6,6 @@ import { sanitizeHttpsUrl } from '../lib/switchboardRouter';
 
 interface PromptBoardProps {
   batches: PromptBatch[];
-  now: number;
   tokenEpoch: number;
   onApprove: (
     batchId: string,
@@ -60,10 +59,49 @@ export function PromptBoard(props: PromptBoardProps) {
   );
 }
 
+export function ElapsedTime({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNow(Date.now());
+    let timer: number | null = null;
+
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(() => {
+        setNow(Date.now());
+      }, 1000);
+    };
+
+    const stop = () => {
+      if (timer === null) return;
+      window.clearInterval(timer);
+      timer = null;
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNow(Date.now());
+        start();
+      }
+    };
+
+    start();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [startedAt]);
+
+  return <>{formatElapsed(now - startedAt)}</>;
+}
+
 function SubtaskCard({
   batchId,
   subtask,
-  now,
   tokenEpoch,
   onApprove,
   onReconfirm,
@@ -78,9 +116,6 @@ function SubtaskCard({
   onRemoveToken,
 }: PromptBoardProps & { batchId: string; subtask: LiveSubtask }) {
   const label = statusLabel(subtask);
-  const elapsed = subtask.startedAt && subtask.status === 'running'
-    ? formatElapsed(now - subtask.startedAt)
-    : null;
   const savedToken = tokenEpoch >= 0 && hasToken(subtask.agentName, subtask.endpointUrl);
   const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
   const safeResultLinks = Array.from(
@@ -105,7 +140,12 @@ function SubtaskCard({
       </p>
       <p className="mt-1 text-xs text-slate-500">{subtask.rationale}</p>
       <p className="mt-2 text-xs text-slate-700">
-        {elapsed ? `${elapsed} · ` : ''}
+        {subtask.startedAt != null && subtask.status === 'running' && (
+          <>
+            <ElapsedTime startedAt={subtask.startedAt} />
+            {' · '}
+          </>
+        )}
         {subtask.lastStep}
       </p>
 
