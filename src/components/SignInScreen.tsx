@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowRight, ShieldCheck } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
+import { SkipLink } from './SkipLink';
 
 interface SignInScreenProps {
   onSignIn: (email: string, displayName?: string) => Promise<void>;
@@ -19,7 +21,8 @@ export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenPro
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center px-6 py-12">
-      <div className="w-full max-w-md mx-auto">
+      <SkipLink />
+      <main id="main-content" tabIndex={-1} className="w-full max-w-md mx-auto focus:outline-none">
         <div className="text-center">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-orange-50 border border-orange-200 text-orange-700 text-xs font-semibold mb-4">
             <ShieldCheck className="w-3.5 h-3.5" />
@@ -65,14 +68,12 @@ export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenPro
             />
           </div>
 
-          {authError && (
-            <div
-              role="alert"
-              className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800"
-            >
-              {authError}
-            </div>
-          )}
+          <InlineFeedback
+            variant="error"
+            layout="banner"
+            message={authError}
+            className="rounded-xl"
+          />
 
           <button
             type="submit"
@@ -88,7 +89,7 @@ export function SignInScreen({ onSignIn, signingIn, authError }: SignInScreenPro
             domain, you are signed in automatically.
           </p>
         </form>
-      </div>
+      </main>
     </div>
   );
 }

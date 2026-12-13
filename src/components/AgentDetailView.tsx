@@ -21,6 +21,7 @@ import {
 } from '../lib/agentConnectors';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
+import { InlineFeedback } from './InlineFeedback';
 import { CapacityBar } from './ui/CapacityBar';
 import { SegmentedControl } from './ui/SegmentedControl';
 import {
@@ -511,7 +512,12 @@ export function AgentDetailView({
                   ? 'A token is saved for this browser session. It is used for discovery and calls only, and it is never shown again.'
                   : 'Leave this blank if the server does not need a token. Switchboard never displays a saved token.'}
               </p>
-              {discoverError && <p className="sm:col-span-2 text-xs text-red-700">{discoverError}</p>}
+              <InlineFeedback
+                variant="error"
+                layout="text"
+                message={discoverError}
+                className="sm:col-span-2"
+              />
               {discoveredTools.length > 0 && (
                 <ul className="sm:col-span-2 text-xs text-slate-700 space-y-1">
                   {discoveredTools.map((name) => (

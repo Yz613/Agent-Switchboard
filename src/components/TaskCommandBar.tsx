@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, X } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
 import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
@@ -134,9 +135,12 @@ export function TaskCommandBar({
         </div>
       )}
 
-      {errorMessage && (
-        <p role="alert" className="mt-4 text-sm text-red-700">{errorMessage}</p>
-      )}
+      <InlineFeedback
+        variant="error"
+        layout="text"
+        message={errorMessage}
+        className="mt-4 text-sm"
+      />
 
       {plan && (
         <div className="mt-5 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 text-left">

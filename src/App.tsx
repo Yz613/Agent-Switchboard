@@ -6,13 +6,15 @@ import {
   Link2,
   LogOut,
   Plus,
-  X,
   Zap,
 } from 'lucide-react';
 import { AgentModal } from './components/AgentModal';
+import { InlineFeedback } from './components/InlineFeedback';
 import { SignInScreen } from './components/SignInScreen';
+import { SkipLink } from './components/SkipLink';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+import { ToastRegion } from './components/ToastRegion';
 import { CapacityBar } from './components/ui/CapacityBar';
 import { SegmentedControl } from './components/ui/SegmentedControl';
 
@@ -112,17 +114,19 @@ export default function App() {
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [quickConnectingId, setQuickConnectingId] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; id: number } | null>(null);
+  const toastCounterRef = useRef(0);
 
   const showToast = (msg: string) => {
-    setToastMessage(msg);
+    toastCounterRef.current += 1;
+    setToast({ message: msg, id: toastCounterRef.current });
   };
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const timer = window.setTimeout(() => setToastMessage(null), 3400);
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3400);
     return () => window.clearTimeout(timer);
-  }, [toastMessage]);
+  }, [toast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -706,9 +710,11 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-white flex items-center justify-center">
-        <div className="text-sm text-slate-500">Loading Switchboard...</div>
-      </div>
+      <main id="main-content" className="min-h-screen bg-white flex items-center justify-center">
+        <div role="status" className="text-sm text-slate-500">
+          Loading Switchboard...
+        </div>
+      </main>
     );
   }
 
@@ -718,6 +724,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
+      <SkipLink />
       {/* Clean 3-Zone Top Bar */}
       <header className="sticky top-0 z-20 h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200">
         <div className="max-w-6xl mx-auto h-full px-4 sm:px-8 flex items-center justify-between gap-6">
@@ -788,13 +795,17 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8">
-        {syncError && (
-          <div
-            role="alert"
-            className="p-4 rounded-xl border border-red-200 bg-red-50 flex items-center justify-between gap-4 text-sm text-red-800"
-          >
-            <span className="break-words">{syncError}</span>
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8 focus:outline-none"
+      >
+        <InlineFeedback
+          variant="error"
+          layout="banner"
+          message={syncError}
+          className="p-4 rounded-xl text-sm"
+          action={
             <button
               type="button"
               onClick={() => setSyncError(null)}
@@ -802,8 +813,8 @@ export default function App() {
             >
               Dismiss
             </button>
-          </div>
-        )}
+          }
+        />
 
         {/* CENTRALIZED TASKS & LIVE RUNS VIEW */}
         {section === 'runs' && (
@@ -1206,23 +1217,11 @@ export default function App() {
         onDelete={handleDeleteAgent}
       />
 
-      {toastMessage && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 max-w-sm bg-slate-900 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg flex items-center gap-3"
-        >
-          <span>{toastMessage}</span>
-          <button
-            type="button"
-            onClick={() => setToastMessage(null)}
-            aria-label="Close notification"
-            className="text-slate-400 hover:text-white cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      <ToastRegion
+        message={toast?.message ?? null}
+        messageId={toast?.id ?? 0}
+        onDismiss={() => setToast(null)}
+      />
     </div>
   );
 }

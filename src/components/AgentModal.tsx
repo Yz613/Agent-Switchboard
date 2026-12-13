@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useState } from 'react';
 import { Check, Plus, Send, Trash2, X } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import {
   ONE_CLICK_CONNECTORS,
   dispatchToAgentWebhook,
@@ -260,21 +261,14 @@ export function AgentModal({
             </div>
           )}
 
-          {error && (
-            <div role="alert" className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">
-              {error}
-            </div>
-          )}
+          <InlineFeedback variant="error" layout="banner" message={error} />
 
-          {testNotice && (
-            <div
-              role="status"
-              className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-xs text-emerald-800 flex items-center gap-2"
-            >
-              <Check className="w-3.5 h-3.5 shrink-0" />
-              <span>{testNotice}</span>
-            </div>
-          )}
+          <InlineFeedback
+            variant="status"
+            layout="banner"
+            message={testNotice}
+            icon={<Check className="w-3.5 h-3.5 shrink-0" />}
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
