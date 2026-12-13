@@ -220,7 +220,10 @@ test('agent card <article> has no interactive button semantics and no nested int
 
     const checkNesting = (node: JsxTagNode, interactiveAncestors: string[]) => {
       const isInteractive =
-        node.tag === 'button' || node.tag === 'a' || node.attrs.role === 'button';
+        node.tag === 'button' ||
+        node.tag === 'a' ||
+        node.tag === 'ExternalAgentLink' ||
+        node.attrs.role === 'button';
       if (isInteractive) {
         assert.equal(
           interactiveAncestors.length,
@@ -273,8 +276,11 @@ test('agent card heading uses a stretched native button and sibling controls sit
   );
 
   // External launch link sits above overlay without stopPropagation
-  const links = collectNodes(card, (node) => node.tag === 'a');
-  assert.equal(links.length, 1, 'Expected external Open <a> link in agent card');
+  const links = collectNodes(
+    card,
+    (node) => node.tag === 'a' || node.tag === 'ExternalAgentLink',
+  );
+  assert.equal(links.length, 1, 'Expected external Open link in agent card');
   const linkClass = typeof links[0].attrs.className === 'string' ? links[0].attrs.className : '';
   assert.match(linkClass, /\brelative\b/);
   assert.match(linkClass, /\bz-10\b/);

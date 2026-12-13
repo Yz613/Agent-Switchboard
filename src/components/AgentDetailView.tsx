@@ -32,6 +32,7 @@ import {
   TaskRecord,
   TaskStatus,
 } from '../types';
+import { ConnectionUrlField } from './ui/ConnectionUrlField';
 
 interface AgentDetailViewProps {
   uid: string;
@@ -396,20 +397,12 @@ export function AgentDetailView({
               </div>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <select
-                  aria-label="Connection type"
-                  value={linkType}
-                  onChange={(e) => setLinkType(e.target.value as 'web_launch' | 'webhook' | 'mcp')}
-                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
-                >
-                  <option value="web_launch">Launch link</option>
-                  <option value="mcp">MCP executor</option>
-                  <option value="webhook">HTTPS Webhook</option>
-                </select>
-                <input
-                  type="url"
-                  value={linkUrl}
-                  onChange={(e) => setLinkUrl(e.target.value)}
+                <ConnectionUrlField
+                  agentName={agent.name}
+                  mode={linkType}
+                  onModeChange={setLinkType}
+                  url={linkUrl}
+                  onUrlChange={setLinkUrl}
                   placeholder={
                     linkType === 'webhook'
                       ? 'https://hooks.example.com/dispatch'
@@ -417,7 +410,6 @@ export function AgentDetailView({
                         ? 'https://mcp.example.com/mcp'
                         : 'https://grok.com/?q={{prompt}}'
                   }
-                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
                 />
                 <button
                   type="button"
@@ -425,7 +417,7 @@ export function AgentDetailView({
                   onClick={() => void handleSaveConnection(linkUrl, linkType)}
                   className="h-9 px-3.5 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
-                  <Link2 className="w-3.5 h-3.5" />
+                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{savingLink ? 'Saving...' : 'Connect'}</span>
                 </button>
                 {editingLink && (

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import { RoutingLogRecord, TaskPriority } from '../types';
+import { ActionIconButton } from './ui/ActionIconButton';
 
 interface RoutingHistoryViewProps {
   logs: RoutingLogRecord[];
@@ -21,6 +22,21 @@ function formatLogTime(log: RoutingLogRecord): string {
   const date = log.createdAt?.toDate();
   if (!date) return 'Just now';
   return LOG_TIME_FORMATTER.format(date);
+}
+
+export function formatDeleteLogLabel(prompt: string, assignedAgentName: string): string {
+  const sanitizedPrompt = prompt.replace(/\s+/g, ' ').trim();
+  const excerpt =
+    sanitizedPrompt.length > 48
+      ? `${sanitizedPrompt.slice(0, 48).trimEnd()}...`
+      : sanitizedPrompt;
+  const agent = assignedAgentName.replace(/\s+/g, ' ').trim() || 'unassigned agent';
+
+  if (!excerpt) {
+    return `Delete routing log assigned to ${agent}`;
+  }
+
+  return `Delete routing log "${excerpt}" assigned to ${agent}`;
 }
 
 export function RoutingHistoryView({
@@ -102,11 +118,10 @@ export function RoutingHistoryView({
               onClick={() => onReusePrompt(log.prompt, log.priority)}
               className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap cursor-pointer"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Reuse prompt</span>
             </button>
-            <button
-              type="button"
+            <ActionIconButton
               disabled={deletingId === log.id}
               onClick={async () => {
                 setDeletingId(log.id);
@@ -116,11 +131,12 @@ export function RoutingHistoryView({
                   setDeletingId(null);
                 }
               }}
-              aria-label="Delete routing log"
+              accessibleLabel={formatDeleteLogLabel(log.prompt, log.assignedAgentName)}
+              title="Delete routing log"
               className="h-8 w-8 inline-flex items-center justify-center text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-60 cursor-pointer"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+            </ActionIconButton>
           </div>
         </div>
       ))}

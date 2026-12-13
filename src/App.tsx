@@ -2,7 +2,6 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
-  ExternalLink,
   Link2,
   LogOut,
   Plus,
@@ -16,6 +15,7 @@ import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
 import { ToastRegion } from './components/ToastRegion';
 import { CapacityBar } from './components/ui/CapacityBar';
+import { ExternalAgentLink } from './components/ui/ExternalAgentLink';
 import { SegmentedControl } from './components/ui/SegmentedControl';
 
 const AgentDetailView = lazy(() =>
@@ -1167,15 +1167,11 @@ export default function App() {
                           </span>
 
                           {launchUrl && (
-                            <a
+                            <ExternalAgentLink
                               href={launchUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                              agentName={agent.name}
                               className="relative z-10 inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-                            >
-                              <span>Open</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
+                            />
                           )}
                         </div>
                       </article>
