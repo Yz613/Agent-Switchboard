@@ -1,41 +1,59 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
-import { type User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { SignInScreen } from './components/SignInScreen';
-import { auth, googleProvider } from './lib/firebase';
+import type { CloudflareUser } from './lib/workspaceStore';
 
 const AuthenticatedWorkspace = lazy(() => import('./components/AuthenticatedWorkspace'));
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<CloudflareUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-    });
-    return unsubscribe;
+    let cancelled = false;
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : { user: null }))
+      .then((data: { user?: CloudflareUser | null }) => {
+        if (cancelled) return;
+        setUser(data.user ?? null);
+        setAuthReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setUser(null);
+        setAuthReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const handleSignIn = async () => {
+  const handleSignIn = async (email: string, displayName?: string) => {
     setSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email, displayName }),
+      });
+      const data = (await res.json()) as { user?: CloudflareUser; error?: string };
+      if (!res.ok || !data.user) {
+        throw new Error(data.error || 'Unable to sign in.');
       }
+      setUser(data.user);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setSigningIn(false);
     }
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setUser(null);
   };
 
   if (!authReady) {
