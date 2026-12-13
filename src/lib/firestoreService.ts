@@ -23,7 +23,7 @@ import {
   TaskStatus,
   UserProfile,
 } from '../types';
-import { OperationType, db, handleFirestoreError } from './firebase';
+import { OperationType, db, handleFirestoreError } from './firestore';
 import { STARTER_AGENTS, sanitizeAgentForm } from './starterAgents';
 
 export async function ensureUserProfile(user: User): Promise<UserProfile> {
