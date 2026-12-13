@@ -19,6 +19,7 @@ import {
   getHostDisplay,
   resolveConnectionType,
 } from '../lib/agentConnectors';
+import { authenticatedFetch } from '../lib/apiClient';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
 import {
@@ -469,7 +470,7 @@ export function AgentDetailView({
                     setDiscovering(true);
                     setDiscoverError(null);
                     const token = readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)) || undefined;
-                    void fetch('/api/mcp/discover', {
+                    void authenticatedFetch('/api/mcp/discover', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ endpointUrl: agent.endpointUrl, token }),
@@ -483,7 +484,7 @@ export function AgentDetailView({
                         }
                         setDiscoveredTools((payload.tools || []).map((tool) => tool.name).filter(Boolean));
                       })
-                      .catch(() => setDiscoverError('Discovery failed.'))
+                      .catch((err) => setDiscoverError(err instanceof Error ? err.message : 'Discovery failed.'))
                       .finally(() => setDiscovering(false));
                   }}
                   className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg cursor-pointer"

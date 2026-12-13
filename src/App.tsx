@@ -40,6 +40,7 @@ import {
   subscribeToRunStream,
 } from './lib/agentConnectors';
 import { auth, googleProvider } from './lib/firebase';
+import { onAuthExpired } from './lib/apiClient';
 import {
   assignRoutedTask,
   createAgent,
@@ -130,6 +131,7 @@ export default function App() {
         setAgents([]);
         setTasks([]);
         setLogs([]);
+        setRunsByTaskId({});
         setSelectedAgentId(null);
         setLoadingAgents(true);
         setLoadingTasks(true);
@@ -137,6 +139,13 @@ export default function App() {
       }
     });
     return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    return onAuthExpired((message) => {
+      setAuthError(message);
+      void signOut(auth).catch(() => {});
+    });
   }, []);
 
   const uid = user?.uid ?? null;
