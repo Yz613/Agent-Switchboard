@@ -1,15 +1,10 @@
-name: Deploy to Cloud Run
+name: Deploy to Cloudflare Workers
 
 on:
   push:
     branches:
       - main
   workflow_dispatch:
-
-env:
-  PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'asi-crm-auth-20260722' }}
-  SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE || 'agent-switchboard' }}
-  REGION: ${{ vars.GCP_REGION || 'us-central1' }}
 
 jobs:
   build-and-deploy:
@@ -32,15 +27,8 @@ jobs:
           npm run lint
           npm run build
 
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v2
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-
-      - name: Deploy to Cloud Run
-        uses: google-github-actions/deploy-cloudrun@v2
-        with:
-          service: ${{ env.SERVICE_NAME }}
-          region: ${{ env.REGION }}
-          source: .
-          flags: --allow-unauthenticated
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
