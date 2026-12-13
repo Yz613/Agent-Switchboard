@@ -5,6 +5,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const APP_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'App.tsx');
+const ICON_BUTTON_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'components/ui/IconButton.tsx',
+);
 
 interface JsxTagNode {
   tag: string;
@@ -220,7 +224,10 @@ test('agent card <article> has no interactive button semantics and no nested int
 
     const checkNesting = (node: JsxTagNode, interactiveAncestors: string[]) => {
       const isInteractive =
-        node.tag === 'button' || node.tag === 'a' || node.attrs.role === 'button';
+        node.tag === 'button' ||
+        node.tag === 'IconButton' ||
+        node.tag === 'a' ||
+        node.attrs.role === 'button';
       if (isInteractive) {
         assert.equal(
           interactiveAncestors.length,
@@ -258,14 +265,20 @@ test('agent card heading uses a stretched native button and sibling controls sit
   // Task completion button sits above overlay without stopPropagation
   const taskButton = collectNodes(
     card,
-    (node) => node.tag === 'button' && node.attrs.title === 'Mark task done',
+    (node) =>
+      (node.tag === 'button' || node.tag === 'IconButton') &&
+      node.attrs.title === 'Mark task done',
   )[0];
-  assert.ok(taskButton, 'Expected task completion <button> in agent card');
+  assert.ok(taskButton, 'Expected task completion button in agent card');
   const taskBtnClass =
     typeof taskButton.attrs.className === 'string' ? taskButton.attrs.className : '';
   assert.match(taskBtnClass, /\brelative\b/);
   assert.match(taskBtnClass, /\bz-10\b/);
-  assert.match(taskBtnClass, /\bfocus-visible:outline-2\b/);
+  const focusVisibleSource =
+    taskButton.tag === 'IconButton'
+      ? `${taskBtnClass} ${fs.readFileSync(ICON_BUTTON_PATH, 'utf8')}`
+      : taskBtnClass;
+  assert.match(focusVisibleSource, /\bfocus-visible:outline-2\b/);
   assert.equal(
     taskButton.rawOpening.includes('stopPropagation'),
     false,

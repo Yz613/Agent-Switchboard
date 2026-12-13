@@ -23,6 +23,8 @@ import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } f
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
 import { InlineFeedback } from './InlineFeedback';
 import { CapacityBar } from './ui/CapacityBar';
+import { IconButton } from './ui/IconButton';
+import { MutedText } from './ui/MutedText';
 import { SegmentedControl } from './ui/SegmentedControl';
 import {
   AgentConnectionType,
@@ -378,7 +380,7 @@ export function AgentDetailView({
                     : `Update ${agent.name} connection`}
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-slate-400">1-click link:</span>
+                  <MutedText as="span" surface="white" className="text-xs">1-click link:</MutedText>
                   {ONE_CLICK_CONNECTORS.slice(0, 5).map((preset) => (
                     <button
                       key={preset.id}
@@ -786,8 +788,8 @@ export function AgentDetailView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
+                    <IconButton
+                      intent="danger"
                       disabled={isBusy}
                       onClick={async () => {
                         setBusyTaskId(task.id);
@@ -798,10 +800,10 @@ export function AgentDetailView({
                         }
                       }}
                       aria-label={`Delete ${task.title}`}
-                      className="h-8 w-8 inline-flex items-center justify-center text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-60 cursor-pointer"
+                      className="h-8 w-8 rounded-lg disabled:opacity-60"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    </IconButton>
                   </div>
                 </div>
               );

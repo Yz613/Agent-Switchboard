@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import { RoutingLogRecord, TaskPriority } from '../types';
+import { IconButton } from './ui/IconButton';
 
 interface RoutingHistoryViewProps {
   logs: RoutingLogRecord[];
@@ -105,8 +106,8 @@ export function RoutingHistoryView({
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Reuse prompt</span>
             </button>
-            <button
-              type="button"
+            <IconButton
+              intent="danger"
               disabled={deletingId === log.id}
               onClick={async () => {
                 setDeletingId(log.id);
@@ -117,10 +118,10 @@ export function RoutingHistoryView({
                 }
               }}
               aria-label="Delete routing log"
-              className="h-8 w-8 inline-flex items-center justify-center text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-60 cursor-pointer"
+              className="h-8 w-8 rounded-lg disabled:opacity-60"
             >
               <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            </IconButton>
           </div>
         </div>
       ))}

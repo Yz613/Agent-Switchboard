@@ -31,8 +31,8 @@ const VARIANT_STYLES: Record<
     button: 'px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap',
     active: 'bg-white text-slate-950 shadow-xs',
     inactive: 'text-slate-600 hover:text-slate-900',
-    badgeActive: 'font-mono tabular-nums text-slate-400 ml-1',
-    badgeInactive: 'font-mono tabular-nums text-slate-400 ml-1',
+    badgeActive: 'font-mono tabular-nums text-fg-muted ml-1',
+    badgeInactive: 'font-mono tabular-nums text-fg-muted ml-1',
   },
   muted: {
     container: 'flex items-center gap-1 p-1 bg-slate-200/60 rounded-lg self-start overflow-x-auto max-w-full',
@@ -40,8 +40,8 @@ const VARIANT_STYLES: Record<
       'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer',
     active: 'bg-white text-slate-950 shadow-2xs',
     inactive: 'text-slate-600 hover:text-slate-900',
-    badgeActive: 'font-mono tabular-nums text-slate-400 ml-1',
-    badgeInactive: 'font-mono tabular-nums text-slate-400 ml-1',
+    badgeActive: 'font-mono tabular-nums text-fg-muted ml-1',
+    badgeInactive: 'font-mono tabular-nums text-fg-muted ml-1',
   },
   pills: {
     container: 'flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-3',
@@ -57,8 +57,8 @@ const VARIANT_STYLES: Record<
     button: 'px-2 py-1 text-xs font-medium rounded cursor-pointer',
     active: 'bg-white text-slate-950 shadow-2xs',
     inactive: 'text-slate-600',
-    badgeActive: 'font-mono tabular-nums text-slate-400 ml-1',
-    badgeInactive: 'font-mono tabular-nums text-slate-400 ml-1',
+    badgeActive: 'font-mono tabular-nums text-fg-muted ml-1',
+    badgeInactive: 'font-mono tabular-nums text-fg-muted ml-1',
   },
 };
 
