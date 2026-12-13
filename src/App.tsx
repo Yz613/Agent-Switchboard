@@ -14,6 +14,8 @@ import { AgentModal } from './components/AgentModal';
 import { SignInScreen } from './components/SignInScreen';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+import { ActionButton, ActionLink } from './components/ui/ActionControl';
+import { IconButton } from './components/ui/IconButton';
 
 const AgentDetailView = lazy(() =>
   import('./components/AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
@@ -815,13 +817,13 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <button
-                  type="button"
+                <ActionButton
+                  tone="primary"
                   onClick={() => setSection('connections')}
-                  className="text-xs font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+                  className="font-semibold"
                 >
                   All connections & webhooks →
-                </button>
+                </ActionButton>
               </section>
             )}
 
@@ -917,13 +919,13 @@ export default function App() {
                   <p className="text-sm font-medium text-slate-900">
                     No agents match this filter right now
                   </p>
-                  <button
-                    type="button"
+                  <ActionButton
+                    tone="primary"
                     onClick={() => setBoardFilter('all')}
-                    className="mt-2 text-xs font-semibold text-blue-700 hover:text-blue-800 cursor-pointer"
+                    className="mt-2 font-semibold"
                   >
                     Show all agents
-                  </button>
+                  </ActionButton>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1072,16 +1074,21 @@ export default function App() {
                           </span>
 
                           {launchUrl && (
-                            <a
+                            <ActionLink
                               href={launchUrl}
                               target="_blank"
                               rel="noopener noreferrer"
+                              tone="primary"
+                              compact
                               onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') e.stopPropagation();
+                              }}
+                              className="gap-1 font-semibold"
                             >
                               <span>Open</span>
                               <ExternalLink className="w-3 h-3" />
-                            </a>
+                            </ActionLink>
                           )}
                         </div>
                       </article>
@@ -1147,14 +1154,13 @@ export default function App() {
           className="fixed bottom-5 right-5 z-50 max-w-sm bg-slate-900 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg flex items-center gap-3"
         >
           <span>{toastMessage}</span>
-          <button
-            type="button"
+          <IconButton
             onClick={() => setToastMessage(null)}
             aria-label="Close notification"
-            className="text-slate-400 hover:text-white cursor-pointer"
+            className="p-1.5 text-slate-400 hover:text-white shrink-0"
           >
             <X className="w-3.5 h-3.5" />
-          </button>
+          </IconButton>
         </div>
       )}
     </div>

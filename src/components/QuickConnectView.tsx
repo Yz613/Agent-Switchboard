@@ -11,6 +11,7 @@ import {
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
+import { ActionButton, ActionLink } from './ui/ActionControl';
 
 interface QuickConnectViewProps {
   agents: AgentRecord[];
@@ -221,23 +222,26 @@ export function QuickConnectView({
                 <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
                   {existing && isLinked ? (
                     <>
-                      <button
-                        type="button"
+                      <ActionButton
+                        tone="neutral"
+                        compact
                         onClick={() => onSelectAgent(existing.id)}
-                        className="text-xs font-semibold text-slate-900 hover:text-blue-700 cursor-pointer whitespace-nowrap"
+                        className="font-semibold"
                       >
                         View tasks
-                      </button>
+                      </ActionButton>
                       {launchHref && (
-                        <a
+                        <ActionLink
                           href={launchHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                          tone="primary"
+                          compact
+                          className="gap-1 font-medium"
                         >
                           <span>Open</span>
                           <ExternalLink className="w-3 h-3" />
-                        </a>
+                        </ActionLink>
                       )}
                     </>
                   ) : (
