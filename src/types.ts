@@ -118,6 +118,7 @@ export interface ProviderStatusMap {
 }
 
 export interface TaskRunRecord {
+  ownerId?: string;
   taskId: string;
   agentId: string;
   agentName: string;

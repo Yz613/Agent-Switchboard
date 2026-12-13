@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { authenticatedFetch } from '../lib/apiClient';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { createMonitorSchedule } from '../lib/monitorScheduler';
 import { buildToolArguments, extractFeedItems, pickTool, type RoutePlan } from '../lib/switchboardRouter';
@@ -386,7 +387,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
 }
 
 async function postMcp(url: string, body: unknown): Promise<Record<string, unknown>> {
-  const response = await fetch(url, {
+  const response = await authenticatedFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

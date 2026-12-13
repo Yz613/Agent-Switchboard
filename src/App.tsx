@@ -42,6 +42,7 @@ import {
   startTaskRun,
   subscribeToRunStream,
 } from './lib/agentConnectors';
+import { onAuthExpired } from './lib/apiClient';
 import {
   CloudflareUser,
   assignRoutedTask,
@@ -150,6 +151,25 @@ export default function App() {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    return onAuthExpired((message) => {
+      setAuthError(message);
+      clearAllMcpTokens();
+      void fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+      setUser(null);
+      profileReadyRef.current = null;
+      completingTaskIdsRef.current.clear();
+      setAgents([]);
+      setTasks([]);
+      setLogs([]);
+      setRunsByTaskId({});
+      setSelectedAgentId(null);
+      setLoadingAgents(true);
+      setLoadingTasks(true);
+      setLoadingLogs(true);
+    });
   }, []);
 
   const uid = user?.uid ?? null;
@@ -425,6 +445,7 @@ export default function App() {
     setAgents([]);
     setTasks([]);
     setLogs([]);
+    setRunsByTaskId({});
     setSelectedAgentId(null);
     setLoadingAgents(true);
     setLoadingTasks(true);

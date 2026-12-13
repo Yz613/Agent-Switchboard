@@ -15,6 +15,7 @@ import {
   flushPersistedRuns,
   persistRuns,
   pruneTaskRuns,
+  runKey,
   taskRuns,
   toRunSummary,
   updateRun,
@@ -25,6 +26,7 @@ function makeRun(
   overrides: Partial<TaskRunRecord> = {},
 ): TaskRunRecord {
   return {
+    ownerId: 'test-user',
     taskId,
     agentId: 'agent-1',
     agentName: 'Researcher',
@@ -159,15 +161,22 @@ test('compareRunsByStartedAtDesc and toRunSummary handle ISO timestamps and omit
 test('GET /api/runs and SSE snapshot omit output while GET /api/runs/:taskId and run_update include it', async () => {
   const largeOutput = 'x'.repeat(12_000);
   taskRuns.set(
-    'run-old',
+    runKey('test-user', 'run-old'),
     makeRun('run-old', { startedAt: '2026-01-01T00:00:01.000Z', output: largeOutput }),
   );
   taskRuns.set(
-    'run-new',
+    runKey('test-user', 'run-new'),
     makeRun('run-new', { startedAt: '2026-01-01T00:00:02.000Z', output: largeOutput }),
   );
 
-  const app = createApp();
+  const authHeaders = { Authorization: 'Bearer test-token' };
+  const app = createApp({
+    verifyIdToken: async () => ({
+      uid: 'test-user',
+      email: 'test@example.com',
+      email_verified: true,
+    }),
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -176,7 +185,7 @@ test('GET /api/runs and SSE snapshot omit output while GET /api/runs/:taskId and
 
   try {
     // 1. GET /api/runs omits output and sorts newest-first
-    const listRes = await fetch(`${baseUrl}/api/runs`);
+    const listRes = await fetch(`${baseUrl}/api/runs`, { headers: authHeaders });
     assert.equal(listRes.status, 200);
     const listJson = (await listRes.json()) as { runs: TaskRunRecord[] };
     assert.deepEqual(
@@ -188,19 +197,22 @@ test('GET /api/runs and SSE snapshot omit output while GET /api/runs/:taskId and
     }
 
     // 2. GET /api/runs/:taskId returns full output
-    const detailRes = await fetch(`${baseUrl}/api/runs/run-new`);
+    const detailRes = await fetch(`${baseUrl}/api/runs/run-new`, { headers: authHeaders });
     assert.equal(detailRes.status, 200);
     const detailJson = (await detailRes.json()) as { run: TaskRunRecord };
     assert.equal(detailJson.run.taskId, 'run-new');
     assert.equal(detailJson.run.output, largeOutput);
 
     // 3. GET /api/runs/:unknown returns 404
-    const missingRes = await fetch(`${baseUrl}/api/runs/does-not-exist`);
+    const missingRes = await fetch(`${baseUrl}/api/runs/does-not-exist`, { headers: authHeaders });
     assert.equal(missingRes.status, 404);
 
     // 4. GET /api/runs/stream emits snapshot without output, and run_update with full output
     const controller = new AbortController();
-    const sseRes = await fetch(`${baseUrl}/api/runs/stream`, { signal: controller.signal });
+    const sseRes = await fetch(`${baseUrl}/api/runs/stream`, {
+      headers: authHeaders,
+      signal: controller.signal,
+    });
     assert.equal(sseRes.status, 200);
     assert.ok(sseRes.body);
     const reader = sseRes.body.getReader();

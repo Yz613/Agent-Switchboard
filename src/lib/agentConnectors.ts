@@ -8,6 +8,7 @@ import {
   TaskRunRecord,
 } from '../types';
 import { ROUTING_GUIDANCE } from './routingGuidance';
+import { AuthRequiredError, authenticatedFetch, parseSseEventBlock } from './apiClient';
 
 export interface ConnectorPreset {
   id: string;
@@ -377,7 +378,7 @@ export async function dispatchToAgentWebhook(params: {
   matchScore?: number;
   isTest?: boolean;
 }): Promise<{ ok: boolean; message: string }> {
-  const response = await fetch('/api/dispatch-webhook', {
+  const response = await authenticatedFetch('/api/dispatch-webhook', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -402,7 +403,7 @@ export async function inspectMcpServer(
   protocolVersion: string;
   tools: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
 }> {
-  const response = await fetch('/api/mcp/inspect', {
+  const response = await authenticatedFetch('/api/mcp/inspect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ serverUrl, authToken: authToken || undefined }),
@@ -433,7 +434,7 @@ export async function callMcpTool(params: {
   toolArgs: Record<string, unknown>;
   authToken?: string;
 }): Promise<{ ok: boolean; output: string }> {
-  const response = await fetch('/api/mcp/call', {
+  const response = await authenticatedFetch('/api/mcp/call', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -738,7 +739,7 @@ export async function startTaskRun(params: {
     'id' | 'name' | 'tagline' | 'description' | 'capabilities' | 'endpointUrl' | 'connectionType' | 'maxConcurrentTasks'
   >;
 }): Promise<TaskRunRecord> {
-  const response = await fetch('/api/run-task', {
+  const response = await authenticatedFetch('/api/run-task', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -768,7 +769,7 @@ export async function startTaskRun(params: {
 }
 
 export async function cancelTaskRun(taskId: string): Promise<TaskRunRecord | null> {
-  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
+  const response = await authenticatedFetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
   });
   if (!response.ok) return null;
@@ -780,47 +781,126 @@ export function subscribeToRunStream(handlers: {
   onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
   onRunUpdate: (run: TaskRunRecord) => void;
 }): () => void {
-  const source = new EventSource('/api/runs/stream');
+  let closed = false;
+  let activeController: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectDelayMs = 1000;
 
-  source.addEventListener('snapshot', (event) => {
+  const dispatchEvent = (eventName: string, rawData: string) => {
     try {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        runs?: TaskRunRecord[];
-        providers?: ProviderStatusMap;
-      };
-      handlers.onSnapshot(
-        Array.isArray(payload.runs) ? payload.runs : [],
-        payload.providers ?? {
-          gemini: false,
-          openai: false,
-          anthropic: false,
-          xai: false,
-          ollama: false,
-        },
-      );
-    } catch {
-      // Ignore malformed SSE frame
-    }
-  });
-
-  source.addEventListener('run_update', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
-      if (payload.run) {
-        handlers.onRunUpdate(payload.run);
+      if (eventName === 'snapshot') {
+        const payload = JSON.parse(rawData) as {
+          runs?: TaskRunRecord[];
+          providers?: ProviderStatusMap;
+        };
+        handlers.onSnapshot(
+          Array.isArray(payload.runs) ? payload.runs : [],
+          payload.providers ?? {
+            gemini: false,
+            openai: false,
+            anthropic: false,
+            xai: false,
+            ollama: false,
+          },
+        );
+      } else if (eventName === 'run_update') {
+        const payload = JSON.parse(rawData) as { run?: TaskRunRecord };
+        if (payload.run) {
+          handlers.onRunUpdate(payload.run);
+        }
       }
     } catch {
       // Ignore malformed SSE frame
     }
-  });
+  };
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(15000, reconnectDelayMs * 2);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, delay);
+  };
+
+  const connect = async () => {
+    if (closed) return;
+    const controller = new AbortController();
+    activeController = controller;
+
+    try {
+      const response = await authenticatedFetch('/api/runs/stream', {
+        method: 'GET',
+        headers: {
+          Accept: 'text/event-stream',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (response.status === 401 || response.status === 403) {
+        return;
+      }
+
+      if (!response.ok || !response.body) {
+        scheduleReconnect();
+        return;
+      }
+
+      reconnectDelayMs = 1000;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary = buffer.search(/\r?\n\r?\n/);
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary);
+          const sepMatch = buffer.slice(boundary).match(/^\r?\n\r?\n/);
+          buffer = buffer.slice(boundary + (sepMatch ? sepMatch[0].length : 2));
+
+          const parsed = parseSseEventBlock(block);
+          if (parsed) {
+            dispatchEvent(parsed.event, parsed.data);
+          }
+          boundary = buffer.search(/\r?\n\r?\n/);
+        }
+      }
+
+      if (!closed) {
+        scheduleReconnect();
+      }
+    } catch (err) {
+      if (closed || err instanceof AuthRequiredError) {
+        return;
+      }
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      scheduleReconnect();
+    }
+  };
+
+  void connect();
 
   return () => {
-    source.close();
+    closed = true;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    activeController?.abort();
+    activeController = null;
   };
 }
 
 export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {
-  const response = await fetch('/api/runs');
+  const response = await authenticatedFetch('/api/runs');
   const data = (await response.json()) as { runs?: TaskRunRecord[]; hasGeminiKey?: boolean };
   if (!response.ok) {
     throw new Error('Failed to fetch task runs.');
@@ -832,7 +912,7 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
 }
 
 export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
-  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
+  const response = await authenticatedFetch(`/api/runs/${encodeURIComponent(taskId)}`);
   if (response.status === 404) {
     return null;
   }
@@ -844,7 +924,7 @@ export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null
 }
 
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
-  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
+  const response = await authenticatedFetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
     method: 'POST',
   });
   if (!response.ok) return null;
