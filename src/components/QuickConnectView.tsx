@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, ExternalLink, Link2, Plus, Send, Zap } from 'lucide-react';
+import { Check, Link2, Plus, Send, Zap } from 'lucide-react';
 import {
   ConnectorPreset,
   ONE_CLICK_CONNECTORS,
@@ -11,6 +11,8 @@ import {
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
+import { ConnectionUrlField } from './ui/ConnectionUrlField';
+import { ExternalAgentLink } from './ui/ExternalAgentLink';
 
 interface QuickConnectViewProps {
   agents: AgentRecord[];
@@ -229,15 +231,11 @@ export function QuickConnectView({
                         View tasks
                       </button>
                       {launchHref && (
-                        <a
+                        <ExternalAgentLink
                           href={launchHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                          agentName={preset.agent.name}
                           className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
-                        >
-                          <span>Open</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+                        />
                       )}
                     </>
                   ) : (
@@ -299,33 +297,26 @@ export function QuickConnectView({
                 </div>
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1">
-                  <select
-                    aria-label={`Connection mode for ${agent.name}`}
-                    value={inlineModes[agent.id] || 'web_launch'}
-                    onChange={(e) =>
+                  <ConnectionUrlField
+                    agentName={agent.name}
+                    mode={inlineModes[agent.id] || 'web_launch'}
+                    onModeChange={(nextMode) =>
                       setInlineModes((prev) => ({
                         ...prev,
-                        [agent.id]: e.target.value as 'web_launch' | 'webhook' | 'mcp',
+                        [agent.id]: nextMode,
                       }))
                     }
-                    className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
-                  >
-                    <option value="web_launch">Launch link</option>
-                    <option value="mcp">MCP executor</option>
-                    <option value="webhook">HTTPS Webhook</option>
-                  </select>
-                  <input
-                    type="url"
-                    value={inlineUrls[agent.id] || ''}
-                    onChange={(e) =>
-                      setInlineUrls((prev) => ({ ...prev, [agent.id]: e.target.value }))
+                    url={inlineUrls[agent.id] || ''}
+                    onUrlChange={(nextUrl) =>
+                      setInlineUrls((prev) => ({ ...prev, [agent.id]: nextUrl }))
                     }
                     placeholder={
                       (inlineModes[agent.id] || 'web_launch') === 'webhook'
                         ? 'https://hooks.example.com/agent'
-                        : 'https://your-agent.app/?q={{prompt}}'
+                        : (inlineModes[agent.id] || 'web_launch') === 'mcp'
+                          ? 'https://mcp.example.com/mcp'
+                          : 'https://your-agent.app/?q={{prompt}}'
                     }
-                    className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
                   />
                   <button
                     type="button"

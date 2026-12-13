@@ -21,6 +21,7 @@ import {
 } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
 import { AgentRecord, ProviderStatusMap, TaskRecord, TaskRunRecord, TaskStatus } from '../types';
+import { ActionIconButton } from './ui/ActionIconButton';
 
 type TaskFilter = 'all' | 'running' | 'queued' | 'completed' | 'failed';
 
@@ -224,14 +225,16 @@ export function TaskRunsView({
               >
                 <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                    <button
-                      type="button"
+                    <ActionIconButton
                       onClick={() => agent && onSelectAgent(agent.id)}
-                      className={`w-10 h-10 rounded-xl border flex items-center justify-center font-semibold text-sm shrink-0 cursor-pointer ${swatch.monogramBg} ${swatch.monogramText} ${swatch.border}`}
+                      accessibleLabel={`View ${task.assignedAgentName}`}
                       title={`View ${task.assignedAgentName}`}
+                      className={`w-10 h-10 rounded-xl border flex items-center justify-center font-semibold text-sm shrink-0 cursor-pointer ${swatch.monogramBg} ${swatch.monogramText} ${swatch.border}`}
                     >
-                      {task.assignedAgentName.slice(0, 2).toUpperCase()}
-                    </button>
+                      <span aria-hidden="true">
+                        {task.assignedAgentName.slice(0, 2).toUpperCase()}
+                      </span>
+                    </ActionIconButton>
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">

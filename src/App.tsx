@@ -3,7 +3,6 @@ import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/aut
 import {
   CheckCircle2,
   ChevronRight,
-  ExternalLink,
   Link2,
   LogOut,
   Plus,
@@ -14,6 +13,7 @@ import { AgentModal } from './components/AgentModal';
 import { SignInScreen } from './components/SignInScreen';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+import { ExternalAgentLink } from './components/ui/ExternalAgentLink';
 
 const AgentDetailView = lazy(() =>
   import('./components/AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
@@ -1072,16 +1072,12 @@ export default function App() {
                           </span>
 
                           {launchUrl && (
-                            <a
+                            <ExternalAgentLink
                               href={launchUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                              agentName={agent.name}
                               onClick={(e) => e.stopPropagation()}
                               className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
-                            >
-                              <span>Open</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
+                            />
                           )}
                         </div>
                       </article>

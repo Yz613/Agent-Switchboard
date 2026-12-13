@@ -13,6 +13,7 @@ import {
   AgentRecord,
   AvailabilityStatus,
 } from '../types';
+import { ActionIconButton } from './ui/ActionIconButton';
 
 interface AgentModalProps {
   isOpen: boolean;
@@ -455,16 +456,16 @@ export function AgentModal({
             {form.capabilities.length > 0 && (
               <div className="mt-2.5 flex flex-wrap gap-2">
                 {form.capabilities.map((cap) => (
-                  <button
+                  <ActionIconButton
                     key={cap}
-                    type="button"
                     onClick={() => removeCapability(cap)}
+                    accessibleLabel={`Remove ${cap}`}
                     title={`Remove ${cap}`}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-red-50 hover:text-red-700 rounded-md transition-colors cursor-pointer"
                   >
                     <span>{cap}</span>
-                    <X className="w-3 h-3" />
-                  </button>
+                    <X className="w-3 h-3" aria-hidden="true" />
+                  </ActionIconButton>
                 ))}
               </div>
             )}
