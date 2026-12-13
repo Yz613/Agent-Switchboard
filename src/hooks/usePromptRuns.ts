@@ -191,7 +191,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     const batch = batchesRef.current.find((item) => item.id === batchId);
     if (!batch) return;
     const ready = batch.subtasks.filter((subtask) => (
-      subtask.mode === 'mcp' &&
+      (subtask.mode === 'mcp' || subtask.mode === 'webhook' || subtask.mode === 'local') &&
       subtask.status === 'queued' &&
       subtask.dependsOn.every((id) => batch.subtasks.find((item) => item.id === id)?.status === 'done') &&
       !inFlight.current.has(subtask.id)
@@ -201,7 +201,13 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
 
   async function runSubtask(batchId: string, subtaskId: string) {
     const initial = findSubtask(batchId, subtaskId);
-    if (!initial || initial.mode !== 'mcp' || inFlight.current.has(subtaskId)) return;
+    if (
+      !initial ||
+      (initial.mode !== 'mcp' && initial.mode !== 'webhook' && initial.mode !== 'local') ||
+      inFlight.current.has(subtaskId)
+    ) {
+      return;
+    }
     if (initial.status !== 'queued' && initial.status !== 'monitoring') return;
     const guard = guardMcpSubtaskForRoster(initial, mirrorRef.current?.rosterIds);
     if (!guard.allowed) {
@@ -211,17 +217,87 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     }
     inFlight.current.add(subtaskId);
     const startedAt = initial.startedAt ?? Date.now();
+    const initialStep =
+      initial.mode === 'webhook'
+        ? 'Dispatching webhook.'
+        : initial.mode === 'local'
+          ? 'Running on local agent.'
+          : 'Discovering tools.';
     writeSubtask(batchId, {
       ...initial,
       status: 'running',
       startedAt,
-      lastStep: 'Discovering tools.',
+      lastStep: initialStep,
       blockKind: null,
       blockedReason: null,
     });
     try {
       await mirrorStart(batchId, subtaskId);
+      const batch = batchesRef.current.find((item) => item.id === batchId);
       const latest = findSubtask(batchId, subtaskId) || initial;
+      if (latest.mode === 'webhook') {
+        const dispatched = await postJson('/api/dispatch-webhook', {
+          endpointUrl: latest.endpointUrl,
+          agentName: latest.agentName,
+          taskTitle: latest.title,
+          prompt: latest.instruction,
+          priority: batch?.priority || 'medium',
+          matchScore: latest.score,
+        });
+        if (!dispatched.ok) {
+          throw new Error(textField(dispatched.error, 'Webhook delivery failed.'));
+        }
+        const current = findSubtask(batchId, subtaskId) || latest;
+        writeSubtask(batchId, {
+          ...current,
+          status: 'done',
+          lastStep: 'Webhook dispatched.',
+          resultText: textField(dispatched.message, `Dispatched to ${current.agentName}.`),
+          resultLinks: [],
+        });
+        await mirrorFinish(batchId, subtaskId);
+        return;
+      }
+
+      if (latest.mode === 'local') {
+        const taskId = latest.firestoreTaskId || latest.id;
+        const started = await postJson('/api/run-task', {
+          taskId,
+          taskTitle: latest.title,
+          prompt: latest.instruction,
+          priority: batch?.priority || 'medium',
+          matchScore: latest.score,
+          agent: {
+            id: latest.agentId,
+            name: latest.agentName,
+            tagline: latest.agentTagline || '',
+            description: latest.agentDescription || latest.rationale,
+            capabilities: latest.agentCapabilities || latest.matchedCapabilities || [],
+            endpointUrl: '',
+            connectionType: 'none',
+            maxConcurrentTasks: latest.agentMaxConcurrentTasks || 4,
+          },
+        });
+        const runRecord = started.run as { taskId?: string; status?: string; output?: string; error?: string } | undefined;
+        if (!runRecord?.taskId) {
+          throw new Error(textField(started.error, 'Failed to start local agent run.'));
+        }
+        const finished = await waitForLocalRun(runRecord.taskId);
+        if (finished.status === 'failed' || finished.status === 'cancelled') {
+          throw new Error(textField(finished.error, 'Local agent run failed.'));
+        }
+        const current = findSubtask(batchId, subtaskId) || latest;
+        writeSubtask(batchId, {
+          ...current,
+          status: 'done',
+          lastStep: 'Result is on this card.',
+          resultText: textField(finished.output, `${current.agentName} completed the task.`),
+          resultLinks: [],
+        });
+        await mirrorFinish(batchId, subtaskId);
+        return;
+      }
+
       const activeUid = uidRef.current;
       const token = activeUid
         ? readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl, activeUid)) || undefined
@@ -277,7 +353,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
           ...current,
           status: 'blocked',
           blockKind: 'error',
-          blockedReason: error instanceof Error ? error.message : 'The tool call failed.',
+          blockedReason: error instanceof Error ? error.message : 'The execution failed.',
           unblockAction: 'Try again',
           lastStep: 'The call failed.',
         });
@@ -383,6 +459,38 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       return hasMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid));
     },
   };
+}
+
+async function postJson(url: string, body: unknown): Promise<Record<string, unknown>> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok && payload.ok !== false) {
+    return { ok: false, error: String(payload.error || `Request failed with HTTP ${response.status}.`) };
+  }
+  return payload;
+}
+
+async function waitForLocalRun(taskId: string): Promise<{ status: string; output?: string; error?: string }> {
+  const maxAttempts = 120;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 300 : 500));
+    const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
+    if (!response.ok) {
+      throw new Error(`Unable to read run status (HTTP ${response.status}).`);
+    }
+    const payload = (await response.json().catch(() => ({}))) as {
+      run?: { status?: string; output?: string; error?: string };
+    };
+    const status = payload.run?.status;
+    if (status === 'completed' || status === 'failed' || status === 'cancelled') {
+      return { status, output: payload.run?.output, error: payload.run?.error };
+    }
+  }
+  throw new Error('Local agent run timed out.');
 }
 
 async function postMcp(url: string, body: unknown): Promise<Record<string, unknown>> {

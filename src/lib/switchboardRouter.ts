@@ -1,4 +1,15 @@
-import { buildLaunchUrl, recommendPresetsForSubtask, type PresetRecommendation } from './agentConnectors';
+import {
+  ONE_CLICK_CONNECTORS,
+  buildLaunchUrl,
+  recommendPresetsForSubtask,
+  type PresetRecommendation,
+} from './agentConnectors';
+import {
+  meetsCapabilityFit,
+  scoreAgentsByCapability,
+  type CapabilityScoreResult,
+  type OverrideHint,
+} from './capabilityScoring';
 import type { McpTool } from './mcpProxy';
 import { ROUTING_GUIDANCE } from './routingGuidance';
 import type { AgentConnectionType, TaskPriority } from '../types';
@@ -12,6 +23,7 @@ export { ROUTING_GUIDANCE };
 export interface RouterAgent {
   id: string;
   name: string;
+  tagline?: string;
   description: string;
   capabilities: string[];
   connectionType: AgentConnectionType;
@@ -30,6 +42,15 @@ export interface PlanInput {
   value: string;
 }
 
+export interface ConnectorRecommendation {
+  presetId: string;
+  name: string;
+  providerLabel: string;
+  connectionType: AgentConnectionType;
+  matchedCapabilities: string[];
+  score: number;
+}
+
 export interface AgentChoice {
   agentId: string;
   agentName: string;
@@ -38,8 +59,18 @@ export interface AgentChoice {
   authRequired: boolean;
   score: number;
   rationale: string;
-  mode: 'mcp' | 'launch' | 'unassigned' | 'capability_gap';
+  mode: 'mcp' | 'webhook' | 'local' | 'launch' | 'unassigned' | 'capability_gap';
   launchUrl: string | null;
+  matchedCapabilities?: string[];
+  recommendedConnectors?: ConnectorRecommendation[];
+  agentTagline?: string;
+  agentDescription?: string;
+  agentCapabilities?: string[];
+  agentMaxConcurrentTasks?: number;
+}
+
+export interface BuildPlanOptions {
+  overrideHints?: OverrideHint[];
 }
 
 export interface PlannedSubtask {
@@ -182,6 +213,7 @@ export function rosterForRouting(
   agents: Array<{
     id: string;
     name: string;
+    tagline?: string;
     description: string;
     capabilities: string[];
     connectionType?: AgentConnectionType;
@@ -190,20 +222,31 @@ export function rosterForRouting(
     activeTaskCount?: number;
     maxConcurrentTasks?: number;
   }>,
+  activeTaskCountByAgent?: Record<string, number>,
 ): RouterAgent[] {
   return agents.map((agent) => {
     const catalog = CATALOG.find((entry) => entry.matchNames.includes(agent.name.trim().toLowerCase()));
-    return enrichAgent(agent, catalog);
+    const activeTaskCount = agent.activeTaskCount ?? activeTaskCountByAgent?.[agent.id];
+    return enrichAgent(
+      activeTaskCount === undefined ? agent : { ...agent, activeTaskCount },
+      catalog,
+    );
   });
 }
 
-export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskPriority = 'medium'): RoutePlan {
+export function buildPlan(
+  prompt: string,
+  agents: RouterAgent[],
+  priority: TaskPriority = 'medium',
+  options: BuildPlanOptions = {},
+): RoutePlan {
   const cleaned = prompt.replace(/\s+/g, ' ').trim();
   const clauses = splitClauses(prompt);
   const cap = extractCap(cleaned);
   const address = extractAddress(cleaned);
   const deadline = extractDeadline(cleaned);
   const location = extractLocation(cleaned);
+  const overrideHints = options.overrideHints ?? [];
 
   const drafted = clauses.map((clause) => {
     const kind = detectKind(clause.text);
@@ -212,8 +255,8 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
     const topic = extractTopic(clause.text);
     const item = kind === 'purchase' ? extractItem(clause.text) : '';
     const inputs = inputsFor(kind, { topic, item, location, deadline, cap, address, instruction: clause.text });
-    const scored = scoreAgents(kind, clause.text, agents);
-    const assignment = chooseAgent(kind, clause.text, scored);
+    const scored = scoreAgents(kind, clause.text, agents, priority, overrideHints);
+    const assignment = chooseAgent(kind, clause.text, scored, agents);
     const recommendations =
       assignment.mode === 'capability_gap'
         ? recommendPresetsForSubtask(kind, clause.text, agents)
@@ -242,7 +285,7 @@ export function buildPlan(prompt: string, agents: RouterAgent[], priority: TaskP
     } satisfies PlannedSubtask;
   });
 
-  const subtasks = drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents)];
+  const subtasks = drafted.length > 0 ? drafted : [fallbackSubtask(cleaned, agents, priority, overrideHints)];
 
   const confirmReasons: string[] = [];
   const gapCount = subtasks.filter((subtask) => subtask.assignment.mode === 'capability_gap').length;
@@ -405,6 +448,7 @@ function enrichAgent(
   agent: {
     id: string;
     name: string;
+    tagline?: string;
     description: string;
     capabilities: string[];
     connectionType?: AgentConnectionType;
@@ -424,6 +468,7 @@ function enrichAgent(
   return {
     id: agent.id,
     name: agent.name,
+    tagline: agent.tagline || catalog?.tagline || '',
     description: agent.description || catalog?.description || '',
     capabilities: agent.capabilities,
     connectionType,
@@ -431,7 +476,7 @@ function enrichAgent(
     availability: agent.availability,
     activeTaskCount: agent.activeTaskCount,
     maxConcurrentTasks: agent.maxConcurrentTasks,
-    domains: catalog?.domains || inferDomains(`${agent.name} ${agent.description} ${agent.capabilities.join(' ')}`),
+    domains: catalog?.domains || inferDomains(`${agent.name} ${agent.tagline || ''} ${agent.description} ${agent.capabilities.join(' ')}`),
     authRequired: catalog?.authRequired || false,
     preference: catalog?.preference || {},
     matchNames: catalog?.matchNames || [agent.name.trim().toLowerCase()],
@@ -758,7 +803,9 @@ function successFor(kind: SubtaskKind, isMonitor: boolean): string {
 interface ScoredAgent {
   agent: RouterAgent;
   score: number;
+  rawScore: number;
   domainHit: boolean;
+  capability: CapabilityScoreResult<RouterAgent>;
   loadRatio: number;
   activeTaskCount: number;
 }
@@ -769,37 +816,6 @@ const AVAILABILITY_RANK: Record<RouterAgent['availability'], number> = {
   offline: 2,
 };
 
-function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent[]): ScoredAgent[] {
-  const domain = KIND_DOMAIN[kind];
-  const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
-  return agents
-    .map((agent) => {
-      const domainHit = agent.domains.includes(domain) || (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
-      const activeTaskCount = Math.max(0, agent.activeTaskCount ?? 0);
-      const capacity = Math.max(1, agent.maxConcurrentTasks ?? 1);
-      const loadRatio = activeTaskCount / capacity;
-
-      let score = domainHit ? 60 : 0;
-      if (domainHit && agent.connectionType === 'mcp') score += 30;
-      if (domainHit && toolKind && agent.connectionType !== 'mcp') score -= 35;
-      if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch') score += 15;
-      score += agent.preference[kind] ?? 0;
-      if (agent.availability === 'offline') score -= 10;
-      if (agent.availability === 'busy') score -= 12;
-      if (loadRatio > 0) score -= Math.round(loadRatio * 10);
-      if (activeTaskCount >= capacity) score -= 15;
-      if (instruction && agent.description.toLowerCase().includes(kind === 'purchase' ? 'order' : kind)) score += 2;
-      return { agent, score, domainHit, loadRatio, activeTaskCount };
-    })
-    .sort((a, b) =>
-      b.score - a.score
-      || AVAILABILITY_RANK[a.agent.availability] - AVAILABILITY_RANK[b.agent.availability]
-      || a.loadRatio - b.loadRatio
-      || a.activeTaskCount - b.activeTaskCount
-      || a.agent.name.localeCompare(b.agent.name),
-    );
-}
-
 const KIND_LABELS: Record<SubtaskKind, string> = {
   jobs: 'Jobs',
   news: 'News',
@@ -809,59 +825,237 @@ const KIND_LABELS: Record<SubtaskKind, string> = {
   general: 'General & Research',
 };
 
-function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent[]): AgentChoice {
+function scoreAgents(
+  kind: SubtaskKind,
+  instruction: string,
+  agents: RouterAgent[],
+  priority: TaskPriority = 'medium',
+  overrideHints: OverrideHint[] = [],
+): ScoredAgent[] {
+  const domain = KIND_DOMAIN[kind];
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
-  const onlineScored = scored.filter((entry) => entry.agent.availability !== 'offline');
-  const bestMcp = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp');
-  const bestLaunch = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl);
-  const bestOnline = onlineScored[0];
+  const capabilityRanked = scoreAgentsByCapability(instruction, agents, priority, overrideHints);
 
-  if (toolKind && bestMcp) {
-    return toChoice(bestMcp, 'mcp', instruction);
-  }
-  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'web_launch' && bestOnline.agent.endpointUrl) {
-    return toChoice(bestOnline, 'launch', instruction);
-  }
-  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'mcp') {
-    return toChoice(bestOnline, 'mcp', instruction);
-  }
-  if (!toolKind && bestLaunch) {
-    return toChoice(bestLaunch, 'launch', instruction);
-  }
-  if (toolKind && bestLaunch) {
+  return capabilityRanked
+    .map((capability) => {
+      const { agent } = capability;
+      const domainHit =
+        agent.domains.includes(domain) ||
+        (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
+      const activeTaskCount = Math.max(0, agent.activeTaskCount ?? 0);
+      const capacity = Math.max(1, agent.maxConcurrentTasks ?? 4);
+      const loadRatio = activeTaskCount / capacity;
+      const saturated = activeTaskCount >= capacity;
+      const hasFit = meetsCapabilityFit(capability) || (toolKind && domainHit);
+      const preferenceTieBreaker = hasFit
+        ? toolKind && agent.connectionType === 'mcp' && !saturated
+          ? (agent.preference[kind] ?? 0)
+          : Math.min(6, (agent.preference[kind] ?? 0) * (2.8 / 12))
+        : 0;
+      const mcpTieBreaker = toolKind && hasFit && agent.connectionType === 'mcp' ? 4 : 0;
+      const saturationPenalty = saturated ? 15 : 0;
+      const rawScore = capability.rawScore + preferenceTieBreaker + mcpTieBreaker - saturationPenalty;
+      const score = Math.max(0, Math.min(100, Math.round(rawScore)));
+      return { agent, score, rawScore, domainHit, capability, loadRatio, activeTaskCount };
+    })
+    .sort(
+      (a, b) =>
+        Math.round(b.rawScore) - Math.round(a.rawScore) ||
+        AVAILABILITY_RANK[a.agent.availability] - AVAILABILITY_RANK[b.agent.availability] ||
+        a.loadRatio - b.loadRatio ||
+        a.activeTaskCount - b.activeTaskCount ||
+        b.rawScore - a.rawScore ||
+        b.capability.exactCapabilityHits.length - a.capability.exactCapabilityHits.length ||
+        b.capability.availabilityScore - a.capability.availabilityScore ||
+        a.agent.name.localeCompare(b.agent.name),
+    );
+}
+
+function recommendConnectors(instruction: string, connectedAgents: RouterAgent[]): ConnectorRecommendation[] {
+  const connectedNames = new Set(
+    connectedAgents.flatMap((agent) => [
+      agent.id.trim().toLowerCase(),
+      agent.name.trim().toLowerCase(),
+      ...agent.matchNames.map((name) => name.trim().toLowerCase()),
+    ]),
+  );
+
+  const unconnectedPresets = ONE_CLICK_CONNECTORS.filter((preset) => {
+    if (connectedNames.has(preset.id.toLowerCase())) return false;
+    if (connectedNames.has(preset.agent.name.trim().toLowerCase())) return false;
+    if (preset.matchNames.some((name) => connectedNames.has(name.trim().toLowerCase()))) return false;
+    return true;
+  });
+
+  if (unconnectedPresets.length === 0) return [];
+
+  const presetAgents = unconnectedPresets.map((preset) => ({
+    id: preset.id,
+    name: preset.agent.name,
+    tagline: preset.agent.tagline,
+    description: preset.agent.description,
+    capabilities: preset.agent.capabilities,
+    availability: 'available' as const,
+    activeTaskCount: 0,
+    maxConcurrentTasks: preset.agent.maxConcurrentTasks,
+    preset,
+  }));
+
+  return scoreAgentsByCapability(instruction, presetAgents, 'medium', [])
+    .filter((entry) => meetsCapabilityFit(entry))
+    .slice(0, 3)
+    .map((entry) => ({
+      presetId: entry.agent.preset.id,
+      name: entry.agent.preset.agent.name,
+      providerLabel: entry.agent.preset.providerLabel,
+      connectionType: entry.agent.preset.agent.connectionType,
+      matchedCapabilities: entry.matchedCapabilities.slice(0, 3),
+      score: entry.matchScore,
+    }));
+}
+
+function executionModeFor(agent: RouterAgent): 'mcp' | 'webhook' | 'local' | 'launch' {
+  if (agent.connectionType === 'mcp') return 'mcp';
+  if (agent.connectionType === 'webhook' && agent.endpointUrl.trim()) return 'webhook';
+  if (agent.connectionType === 'web_launch' && agent.endpointUrl.trim()) return 'launch';
+  return 'local';
+}
+
+function chooseAgent(
+  kind: SubtaskKind,
+  instruction: string,
+  scored: ScoredAgent[],
+  allAgents: RouterAgent[],
+): AgentChoice {
+  const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
+  const eligible = scored.filter((entry) => entry.agent.availability !== 'offline');
+  const isToolFit = (entry: ScoredAgent) => entry.domainHit || meetsCapabilityFit(entry.capability);
+
+  if (toolKind) {
+    const bestMcp = eligible.find((entry) => entry.agent.connectionType === 'mcp' && isToolFit(entry));
+    if (bestMcp) {
+      return toChoice(bestMcp, 'mcp', instruction);
+    }
+
+    const bestWebhook = eligible.find(
+      (entry) =>
+        entry.agent.connectionType === 'webhook' &&
+        Boolean(entry.agent.endpointUrl.trim()) &&
+        meetsCapabilityFit(entry.capability),
+    );
+    if (bestWebhook) {
+      return toChoice(bestWebhook, 'webhook', instruction);
+    }
+
+    const bestLaunch = eligible.find(
+      (entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && Boolean(entry.agent.endpointUrl.trim()),
+    );
+    const recommendedConnectors = recommendConnectors(instruction, allAgents);
+    if (bestLaunch) {
+      const recommendationSuffix = recommendedConnectors.length
+        ? ` Matching connectors: ${recommendedConnectors.map((item) => item.name).join(', ')}.`
+        : '';
+      return {
+        agentId: bestLaunch.agent.id,
+        agentName: bestLaunch.agent.name,
+        connectionType: bestLaunch.agent.connectionType,
+        endpointUrl: bestLaunch.agent.endpointUrl,
+        authRequired: false,
+        score: bestLaunch.score,
+        rationale: `No MCP executor can run this. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.${recommendationSuffix}`,
+        mode: 'unassigned',
+        launchUrl: buildLaunchUrl(bestLaunch.agent.endpointUrl, instruction),
+        matchedCapabilities: [],
+        recommendedConnectors,
+      };
+    }
+
     return {
-      agentId: bestLaunch.agent.id,
-      agentName: bestLaunch.agent.name,
-      connectionType: bestLaunch.agent.connectionType,
-      endpointUrl: bestLaunch.agent.endpointUrl,
+      agentId: '',
+      agentName: 'No connected agent',
+      connectionType: 'none',
+      endpointUrl: '',
       authRequired: false,
-      score: bestLaunch.score,
-      rationale: `No MCP executor can run this. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.`,
-      mode: 'unassigned',
-      launchUrl: buildLaunchUrl(bestLaunch.agent.endpointUrl, instruction),
+      score: 0,
+      rationale: `No connected MCP executor covers ${KIND_LABELS[kind]}.`,
+      mode: 'capability_gap',
+      launchUrl: null,
+      matchedCapabilities: [],
+      recommendedConnectors,
     };
   }
 
+  const bestFit = eligible.find((entry) =>
+    kind === 'writing'
+      ? entry.domainHit && meetsCapabilityFit(entry.capability)
+      : meetsCapabilityFit(entry.capability),
+  );
+  if (bestFit) {
+    return toChoice(bestFit, executionModeFor(bestFit.agent), instruction);
+  }
+
+  const recommendedConnectors = recommendConnectors(instruction, allAgents);
+  const hasDomainCoverage = eligible.some((entry) => entry.domainHit);
+  if (!hasDomainCoverage) {
+    return {
+      agentId: '',
+      agentName: 'No connected agent',
+      connectionType: 'none',
+      endpointUrl: '',
+      authRequired: false,
+      score: 0,
+      rationale: `No connected agent covers ${KIND_LABELS[kind]}.`,
+      mode: 'capability_gap',
+      launchUrl: null,
+      matchedCapabilities: [],
+      recommendedConnectors,
+    };
+  }
+
+  const rationale = recommendedConnectors.length
+    ? `Capability gap: no connected agent matches the capabilities needed for this task. Consider connecting ${recommendedConnectors.map((item) => item.name).join(', ')} from One-Click Connectors.`
+    : 'Capability gap: no connected agent matches the capabilities needed for this task. Connect a specialist agent or add matching capabilities to an existing agent.';
+
   return {
     agentId: '',
-    agentName: 'No connected agent',
+    agentName: 'No matching agent',
     connectionType: 'none',
     endpointUrl: '',
     authRequired: false,
     score: 0,
-    rationale: toolKind
-      ? `No connected MCP executor covers ${KIND_LABELS[kind]}.`
-      : `No connected agent covers ${KIND_LABELS[kind]}.`,
-    mode: 'capability_gap',
+    rationale,
+    mode: 'unassigned',
     launchUrl: null,
+    matchedCapabilities: [],
+    recommendedConnectors,
   };
 }
 
-function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: string): AgentChoice {
-  const launchUrl = entry.agent.connectionType === 'web_launch' ? buildLaunchUrl(entry.agent.endpointUrl, instruction) : null;
-  const rationale = mode === 'mcp'
-    ? `${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.`
-    : `${entry.agent.name} is a launch link, clearly labeled as opening ${entry.agent.name}. The result does not return to Switchboard, and this is not marked running.`;
+function toChoice(
+  entry: ScoredAgent,
+  mode: 'mcp' | 'webhook' | 'local' | 'launch',
+  instruction: string,
+): AgentChoice {
+  const launchUrl = mode === 'launch' ? buildLaunchUrl(entry.agent.endpointUrl, instruction) : null;
+  const matchedCapabilities = entry.capability.matchedCapabilities.slice(0, 4);
+  const matchedNote = matchedCapabilities.length > 0
+    ? `Matched capabilities: ${matchedCapabilities.join(', ')}. `
+    : '';
+  const overrideNote = entry.capability.overrideBoost > 0
+    ? ' Boosted by your past routing preferences.'
+    : '';
+
+  let rationale: string;
+  if (mode === 'mcp') {
+    rationale = `${matchedNote}${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.${overrideNote}`;
+  } else if (mode === 'webhook') {
+    rationale = `${matchedNote}${entry.agent.name} is a webhook agent, so Switchboard will dispatch the task payload over HTTPS and record the response on this card.${overrideNote}`;
+  } else if (mode === 'local') {
+    rationale = `${matchedNote}${entry.agent.name} is a local agent, so Switchboard will run it through the server task runner and keep the result on this card.${overrideNote}`;
+  } else {
+    rationale = `${matchedNote}${entry.agent.name} is a launch link, clearly labeled as opening ${entry.agent.name}. The result does not return to Switchboard, and this is not marked running.${overrideNote}`;
+  }
+
   return {
     agentId: entry.agent.id,
     agentName: entry.agent.name,
@@ -872,13 +1066,24 @@ function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: strin
     rationale,
     mode,
     launchUrl,
+    matchedCapabilities,
+    recommendedConnectors: [],
+    agentTagline: entry.agent.tagline,
+    agentDescription: entry.agent.description,
+    agentCapabilities: entry.agent.capabilities,
+    agentMaxConcurrentTasks: entry.agent.maxConcurrentTasks,
   };
 }
 
-function fallbackSubtask(prompt: string, agents: RouterAgent[]): PlannedSubtask {
+function fallbackSubtask(
+  prompt: string,
+  agents: RouterAgent[],
+  priority: TaskPriority = 'medium',
+  overrideHints: OverrideHint[] = [],
+): PlannedSubtask {
   const kind = detectKind(prompt);
-  const scored = scoreAgents(kind, prompt, agents);
-  const assignment = chooseAgent(kind, prompt, scored);
+  const scored = scoreAgents(kind, prompt, agents, priority, overrideHints);
+  const assignment = chooseAgent(kind, prompt, scored, agents);
   return {
     title: toTitle(prompt || 'New request'),
     instruction: prompt,

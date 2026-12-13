@@ -4,12 +4,14 @@ import type { ConnectorPreset } from '../lib/agentConnectors';
 import { filterPlanToCoveredSubtasks } from '../lib/promptRuns';
 import { InlineFeedback } from './InlineFeedback';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
+import type { OverrideHint } from '../lib/capabilityScoring';
 import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
   activeTaskCountByAgent?: Record<string, number>;
+  overrideHints?: OverrideHint[];
   draftPrompt: string;
   draftPriority: TaskPriority;
   onDraftPromptChange: (value: string) => void;
@@ -23,6 +25,7 @@ interface TaskCommandBarProps {
 export function TaskCommandBar({
   agents,
   activeTaskCountByAgent,
+  overrideHints,
   draftPrompt,
   draftPriority,
   onDraftPromptChange,
@@ -35,23 +38,28 @@ export function TaskCommandBar({
   const [pendingReview, setPendingReview] = useState<{ prompt: string; priority: TaskPriority } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const roster = useMemo(
-    () => rosterForRouting(agents.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      description: agent.description,
-      capabilities: agent.capabilities,
-      connectionType: agent.connectionType,
-      endpointUrl: agent.endpointUrl,
-      availability: agent.availability,
-      maxConcurrentTasks: agent.maxConcurrentTasks,
-      activeTaskCount: activeTaskCountByAgent?.[agent.id] ?? 0,
-    }))),
+    () =>
+      rosterForRouting(
+        agents.map((agent) => ({
+          id: agent.id,
+          name: agent.name,
+          tagline: agent.tagline,
+          description: agent.description,
+          capabilities: agent.capabilities,
+          connectionType: agent.connectionType,
+          endpointUrl: agent.endpointUrl,
+          availability: agent.availability,
+          maxConcurrentTasks: agent.maxConcurrentTasks,
+          activeTaskCount: activeTaskCountByAgent?.[agent.id] ?? 0,
+        })),
+        activeTaskCountByAgent,
+      ),
     [agents, activeTaskCountByAgent],
   );
 
   const plan = useMemo(
-    () => (pendingReview ? buildPlan(pendingReview.prompt, roster, pendingReview.priority) : null),
-    [pendingReview, roster],
+    () => (pendingReview ? buildPlan(pendingReview.prompt, roster, pendingReview.priority, { overrideHints }) : null),
+    [pendingReview, roster, overrideHints],
   );
 
   const coveredCount = useMemo(
@@ -71,7 +79,7 @@ export function TaskCommandBar({
       setPendingReview(null);
       return;
     }
-    const next = buildPlan(trimmed, roster, priority);
+    const next = buildPlan(trimmed, roster, priority, { overrideHints });
     setErrorMessage(null);
     if (next.needsConfirm) {
       setPendingReview({ prompt: trimmed, priority });
@@ -240,6 +248,34 @@ export function TaskCommandBar({
 
                   <p className="mt-1 sm:ml-7 text-xs text-slate-600">{subtask.assignment.rationale}</p>
 
+                  {subtask.assignment.matchedCapabilities && subtask.assignment.matchedCapabilities.length > 0 && (
+                    <div className="mt-2 sm:ml-7 flex flex-wrap gap-1.5">
+                      {subtask.assignment.matchedCapabilities.map((cap) => (
+                        <span
+                          key={cap}
+                          className="text-[11px] font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5"
+                        >
+                          {cap}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {subtask.assignment.mode === 'unassigned' &&
+                    subtask.assignment.recommendedConnectors &&
+                    subtask.assignment.recommendedConnectors.length > 0 && (
+                      <div className="mt-2 sm:ml-7 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                        <span className="font-semibold">Suggested connectors: </span>
+                        {subtask.assignment.recommendedConnectors
+                          .map((connector) =>
+                            connector.matchedCapabilities.length > 0
+                              ? `${connector.name} (${connector.matchedCapabilities.join(', ')})`
+                              : connector.name,
+                          )
+                          .join(' · ')}
+                      </div>
+                    )}
+
                   {isGap && subtask.recommendations.length > 0 && (
                     <div className="mt-3 sm:ml-7 bg-slate-50/80 border border-slate-200 rounded-xl p-3">
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
@@ -355,6 +391,12 @@ function ConnectionBadge({ mode, name }: { mode: RoutePlan['subtasks'][number]['
       </span>
     );
   }
+  if (mode === 'webhook') {
+    return <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-1.5 py-0.5">{name} · Webhook</span>;
+  }
+  if (mode === 'local') {
+    return <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-1.5 py-0.5">{name} · Local</span>;
+  }
   if (mode === 'launch') {
     return (
       <span className="text-[11px] font-semibold text-violet-800 bg-violet-50 border border-violet-200 rounded-full px-2.5 py-0.5">
@@ -364,7 +406,7 @@ function ConnectionBadge({ mode, name }: { mode: RoutePlan['subtasks'][number]['
   }
   return (
     <span className="text-[11px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-full px-2.5 py-0.5">
-      No MCP executor
+      No matching executor
     </span>
   );
 }

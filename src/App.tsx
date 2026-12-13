@@ -358,6 +358,15 @@ export default function App() {
     return counts;
   }, [activeTasksByAgent]);
 
+  const overrideHints = useMemo(
+    () =>
+      logs
+        .filter((l) => l.wasOverridden)
+        .slice(0, 40)
+        .map((l) => ({ prompt: l.prompt, assignedAgentId: l.assignedAgentId })),
+    [logs],
+  );
+
   const totalRunningTasks = useMemo(
     () => tasks.filter((t) => t.status !== 'completed').length,
     [tasks],
@@ -878,6 +887,7 @@ export default function App() {
               <TaskCommandBar
                 agents={agents}
                 activeTaskCountByAgent={activeTaskCountByAgent}
+                overrideHints={overrideHints}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}
