@@ -76,10 +76,62 @@ for (const group of TERM_GROUPS) {
 
 const taskRuns = new Map<string, TaskRunRecord>();
 
-function jsonResponse(data: unknown, status = 200): Response {
+const SESSION_COOKIE = 'sb_cf_session';
+
+function parseCookies(cookieHeader: string | null): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      result[k] = decodeURIComponent(v);
+    }
+  }
+  return result;
+}
+
+function getAuthenticatedUser(request: Request): {
+  uid: string;
+  email: string;
+  displayName: string;
+  provider: 'cloudflare_access' | 'cloudflare_session';
+} | null {
+  const cfAccessEmail = request.headers.get('Cf-Access-Authenticated-User-Email')?.trim();
+  if (cfAccessEmail) {
+    const uid = `cf_${cfAccessEmail.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+    return {
+      uid,
+      email: cfAccessEmail,
+      displayName: cfAccessEmail.split('@')[0] || 'Workspace Owner',
+      provider: 'cloudflare_access',
+    };
+  }
+
+  const cookies = parseCookies(request.headers.get('Cookie'));
+  const raw = cookies[SESSION_COOKIE];
+  if (!raw) return null;
+  try {
+    const decoded = JSON.parse(atob(raw)) as { email?: string; displayName?: string };
+    const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
+    if (!email || !email.includes('@')) return null;
+    const uid = `cf_${email.replace(/[^a-z0-9]/g, '_')}`;
+    return {
+      uid,
+      email,
+      displayName: (decoded.displayName || email.split('@')[0] || 'Workspace Owner').slice(0, 100),
+      provider: 'cloudflare_session',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...extraHeaders },
   });
 }
 
@@ -202,6 +254,41 @@ export default {
 
     if (pathname === '/api/health' && request.method === 'GET') {
       return jsonResponse({ ok: true, providers: getProviders(env) });
+    }
+
+    if (pathname === '/api/auth/me' && request.method === 'GET') {
+      return jsonResponse({ user: getAuthenticatedUser(request) });
+    }
+
+    if (pathname === '/api/auth/login' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as { email?: string; displayName?: string };
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return jsonResponse({ error: 'Please enter a valid email address.' }, 400);
+      }
+      const displayName = (typeof body.displayName === 'string' ? body.displayName.trim() : '') || email.split('@')[0];
+      const payload = btoa(JSON.stringify({ email, displayName: displayName.slice(0, 100) }));
+      const uid = `cf_${email.replace(/[^a-z0-9]/g, '_')}`;
+      const isHttps = url.protocol === 'https:';
+      const cookie = `${SESSION_COOKIE}=${encodeURIComponent(payload)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`;
+      return jsonResponse(
+        {
+          user: {
+            uid,
+            email,
+            displayName: displayName.slice(0, 100),
+            provider: 'cloudflare_session',
+          },
+        },
+        200,
+        { 'Set-Cookie': cookie },
+      );
+    }
+
+    if (pathname === '/api/auth/logout' && request.method === 'POST') {
+      const isHttps = url.protocol === 'https:';
+      const cookie = `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`;
+      return jsonResponse({ ok: true }, 200, { 'Set-Cookie': cookie });
     }
 
     if (pathname === '/api/route-task' && request.method === 'POST') {
