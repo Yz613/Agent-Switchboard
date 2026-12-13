@@ -297,7 +297,7 @@ export function AgentDetailView({
               onChange={(e) =>
                 void onChangeAvailability(agent.id, e.target.value as AvailabilityStatus)
               }
-              className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+              className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:border-blue-600 cursor-pointer"
             >
               <option value="available">Available</option>
               <option value="busy">Busy</option>
@@ -395,7 +395,7 @@ export function AgentDetailView({
                   aria-label="Connection type"
                   value={linkType}
                   onChange={(e) => setLinkType(e.target.value as 'web_launch' | 'webhook' | 'mcp')}
-                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                 >
                   <option value="web_launch">Launch link</option>
                   <option value="mcp">MCP executor</option>
@@ -412,7 +412,7 @@ export function AgentDetailView({
                         ? 'https://mcp.example.com/mcp'
                         : 'https://grok.com/?q={{prompt}}'
                   }
-                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
                 />
                 <button
                   type="button"
@@ -571,14 +571,14 @@ export function AgentDetailView({
             maxLength={1000}
             placeholder={`Assign a task directly to ${agent.name}...`}
             aria-label={`Assign a task directly to ${agent.name}`}
-            className="flex-1 h-9 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+            className="flex-1 h-9 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
           />
           <div className="flex items-center gap-2 shrink-0">
             <select
               aria-label="Direct task priority"
               value={newTaskPriority}
               onChange={(e) => setNewTaskPriority(e.target.value as TaskPriority)}
-              className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+              className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus:border-blue-600 cursor-pointer"
             >
               <option value="low">Low</option>
               <option value="medium">Normal</option>
@@ -763,7 +763,7 @@ export function AgentDetailView({
                                 setBusyTaskId(null);
                               }
                             }}
-                            className="h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                            className="h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                           >
                             {allAgents.map((opt) => (
                               <option key={opt.id} value={opt.id}>

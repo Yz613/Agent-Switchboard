@@ -73,7 +73,7 @@ export function TaskCommandBar({
         }}
         className="mt-5"
       >
-        <div className="bg-white border border-slate-300 rounded-2xl shadow-xs focus-within:border-blue-600 focus-within:ring-4 focus-within:ring-blue-600/10 transition-all">
+        <div className="bg-white border border-slate-300 rounded-2xl shadow-xs focus-within:border-blue-600 focus-within:ring-4 focus-within:ring-blue-600/10 has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-[var(--focus-ring-color)] has-[input:focus-visible]:outline-offset-[var(--focus-ring-offset)] transition-all">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 p-2 sm:pl-4">
             <input
               type="text"
@@ -82,7 +82,7 @@ export function TaskCommandBar({
               maxLength={1000}
               placeholder="Find me a new job, monitor news about X, and order Y on Amazon"
               aria-label="Describe what you want done"
-              className="w-full py-2 text-sm sm:text-base text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none"
+              className="w-full py-2 text-sm sm:text-base text-slate-900 placeholder:text-slate-400 bg-transparent focus-visible:outline-2 focus-visible:outline-transparent"
             />
             <div className="flex items-center justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 shrink-0">
               <label htmlFor="router-priority" className="sr-only">Task priority</label>
@@ -90,7 +90,7 @@ export function TaskCommandBar({
                 id="router-priority"
                 value={draftPriority}
                 onChange={(event) => onDraftPriorityChange(event.target.value as TaskPriority)}
-                className="h-10 px-3 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600 cursor-pointer"
+                className="h-10 px-3 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl focus:border-blue-600 cursor-pointer"
               >
                 <option value="low">Low</option>
                 <option value="medium">Normal</option>

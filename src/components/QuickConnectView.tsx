@@ -308,7 +308,7 @@ export function QuickConnectView({
                         [agent.id]: e.target.value as 'web_launch' | 'webhook' | 'mcp',
                       }))
                     }
-                    className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                    className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                   >
                     <option value="web_launch">Launch link</option>
                     <option value="mcp">MCP executor</option>
@@ -325,7 +325,7 @@ export function QuickConnectView({
                         ? 'https://hooks.example.com/agent'
                         : 'https://your-agent.app/?q={{prompt}}'
                     }
-                    className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                    className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
                   />
                   <button
                     type="button"
@@ -405,7 +405,7 @@ export function QuickConnectView({
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
                 placeholder="e.g., Muse, Instinct, Ops Bot"
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
             <div>
@@ -419,7 +419,7 @@ export function QuickConnectView({
                 value={customTagline}
                 onChange={(e) => setCustomTagline(e.target.value)}
                 placeholder="e.g., Creative copy & launch campaigns"
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
             <div>
@@ -439,7 +439,7 @@ export function QuickConnectView({
                       ? 'https://mcp.example.com/mcp'
                       : 'https://chatgpt.com/g/g-custom-id'
                 }
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
           </div>
