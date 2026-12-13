@@ -40,7 +40,7 @@ interface RoutingAlternative {
 type RunExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'launched' | 'cancelled';
 type RunnerMode = 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'web_launch' | 'local';
 
-export interface TaskRunRecord {
+interface TaskRunRecord {
   taskId: string;
   agentId: string;
   agentName: string;
@@ -62,7 +62,7 @@ export interface TaskRunRecord {
   logs: { at: string; message: string }[];
 }
 
-export type TaskRunSummary = Omit<TaskRunRecord, 'output' | 'prompt' | 'logs'>;
+type TaskRunSummary = Omit<TaskRunRecord, 'output' | 'prompt' | 'logs'>;
 
 interface QueuedRunJob {
   taskId: string;
@@ -110,9 +110,23 @@ for (const group of TERM_GROUPS) {
   for (const term of group) TERM_TO_GROUP.set(term, canonical);
 }
 
-export const MAX_TASK_RUNS = 200;
 const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
-export const taskRuns = new Map<string, TaskRunRecord>();
+const MAX_TASK_RUNS = 200;
+const PERSIST_DEBOUNCE_MS = 250;
+const TERMINAL_RUN_STATUSES = new Set<RunExecutionStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+  'launched',
+]);
+
+let runsFilePath = RUNS_FILE;
+let persistDebounceMs = PERSIST_DEBOUNCE_MS;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
+let persistInFlight: Promise<void> | null = null;
+
+const taskRuns = new Map<string, TaskRunRecord>();
 const activeControllers = new Map<string, AbortController>();
 const runningCountByAgent = new Map<string, number>();
 const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
@@ -127,7 +141,7 @@ function getStartedAtMs(run: TaskRunRecord): number {
   return Number.isNaN(ts) ? 0 : ts;
 }
 
-export function upsertTaskRun(run: TaskRunRecord): void {
+function upsertTaskRun(run: TaskRunRecord): void {
   taskRuns.set(run.taskId, run);
   if (taskRuns.size <= MAX_TASK_RUNS) return;
 
@@ -141,7 +155,7 @@ export function upsertTaskRun(run: TaskRunRecord): void {
   }
 }
 
-export function toTaskRunSummary(run: TaskRunRecord): TaskRunSummary {
+function toTaskRunSummary(run: TaskRunRecord): TaskRunSummary {
   const summary: TaskRunSummary = {
     taskId: run.taskId,
     agentId: run.agentId,
@@ -184,10 +198,66 @@ function broadcastRunEvent(event: string, data: unknown) {
   }
 }
 
+function compareRunsByStartedAtDesc(a: TaskRunRecord, b: TaskRunRecord): number {
+  if (b.startedAt === a.startedAt) return 0;
+  return b.startedAt > a.startedAt ? 1 : -1;
+}
+
+function getSortedRuns(): TaskRunRecord[] {
+  return [...taskRuns.values()].sort(compareRunsByStartedAtDesc);
+}
+
+function toRunSummary(run: TaskRunRecord): TaskRunRecord {
+  if (run.output === undefined) return run;
+  const { output: _omitted, ...summary } = run;
+  return summary;
+}
+
+function pruneTaskRuns(maxEntries = MAX_TASK_RUNS): void {
+  if (taskRuns.size <= maxEntries) return;
+
+  let overflow = taskRuns.size - maxEntries;
+  const terminalRuns: TaskRunRecord[] = [];
+  const activeRuns: TaskRunRecord[] = [];
+
+  for (const run of taskRuns.values()) {
+    if (TERMINAL_RUN_STATUSES.has(run.status)) {
+      terminalRuns.push(run);
+    } else {
+      activeRuns.push(run);
+    }
+  }
+
+  terminalRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
+  for (const run of terminalRuns) {
+    if (overflow <= 0) break;
+    taskRuns.delete(run.taskId);
+    overflow -= 1;
+  }
+
+  if (overflow > 0) {
+    activeRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
+    for (const run of activeRuns) {
+      if (overflow <= 0) break;
+      taskRuns.delete(run.taskId);
+      overflow -= 1;
+    }
+  }
+}
+
+function configureRunPersistence(options: { filePath?: string; debounceMs?: number }) {
+  if (options.filePath !== undefined) {
+    runsFilePath = options.filePath;
+  }
+  if (options.debounceMs !== undefined) {
+    persistDebounceMs = options.debounceMs;
+  }
+}
+
 function loadPersistedRuns() {
   try {
-    if (!fs.existsSync(RUNS_FILE)) return;
-    const raw = fs.readFileSync(RUNS_FILE, 'utf8');
+    if (!fs.existsSync(runsFilePath)) return;
+    const raw = fs.readFileSync(runsFilePath, 'utf8');
     const parsed = JSON.parse(raw) as TaskRunRecord[];
     if (Array.isArray(parsed)) {
       for (const run of parsed.slice(0, MAX_TASK_RUNS)) {
@@ -200,21 +270,59 @@ function loadPersistedRuns() {
           upsertTaskRun(run);
         }
       }
+      pruneTaskRuns();
     }
   } catch (err) {
     console.warn('Could not load persisted runs:', err);
   }
 }
 
-function persistRuns() {
-  try {
-    const items = [...taskRuns.values()]
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .slice(0, MAX_TASK_RUNS);
-    fs.writeFileSync(RUNS_FILE, JSON.stringify(items, null, 2), 'utf8');
-  } catch (err) {
-    console.warn('Could not persist runs:', err);
+async function flushPersistedRuns(): Promise<void> {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
   }
+
+  if (persistInFlight) {
+    await persistInFlight;
+    if (!persistDirty) return;
+  }
+
+  if (!persistDirty) return;
+
+  persistInFlight = (async () => {
+    while (persistDirty) {
+      persistDirty = false;
+      if (persistTimer) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+      }
+      try {
+        const items = getSortedRuns().slice(0, MAX_TASK_RUNS);
+        const tmpFile = `${runsFilePath}.tmp`;
+        await fs.promises.writeFile(tmpFile, JSON.stringify(items), 'utf8');
+        await fs.promises.rename(tmpFile, runsFilePath);
+      } catch (err) {
+        console.warn('Could not persist runs:', err);
+      }
+    }
+  })();
+
+  try {
+    await persistInFlight;
+  } finally {
+    persistInFlight = null;
+  }
+}
+
+function persistRuns() {
+  persistDirty = true;
+  if (persistTimer || persistInFlight) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void flushPersistedRuns();
+  }, persistDebounceMs);
+  persistTimer.unref?.();
 }
 
 function updateRun(run: TaskRunRecord, logMessage?: string) {
@@ -775,7 +883,7 @@ function enqueueTaskRun(
   return run;
 }
 
-export function createApiApp() {
+function createApp() {
   const app = express();
 
   app.use(express.json({ limit: '256kb' }));
@@ -962,9 +1070,7 @@ export function createApiApp() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const runs = [...taskRuns.values()]
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .map(toTaskRunSummary);
+    const runs = getSortedRuns().map(toTaskRunSummary);
     const providers = getConfiguredProviders();
     res.write(
       `event: snapshot\ndata: ${JSON.stringify({
@@ -991,9 +1097,7 @@ export function createApiApp() {
   });
 
   app.get('/api/runs', (_req, res) => {
-    const runs = [...taskRuns.values()]
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .map(toTaskRunSummary);
+    const runs = getSortedRuns().map(toTaskRunSummary);
     const providers = getConfiguredProviders();
     res.json({
       runs,
@@ -1222,7 +1326,8 @@ export function createApiApp() {
 }
 
 async function startServer() {
-  const app = createApiApp();
+  loadPersistedRuns();
+  const app = createApp();
   const port = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV !== 'production') {
@@ -1245,18 +1350,59 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Switchboard server listening on http://0.0.0.0:${port}`);
   });
+
+  let shuttingDown = false;
+  const handleShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // Ignore already-closed SSE responses
+      }
+    }
+    sseClients.clear();
+    void flushPersistedRuns().finally(() => {
+      server.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 1000).unref();
+    });
+  };
+
+  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', handleShutdown);
 }
 
-const isMainModule =
-  typeof process.argv[1] === 'string' && path.resolve(process.argv[1]) === path.resolve(__filename);
+const isDirectRun =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
 
-if (isMainModule) {
-  loadPersistedRuns();
+if (isDirectRun) {
   startServer().catch((err) => {
     console.error('Failed to start Switchboard server:', err);
     process.exit(1);
   });
 }
+
+export {
+  MAX_TASK_RUNS,
+  PERSIST_DEBOUNCE_MS,
+  compareRunsByStartedAtDesc,
+  configureRunPersistence,
+  createApp,
+  createApp as createApiApp,
+  flushPersistedRuns,
+  loadPersistedRuns,
+  persistRuns,
+  pruneTaskRuns,
+  taskRuns,
+  toRunSummary,
+  toTaskRunSummary,
+  updateRun,
+  upsertTaskRun,
+};
+export type { RunExecutionStatus, RunnerMode, TaskRunRecord, TaskRunSummary };

@@ -22,6 +22,8 @@ import {
 } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
 import { AgentRecord, ProviderStatusMap, TaskRecord, TaskRunRecord, TaskStatus } from '../types';
+import { DisclosureButton } from './ui/DisclosureButton';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 type TaskFilter = 'all' | 'running' | 'queued' | 'completed' | 'failed';
 
@@ -31,6 +33,7 @@ interface TaskRunsViewProps {
   runsByTaskId: Record<string, TaskRunRecord>;
   providers: ProviderStatusMap;
   onHydrateRun?: (run: TaskRunRecord) => void;
+  onRunLoaded?: (run: TaskRunRecord) => void;
   onRunTask: (task: TaskRecord, agent: AgentRecord, launchedInBrowser?: boolean) => Promise<void>;
   onCancelRun: (taskId: string) => Promise<void>;
   onChainToAgent: (sourceTask: TaskRecord, output: string, targetAgent: AgentRecord) => Promise<void>;
@@ -54,6 +57,7 @@ export function TaskRunsView({
   runsByTaskId,
   providers,
   onHydrateRun,
+  onRunLoaded,
   onRunTask,
   onCancelRun,
   onChainToAgent,
@@ -66,57 +70,16 @@ export function TaskRunsView({
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [startingTaskId, setStartingTaskId] = useState<string | null>(null);
-  const [loadingDetailTaskId, setLoadingDetailTaskId] = useState<string | null>(null);
-  const [localDetailsByTaskId, setLocalDetailsByTaskId] = useState<Record<string, TaskRunRecord>>({});
+  const [loadedRunsByTaskId, setLoadedRunsByTaskId] = useState<Record<string, TaskRunRecord>>({});
+  const [loadingRunByTaskId, setLoadingRunByTaskId] = useState<Record<string, boolean>>({});
+  const [runLoadErrorByTaskId, setRunLoadErrorByTaskId] = useState<Record<string, string>>({});
+  const [fetchedRunKeyByTaskId, setFetchedRunKeyByTaskId] = useState<Record<string, string>>({});
   const expandedTaskIdRef = useRef<string | null>(null);
-  const detailRequestIdRef = useRef(0);
+  const detailRequestIdRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     expandedTaskIdRef.current = expandedTaskId;
   }, [expandedTaskId]);
-
-  const handleToggleExpand = (taskId: string) => {
-    if (expandedTaskIdRef.current === taskId) {
-      expandedTaskIdRef.current = null;
-      setExpandedTaskId(null);
-      setLoadingDetailTaskId(null);
-      return;
-    }
-
-    expandedTaskIdRef.current = taskId;
-    setExpandedTaskId(taskId);
-
-    const run = runsByTaskId[taskId] ?? localDetailsByTaskId[taskId];
-    if (!run || run.output !== undefined || run.logs !== undefined) {
-      setLoadingDetailTaskId(null);
-      return;
-    }
-
-    const requestId = ++detailRequestIdRef.current;
-    setLoadingDetailTaskId(taskId);
-
-    void fetchTaskRunDetail(taskId)
-      .then((detail) => {
-        if (expandedTaskIdRef.current !== taskId || detailRequestIdRef.current !== requestId) {
-          return;
-        }
-        if (detail) {
-          if (onHydrateRun) {
-            onHydrateRun(detail);
-          } else {
-            setLocalDetailsByTaskId((prev) => ({ ...prev, [taskId]: detail }));
-          }
-        }
-      })
-      .catch(() => {
-        // Fallback to empty/error output state without throwing
-      })
-      .finally(() => {
-        if (detailRequestIdRef.current === requestId) {
-          setLoadingDetailTaskId((prev) => (prev === taskId ? null : prev));
-        }
-      });
-  };
 
   const activeProviderNames = useMemo(
     () =>
@@ -164,6 +127,95 @@ export function TaskRunsView({
     });
   }, [tasks, runsByTaskId, filter]);
 
+  const getMergedRun = (taskId: string): TaskRunRecord | undefined => {
+    const base = runsByTaskId[taskId];
+    const loaded = loadedRunsByTaskId[taskId];
+    if (!base) return loaded;
+    if (loaded && loaded.startedAt === base.startedAt) {
+      return {
+        ...base,
+        ...(base.prompt === undefined && loaded.prompt !== undefined ? { prompt: loaded.prompt } : {}),
+        ...(base.output === undefined && loaded.output !== undefined ? { output: loaded.output } : {}),
+        ...(base.logs === undefined && loaded.logs !== undefined ? { logs: loaded.logs } : {}),
+      };
+    }
+    return base;
+  };
+
+  const handleToggleExpand = (taskId: string) => {
+    if (expandedTaskIdRef.current === taskId) {
+      expandedTaskIdRef.current = null;
+      setExpandedTaskId(null);
+      return;
+    }
+    expandedTaskIdRef.current = taskId;
+    setExpandedTaskId(taskId);
+
+    const run = getMergedRun(taskId);
+    if (
+      !run ||
+      run.output !== undefined ||
+      run.logs !== undefined ||
+      run.status === 'running' ||
+      run.status === 'queued' ||
+      loadingRunByTaskId[taskId]
+    ) {
+      return;
+    }
+
+    const fetchKey = `${run.startedAt}:${run.status}`;
+    if (fetchedRunKeyByTaskId[taskId] === fetchKey) {
+      return;
+    }
+
+    const requestId = (detailRequestIdRef.current[taskId] ?? 0) + 1;
+    detailRequestIdRef.current[taskId] = requestId;
+
+    setLoadingRunByTaskId((prev) => ({ ...prev, [taskId]: true }));
+    setRunLoadErrorByTaskId((prev) => {
+      if (!(taskId in prev)) return prev;
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
+
+    void fetchTaskRunDetail(taskId)
+      .then((fullRun) => {
+        if (expandedTaskIdRef.current !== taskId || detailRequestIdRef.current[taskId] !== requestId) {
+          return;
+        }
+        if (!fullRun) {
+          setRunLoadErrorByTaskId((prev) => ({
+            ...prev,
+            [taskId]:
+              'Full run output is no longer available on the server (it may have been evicted from recent history).',
+          }));
+          return;
+        }
+        setFetchedRunKeyByTaskId((prev) => ({ ...prev, [taskId]: fetchKey }));
+        setLoadedRunsByTaskId((prev) => ({ ...prev, [taskId]: fullRun }));
+        onHydrateRun?.(fullRun);
+        onRunLoaded?.(fullRun);
+      })
+      .catch((err) => {
+        if (expandedTaskIdRef.current !== taskId || detailRequestIdRef.current[taskId] !== requestId) {
+          return;
+        }
+        setRunLoadErrorByTaskId((prev) => ({
+          ...prev,
+          [taskId]:
+            err instanceof Error
+              ? `Could not load run output: ${err.message}`
+              : 'Could not load run output due to a network error.',
+        }));
+      })
+      .finally(() => {
+        if (detailRequestIdRef.current[taskId] === requestId) {
+          setLoadingRunByTaskId((prev) => ({ ...prev, [taskId]: false }));
+        }
+      });
+  };
+
   const handleRun = async (task: TaskRecord, agent: AgentRecord | undefined) => {
     if (!agent) {
       onNotify('Assigned agent is no longer in your roster. Reassign this task first.');
@@ -171,6 +223,18 @@ export function TaskRunsView({
     }
     setStartingTaskId(task.id);
     setExpandedTaskId(task.id);
+    setRunLoadErrorByTaskId((prev) => {
+      if (!(task.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[task.id];
+      return next;
+    });
+    setFetchedRunKeyByTaskId((prev) => {
+      if (!(task.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[task.id];
+      return next;
+    });
     try {
       let launchedInBrowser = false;
       if (resolveConnectionType(agent) === 'web_launch' && !hasAutonomousProvider) {
@@ -215,8 +279,12 @@ export function TaskRunsView({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-3">
-        {(
+      <SegmentedControl
+        ariaLabel="Filter tasks by status"
+        variant="pills"
+        value={filter}
+        onChange={setFilter}
+        options={
           [
             { id: 'all', label: 'All', count: counts.all },
             { id: 'running', label: 'Running', count: counts.running },
@@ -224,28 +292,8 @@ export function TaskRunsView({
             { id: 'completed', label: 'Completed', count: counts.completed },
             { id: 'failed', label: 'Failed', count: counts.failed },
           ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setFilter(tab.id)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
-              filter === tab.id
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-950 hover:bg-slate-100'
-            }`}
-          >
-            <span>{tab.label}</span>
-            <span
-              className={`px-1.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums ${
-                filter === tab.id ? 'bg-white/20 text-white' : 'bg-slate-200/70 text-slate-700'
-              }`}
-            >
-              {tab.count}
-            </span>
-          </button>
-        ))}
-      </div>
+        }
+      />
 
       {filteredTasks.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center">
@@ -259,9 +307,11 @@ export function TaskRunsView({
         <div className="space-y-3">
           {filteredTasks.map((task) => {
             const agent = agentMap.get(task.assignedAgentId);
-            const run = runsByTaskId[task.id] ?? localDetailsByTaskId[task.id];
+            const run = getMergedRun(task.id);
             const isExpanded = expandedTaskId === task.id;
-            const isLoadingDetail = loadingDetailTaskId === task.id;
+            const detailsId = `task-details-${task.id}`;
+            const isLoadingRun = Boolean(loadingRunByTaskId[task.id]);
+            const runLoadError = runLoadErrorByTaskId[task.id];
             const isRunning = run?.status === 'running' || startingTaskId === task.id;
             const isFailed = run?.status === 'failed';
             const isLaunched = run?.status === 'launched' && task.status !== 'completed';
@@ -290,13 +340,14 @@ export function TaskRunsView({
 
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleExpand(task.id)}
+                        <DisclosureButton
+                          expanded={isExpanded}
+                          controlsId={detailsId}
+                          onToggle={() => handleToggleExpand(task.id)}
                           className="text-sm sm:text-base font-semibold text-slate-950 hover:text-blue-700 text-left truncate cursor-pointer"
                         >
                           {task.title}
-                        </button>
+                        </DisclosureButton>
 
                         {isRunning ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
@@ -396,19 +447,27 @@ export function TaskRunsView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => handleToggleExpand(task.id)}
+                    <DisclosureButton
+                      expanded={isExpanded}
+                      controlsId={detailsId}
+                      onToggle={() => handleToggleExpand(task.id)}
                       aria-label={isExpanded ? 'Collapse details' : 'Expand details'}
                       className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
                     >
-                      {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                    </button>
+                      {isExpanded ? (
+                        <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </DisclosureButton>
                   </div>
                 </div>
 
                 {isExpanded && (
-                  <div className="border-t border-slate-100 bg-slate-50/70 p-4 sm:p-5 space-y-4">
+                  <div
+                    id={detailsId}
+                    className="border-t border-slate-100 bg-slate-50/70 p-4 sm:p-5 space-y-4"
+                  >
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                       <div className="space-y-2">
                         <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -433,14 +492,19 @@ export function TaskRunsView({
                           <div className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-xl p-3 whitespace-pre-wrap font-mono">
                             {run.error}
                           </div>
+                        ) : isLoadingRun ? (
+                          <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-xl p-3 flex items-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin shrink-0 text-slate-400" />
+                            <span>Loading run output...</span>
+                          </div>
+                        ) : runLoadError ? (
+                          <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 flex items-start gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                            <span>{runLoadError}</span>
+                          </div>
                         ) : run?.output ? (
                           <div className="text-xs sm:text-sm text-slate-800 bg-white border border-slate-200 rounded-xl p-3 whitespace-pre-wrap max-h-72 overflow-y-auto">
                             {run.output}
-                          </div>
-                        ) : isLoadingDetail ? (
-                          <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-xl p-3 flex items-center gap-2">
-                            <Loader2 className="w-4 h-4 animate-spin shrink-0 text-slate-400" />
-                            <span>Loading run output and logs...</span>
                           </div>
                         ) : isRunning ? (
                           <div className="text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded-xl p-3 flex items-center gap-2">
