@@ -1,3 +1,6 @@
+export const PRIVATE_NETWORK_ERROR =
+  'Private network and localhost targets are not reachable from Switchboard.';
+
 export interface ParsePublicHttpsUrlOptions {
   maxLength?: number;
 }
@@ -99,11 +102,16 @@ function isPublicIpv4(parts: [number, number, number, number]): boolean {
 }
 
 function isPublicIpv6(groups: number[]): boolean {
-  const [g0, g1, g2] = groups;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
 
-  // Explicitly reject IPv4-mapped (::ffff:0:0/96), unique-local (fc00::/7),
-  // link-local (fe80::/10), multicast (ff00::/8), and any address outside
-  // globally routable unicast 2000::/3.
+  // IPv4-mapped IPv6 ::ffff:0:0/96: delegate to IPv4 public range check
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isPublicIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+  }
+
+  // Reject unique-local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8),
+  // loopback/unspecified (::/96), NAT64, and any address outside globally
+  // routable unicast 2000::/3.
   if ((g0 & 0xe000) !== 0x2000) return false;
 
   // Reject special-purpose non-global allocations within 2000::/3:
@@ -122,6 +130,12 @@ export function isPublicIp(rawIp: string): boolean {
   const ipv6 = parseIpv6(normalized);
   if (ipv6) return isPublicIpv6(ipv6);
   return false;
+}
+
+export function isNonPublicIp(ip: string): boolean {
+  const normalized = normalizeHostname(ip);
+  if (!isIpLiteral(normalized)) return false;
+  return !isPublicIp(normalized);
 }
 
 export function parsePublicHttpsUrl(
@@ -162,22 +176,22 @@ export function parsePublicHttpsUrl(
   const blockedIp =
     (isIpLiteral(host) && !isPublicIp(host)) ||
     // Reject malformed bracketed/colon hostnames that did not parse as valid public IPv6
-    parsed.hostname.includes(':') && !isPublicIp(host);
+    (parsed.hostname.includes(':') && !isPublicIp(host));
 
   if (blockedName || blockedIp) {
     return {
       ok: false,
-      error: 'Private network and localhost targets are not reachable from Switchboard.',
+      error: PRIVATE_NETWORK_ERROR,
     };
   }
 
   return { ok: true, url: parsed, normalizedHost: host };
 }
 
-export function redactSecrets(message: string, secret?: string): string {
+export function redactSecrets(message: string, secret?: string, maxLength = 400): string {
   let out = message;
   if (secret && secret.length > 0) {
     out = out.split(secret).join('[token]');
   }
-  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, 400);
+  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, maxLength);
 }
