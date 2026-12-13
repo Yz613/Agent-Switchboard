@@ -290,11 +290,19 @@ export default function App() {
     return subscribeToRunStream({
       onSnapshot: (runs, nextProviders) => {
         setProviders(nextProviders);
-        const nextMap: Record<string, TaskRunRecord> = {};
-        for (const run of runs) {
-          nextMap[run.taskId] = run;
-        }
-        setRunsByTaskId(nextMap);
+        setRunsByTaskId((prev) => {
+          const nextMap: Record<string, TaskRunRecord> = {};
+          for (const run of runs) {
+            const existing = prev[run.taskId];
+            nextMap[run.taskId] =
+              run.output === undefined &&
+              existing?.output !== undefined &&
+              existing.startedAt === run.startedAt
+                ? { ...run, output: existing.output }
+                : run;
+          }
+          return nextMap;
+        });
       },
       onRunUpdate: (run) => {
         setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }));
@@ -825,6 +833,9 @@ export default function App() {
               agents={agents}
               runsByTaskId={runsByTaskId}
               providers={providers}
+              onRunLoaded={(run) =>
+                setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }))
+              }
               onRunTask={handleRunTask}
               onCancelRun={handleCancelRun}
               onChainToAgent={handleChainToAgent}

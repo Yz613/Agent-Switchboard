@@ -831,6 +831,18 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
   };
 }
 
+export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
+  if (response.status === 404) {
+    return null;
+  }
+  const data = (await response.json()) as { run?: TaskRunRecord; error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || 'Failed to fetch task run details.');
+  }
+  return data.run ?? null;
+}
+
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
     method: 'POST',
