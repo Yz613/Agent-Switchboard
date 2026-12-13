@@ -4,6 +4,9 @@
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-fg-muted: #475569;
+  --color-fg-subtle: #64748b;
+  --color-icon-muted: #475569;
 }
 
 @layer base {

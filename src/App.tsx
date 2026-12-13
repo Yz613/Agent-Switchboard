@@ -14,6 +14,8 @@ import { AgentModal } from './components/AgentModal';
 import { SignInScreen } from './components/SignInScreen';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+import { IconButton } from './components/ui/IconButton';
+import { MutedText } from './components/ui/MutedText';
 
 const AgentDetailView = lazy(() =>
   import('./components/AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
@@ -983,18 +985,26 @@ export default function App() {
                             </div>
 
                             {connType !== 'none' ? (
-                              <span className="text-[11px] font-mono text-slate-400 truncate max-w-[110px]">
+                              <MutedText
+                                as="span"
+                                surface="white"
+                                className="text-[11px] font-mono truncate max-w-[110px]"
+                              >
                                 {connType === 'webhook'
                                   ? 'Webhook'
                                   : connType === 'mcp'
                                     ? 'MCP'
                                     : getHostDisplay(agent.endpointUrl)}
-                              </span>
+                              </MutedText>
                             ) : (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 shrink-0">
+                              <MutedText
+                                as="span"
+                                surface="white"
+                                className="inline-flex items-center gap-1 text-[11px] font-medium shrink-0"
+                              >
                                 <Link2 className="w-3 h-3" />
                                 <span>Unlinked</span>
-                              </span>
+                              </MutedText>
                             )}
                           </div>
 
@@ -1017,9 +1027,9 @@ export default function App() {
                           {/* Tasks Currently Running on This Agent */}
                           <div className="mt-4">
                             {runningList.length === 0 ? (
-                              <p className="text-xs text-slate-400 py-2">
+                              <MutedText as="p" surface="white" className="text-xs py-2">
                                 Idle — ready for a new task
-                              </p>
+                              </MutedText>
                             ) : (
                               <div className="divide-y divide-slate-100">
                                 {runningList.slice(0, 3).map((task) => (
@@ -1040,18 +1050,18 @@ export default function App() {
                                             : ''}
                                       </p>
                                     </div>
-                                    <button
-                                      type="button"
+                                    <IconButton
+                                      intent="success"
                                       title="Mark task done"
                                       aria-label={`Mark ${task.title} done`}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         void handleUpdateTaskStatus(task.id, 'completed');
                                       }}
-                                      className="p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer"
+                                      className="p-1 rounded shrink-0"
                                     >
                                       <CheckCircle2 className="w-4 h-4" />
-                                    </button>
+                                    </IconButton>
                                   </div>
                                 ))}
                                 {runningList.length > 3 && (

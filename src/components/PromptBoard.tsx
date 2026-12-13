@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
+import { IconButton } from './ui/IconButton';
+import { MutedText } from './ui/MutedText';
 
 interface PromptBoardProps {
   batches: PromptBatch[];
@@ -38,14 +40,13 @@ export function PromptBoard(props: PromptBoardProps) {
         <article key={batch.id} className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <p className="text-sm font-semibold text-slate-950">{batch.prompt}</p>
-            <button
-              type="button"
+            <IconButton
               onClick={() => props.onDismiss(batch.id)}
               aria-label="Remove this request from the page"
-              className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              className="p-1 rounded"
             >
               <X className="w-4 h-4" />
-            </button>
+            </IconButton>
           </div>
           <div className="grid gap-3">
             {batch.subtasks.map((subtask) => (
@@ -230,7 +231,9 @@ function SubtaskCard({
           )}
         </div>
       )}
-      <p className="mt-2 text-[11px] text-slate-400">Done when: {subtask.successCondition}</p>
+      <MutedText as="p" surface="white" className="mt-2 text-[11px]">
+        Done when: {subtask.successCondition}
+      </MutedText>
     </div>
   );
 }

@@ -6,6 +6,7 @@ import {
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
+import { IconButton } from './ui/IconButton';
 import {
   AgentAccentColor,
   AgentConnectionType,
@@ -223,14 +224,13 @@ export function AgentModal({
               Pick a preset or configure a custom agent URL, webhook, and capabilities.
             </p>
           </div>
-          <button
-            type="button"
+          <IconButton
             onClick={onClose}
             aria-label="Close modal"
-            className="p-2 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+            className="p-2 rounded-lg"
           >
             <X className="w-5 h-5" />
-          </button>
+          </IconButton>
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">

@@ -3,6 +3,8 @@ import { ArrowRight, X } from 'lucide-react';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
 import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
+import { IconButton } from './ui/IconButton';
+import { MutedText } from './ui/MutedText';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
@@ -112,7 +114,7 @@ export function TaskCommandBar({
 
       {!plan && (
         <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1.5">
-          <span className="text-xs text-slate-400">Try:</span>
+          <MutedText as="span" surface="white" className="text-xs">Try:</MutedText>
           {EXAMPLE_ROUTING_PROMPTS.map((item) => (
             <button
               key={item.label}
@@ -144,14 +146,13 @@ export function TaskCommandBar({
                 approval covers the batch. Orders and messages still pause again before anything is sent.
               </p>
             </div>
-            <button
-              type="button"
+            <IconButton
               onClick={() => setPlan(null)}
               aria-label="Dismiss split"
-              className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+              className="p-1.5 rounded"
             >
               <X className="w-4 h-4" />
-            </button>
+            </IconButton>
           </div>
           <ul className="mt-4 space-y-3">
             {plan.confirmReasons.map((reason) => (

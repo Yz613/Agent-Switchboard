@@ -11,6 +11,7 @@ import {
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
+import { MutedText } from './ui/MutedText';
 
 interface QuickConnectViewProps {
   agents: AgentRecord[];
@@ -200,22 +201,22 @@ export function QuickConnectView({
                     >
                       {preset.agent.name.slice(0, 2).toUpperCase()}
                     </div>
-                    <span
-                      className={`text-xs font-medium ${
-                        isLinked ? 'text-emerald-700' : 'text-slate-400'
-                      }`}
-                    >
-                      {isLinked ? 'Connected' : preset.supportsPromptParam ? 'Auto-fill prompt' : 'Quick launch'}
-                    </span>
+                    {isLinked ? (
+                      <span className="text-xs font-medium text-emerald-700">Connected</span>
+                    ) : (
+                      <MutedText as="span" surface="white" className="text-xs font-medium">
+                        {preset.supportsPromptParam ? 'Auto-fill prompt' : 'Quick launch'}
+                      </MutedText>
+                    )}
                   </div>
 
                   <h3 className="mt-3.5 text-base font-bold text-slate-950">{preset.agent.name}</h3>
                   <p className="mt-1 text-xs text-slate-600 leading-relaxed line-clamp-2">
                     {preset.agent.tagline}
                   </p>
-                  <p className="mt-2 text-xs font-mono text-slate-400 truncate">
+                  <MutedText as="p" surface="white" className="mt-2 text-xs font-mono truncate">
                     {getHostDisplay(preset.agent.endpointUrl)}
-                  </p>
+                  </MutedText>
                 </div>
 
                 <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
