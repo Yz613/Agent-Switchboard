@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
+import { IconButton } from './ui/IconButton';
 
 export interface ToastRegionProps {
   message: string | null;
@@ -49,14 +50,13 @@ export function ToastRegion({ message, messageId = 0, onDismiss }: ToastRegionPr
           className="pointer-events-auto max-w-sm bg-slate-900 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg flex items-center gap-3"
         >
           <span>{visible.message}</span>
-          <button
-            type="button"
+          <IconButton
             onClick={onDismiss}
             aria-label="Close notification"
-            className="text-slate-400 hover:text-white cursor-pointer"
+            className="p-1.5 text-slate-400 hover:text-white shrink-0"
           >
             <X className="w-3.5 h-3.5" />
-          </button>
+          </IconButton>
         </div>
       )}
     </div>

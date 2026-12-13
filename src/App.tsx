@@ -15,6 +15,7 @@ import { SkipLink } from './components/SkipLink';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
 import { ToastRegion } from './components/ToastRegion';
+import { ActionButton, ActionLink } from './components/ui/ActionControl';
 import { CapacityBar } from './components/ui/CapacityBar';
 import { SegmentedControl } from './components/ui/SegmentedControl';
 
@@ -932,13 +933,13 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <button
-                  type="button"
+                <ActionButton
+                  tone="primary"
                   onClick={() => setSection('connections')}
-                  className="text-xs font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+                  className="font-semibold"
                 >
                   All connections & webhooks →
-                </button>
+                </ActionButton>
               </section>
             )}
 
@@ -1025,13 +1026,13 @@ export default function App() {
                   <p className="text-sm font-medium text-slate-900">
                     No agents match this filter right now
                   </p>
-                  <button
-                    type="button"
+                  <ActionButton
+                    tone="primary"
                     onClick={() => setBoardFilter('all')}
-                    className="mt-2 text-xs font-semibold text-blue-700 hover:text-blue-800 cursor-pointer"
+                    className="mt-2 font-semibold"
                   >
                     Show all agents
-                  </button>
+                  </ActionButton>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1167,15 +1168,17 @@ export default function App() {
                           </span>
 
                           {launchUrl && (
-                            <a
+                            <ActionLink
                               href={launchUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="relative z-10 inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                              tone="primary"
+                              compact
+                              className="relative z-10 gap-1 font-semibold"
                             >
                               <span>Open</span>
                               <ExternalLink className="w-3 h-3" />
-                            </a>
+                            </ActionLink>
                           )}
                         </div>
                       </article>

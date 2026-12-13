@@ -14,6 +14,7 @@ import {
   AgentRecord,
   AvailabilityStatus,
 } from '../types';
+import { ActionButton } from './ui/ActionControl';
 import { SegmentedControl } from './ui/SegmentedControl';
 
 interface AgentModalProps {
@@ -540,14 +541,14 @@ export function AgentModal({
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
+                  <ActionButton
+                    tone="danger"
                     onClick={() => setConfirmDelete(true)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer"
+                    className="gap-1.5 font-medium"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Remove agent</span>
-                  </button>
+                  </ActionButton>
                 )}
               </div>
             ) : (
