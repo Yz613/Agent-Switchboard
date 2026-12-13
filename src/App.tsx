@@ -1,5 +1,4 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
-import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import {
   CheckCircle2,
   ChevronRight,
@@ -39,8 +38,8 @@ import {
   startTaskRun,
   subscribeToRunStream,
 } from './lib/agentConnectors';
-import { auth, googleProvider } from './lib/firebase';
 import {
+  CloudflareUser,
   assignRoutedTask,
   createAgent,
   deleteAgent,
@@ -56,7 +55,7 @@ import {
   updateAgentAvailability,
   updateAgentConnection,
   updateTaskStatus,
-} from './lib/firestoreService';
+} from './lib/workspaceStore';
 import { usePromptRuns } from './hooks/usePromptRuns';
 import { clearAllMcpTokens } from './lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
@@ -77,7 +76,7 @@ type TopSection = 'dashboard' | 'runs' | 'connections' | 'history';
 type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<CloudflareUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [profileReady, setProfileReady] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
@@ -123,22 +122,27 @@ export default function App() {
   }, [toastMessage]);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      if (!firebaseUser) {
+    let cancelled = false;
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : { user: null }))
+      .then((data: { user?: CloudflareUser | null }) => {
+        if (cancelled) return;
+        const nextUser = data.user ?? null;
+        if (!nextUser) {
+          clearAllMcpTokens();
+        }
+        setUser(nextUser);
+        setAuthReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
         clearAllMcpTokens();
-        setProfileReady(false);
-        setAgents([]);
-        setTasks([]);
-        setLogs([]);
-        setSelectedAgentId(null);
-        setLoadingAgents(true);
-        setLoadingTasks(true);
-        setLoadingLogs(true);
-      }
-    });
-    return unsubscribe;
+        setUser(null);
+        setAuthReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const uid = user?.uid ?? null;
@@ -330,16 +334,23 @@ export default function App() {
     [agents],
   );
 
-  const handleSignIn = async () => {
+  const handleSignIn = async (email: string, displayName?: string) => {
     setSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email, displayName }),
+      });
+      const data = (await res.json()) as { user?: CloudflareUser; error?: string };
+      if (!res.ok || !data.user) {
+        throw new Error(data.error || 'Unable to sign in.');
       }
+      setUser(data.user);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setSigningIn(false);
     }
@@ -347,7 +358,16 @@ export default function App() {
 
   const handleSignOut = async () => {
     clearAllMcpTokens();
-    await signOut(auth);
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setUser(null);
+    setProfileReady(false);
+    setAgents([]);
+    setTasks([]);
+    setLogs([]);
+    setSelectedAgentId(null);
+    setLoadingAgents(true);
+    setLoadingTasks(true);
+    setLoadingLogs(true);
   };
 
   const handleSeedStarter = async () => {
