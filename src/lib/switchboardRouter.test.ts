@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { PromptBoard } from '../components/PromptBoard';
 import { STARTER_AGENTS } from './starterAgents';
 import { discoverMcpTools } from './mcpProxy';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
@@ -21,6 +24,7 @@ import {
   extractFeedItems,
   pickTool,
   rosterForRouting,
+  sanitizeHttpsUrl,
 } from './switchboardRouter';
 
 const EXAMPLE = 'Find me a new job, monitor news about X, and order Y on Amazon';
@@ -285,4 +289,101 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('sanitizeHttpsUrl allows only valid https URLs', () => {
+  assert.equal(sanitizeHttpsUrl('  https://news.example/safe  '), 'https://news.example/safe');
+  assert.equal(sanitizeHttpsUrl('http://news.example/insecure'), undefined);
+  assert.equal(sanitizeHttpsUrl('javascript:alert(1)'), undefined);
+  assert.equal(sanitizeHttpsUrl('data:text/plain,canary'), undefined);
+  assert.equal(sanitizeHttpsUrl('file:///etc/passwd'), undefined);
+  assert.equal(sanitizeHttpsUrl('custom-scheme:canary'), undefined);
+  assert.equal(sanitizeHttpsUrl('not a url'), undefined);
+  assert.equal(sanitizeHttpsUrl(''), undefined);
+  assert.equal(sanitizeHttpsUrl(null), undefined);
+});
+
+test('extractFeedItems and applyMonitorItems allowlist https URLs and drop title-less rejected items', () => {
+  const mcpToolJson = JSON.stringify([
+    { id: 'item-1', title: 'Canary custom scheme', url: 'custom-scheme:canary' },
+    { id: 'item-2', title: 'Canary data scheme', link: 'data:text/plain,canary' },
+    { id: 'item-3', title: 'Valid HTTPS item', url: 'https://news.example/safe' },
+    { title: 'File scheme item', url: 'file:///etc/passwd' },
+    { title: 'HTTP scheme item', link: 'http://news.example/http-only' },
+    { title: 'JavaScript scheme item', url: 'javascript:alert(1)' },
+    { url: 'javascript:alert(2)' },
+    { link: 'custom-scheme:no-title' },
+  ]);
+
+  const items = extractFeedItems(mcpToolJson);
+  assert.equal(items.length, 6);
+  assert.deepEqual(
+    items.map((item) => ({ title: item.title, url: item.url })),
+    [
+      { title: 'Canary custom scheme', url: undefined },
+      { title: 'Canary data scheme', url: undefined },
+      { title: 'Valid HTTPS item', url: 'https://news.example/safe' },
+      { title: 'File scheme item', url: undefined },
+      { title: 'HTTP scheme item', url: undefined },
+      { title: 'JavaScript scheme item', url: undefined },
+    ],
+  );
+  // Entries without an explicit id and with a rejected url fall back to stableId(title)
+  assert.match(items[3].id, /^h[0-9a-f]+$/);
+  assert.match(items[4].id, /^h[0-9a-f]+$/);
+  assert.match(items[5].id, /^h[0-9a-f]+$/);
+
+  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const batch = createBatch(plan);
+  const updated = applyMonitorItems(batch.subtasks[0], items, 1_700_000_001_000);
+  assert.deepEqual(updated.resultLinks, ['https://news.example/safe']);
+  assert.doesNotMatch(updated.resultText, /custom-scheme:|data:|file:|http:\/\/|javascript:/);
+
+  // A JSON array containing only title-less rejected URLs drops all entries instead of rendering raw JSON
+  const onlyRejected = extractFeedItems(JSON.stringify([{ url: 'javascript:alert(1)' }, { link: 'data:text/plain,x' }]));
+  assert.deepEqual(onlyRejected, []);
+});
+
+test('PromptBoard only renders https links in resultLinks anchors', () => {
+  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const batch = createBatch(plan);
+  const subtask = {
+    ...batch.subtasks[0],
+    resultText: 'Results received',
+    resultLinks: [
+      'custom-scheme:canary',
+      'data:text/plain,canary',
+      'file:///etc/passwd',
+      'http://news.example/insecure',
+      'javascript:alert(1)',
+      'https://news.example/safe',
+    ],
+  };
+
+  const noop = () => {};
+  const html = renderToStaticMarkup(
+    createElement(PromptBoard, {
+      batches: [{ ...batch, subtasks: [subtask] }],
+      now: 1_700_000_001_000,
+      tokenEpoch: 0,
+      onApprove: noop,
+      onReconfirm: noop,
+      onOpenLaunch: noop,
+      onRetry: noop,
+      onContinue: noop,
+      onDiscover: noop,
+      onCheckNow: noop,
+      onInterval: noop,
+      onDismiss: noop,
+      onSaveToken: noop,
+      onRemoveToken: noop,
+    }),
+  );
+
+  assert.match(html, /href="https:\/\/news\.example\/safe"/);
+  assert.doesNotMatch(html, /href="custom-scheme:/);
+  assert.doesNotMatch(html, /href="data:/);
+  assert.doesNotMatch(html, /href="file:/);
+  assert.doesNotMatch(html, /href="http:/);
+  assert.doesNotMatch(html, /href="javascript:/);
 });

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
+import { sanitizeHttpsUrl } from '../lib/switchboardRouter';
 
 interface PromptBoardProps {
   batches: PromptBatch[];
@@ -80,6 +81,13 @@ function SubtaskCard({
     : null;
   const savedToken = tokenEpoch >= 0 && hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
   const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
+  const safeResultLinks = Array.from(
+    new Set(
+      subtask.resultLinks
+        .map((link) => sanitizeHttpsUrl(link))
+        .filter((link): link is string => Boolean(link)),
+    ),
+  );
 
   return (
     <div className="border border-slate-200 rounded-xl p-4">
@@ -217,9 +225,9 @@ function SubtaskCard({
         <div className="mt-3 rounded-lg bg-slate-50 border border-slate-200 p-3">
           <p className="text-xs font-semibold text-slate-500">Result</p>
           <p className="mt-1 text-sm text-slate-900 whitespace-pre-wrap break-words">{subtask.resultText}</p>
-          {subtask.resultLinks.length > 0 && (
+          {safeResultLinks.length > 0 && (
             <ul className="mt-2 space-y-1">
-              {subtask.resultLinks.map((link) => (
+              {safeResultLinks.map((link) => (
                 <li key={link}>
                   <a href={link} target="_blank" rel="noopener noreferrer" className="text-xs font-medium text-blue-700 hover:text-blue-800 break-all">
                     {link}
