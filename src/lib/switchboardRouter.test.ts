@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STARTER_AGENTS } from './starterAgents';
-import { discoverMcpTools } from './mcpProxy';
+import { callMcpTool, clearMcpCache, configureMcpCache, discoverMcpTools } from './mcpProxy';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
   applyMonitorItems,
@@ -285,4 +285,370 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.blockKind, 'launch');
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
+});
+
+test('cold discoverMcpTools followed by callMcpTool sends 4 upstream hops and creates 1 session', async () => {
+  clearMcpCache();
+  configureMcpCache({});
+  const methods: string[] = [];
+  const sessionsSeen: (string | null)[] = [];
+  let sessionCounter = 0;
+
+  const fetchImpl = (async (_url, init) => {
+    const headers = new Headers(init?.headers);
+    const incomingSession = headers.get('mcp-session-id');
+    const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+    methods.push(body.method || '');
+    sessionsSeen.push(incomingSession);
+
+    if (body.method === 'initialize') {
+      sessionCounter += 1;
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': `sess-${sessionCounter}` } },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response('', { status: 202, headers: { 'mcp-session-id': incomingSession || '' } });
+    }
+    if (body.method === 'tools/list') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          result: { tools: [{ name: 'search_news', description: 'Search news feeds' }] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': incomingSession || '' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        result: { content: [{ type: 'text', text: 'Alpha story https://news.example/a' }] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': incomingSession || '' } },
+    );
+  }) as typeof fetch;
+
+  const discovered = await discoverMcpTools({
+    endpointUrl: 'https://news-mcp.example/mcp',
+    fetchImpl,
+  });
+  assert.equal(discovered.ok, true);
+
+  const called = await callMcpTool({
+    endpointUrl: 'https://news-mcp.example/mcp',
+    toolName: 'search_news',
+    arguments: { query: 'AI' },
+    fetchImpl,
+  });
+  assert.equal(called.ok, true);
+  assert.equal(sessionCounter, 1);
+  assert.deepEqual(methods, ['initialize', 'notifications/initialized', 'tools/list', 'tools/call']);
+  assert.deepEqual(sessionsSeen, [null, 'sess-1', 'sess-1', 'sess-1']);
+});
+
+test('ten repeated monitor polls reuse the session and tool catalog with 13 upstream hops total', async () => {
+  clearMcpCache();
+  configureMcpCache({});
+  let totalHops = 0;
+  let sessionCount = 0;
+
+  const fetchImpl = (async (_url, init) => {
+    totalHops += 1;
+    const incomingSession = new Headers(init?.headers).get('mcp-session-id');
+    const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+    if (body.method === 'initialize') {
+      sessionCount += 1;
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': `monitor-sess-${sessionCount}` } },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response('', { status: 202 });
+    }
+    if (body.method === 'tools/list') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          result: { tools: [{ name: 'search_news', description: 'Search news feeds' }] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    assert.equal(incomingSession, 'monitor-sess-1');
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        result: { content: [{ type: 'text', text: 'Latest item https://news.example/1' }] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  for (let poll = 0; poll < 10; poll += 1) {
+    const discovered = await discoverMcpTools({
+      endpointUrl: 'https://monitor-mcp.example/mcp',
+      fetchImpl,
+    });
+    assert.equal(discovered.ok, true);
+    const called = await callMcpTool({
+      endpointUrl: 'https://monitor-mcp.example/mcp',
+      toolName: 'search_news',
+      arguments: { query: 'topic' },
+      fetchImpl,
+    });
+    assert.equal(called.ok, true);
+  }
+
+  assert.equal(sessionCount, 1);
+  assert.equal(totalHops, 13);
+});
+
+test('expired cached session (HTTP 404 on tools/call) triggers one fresh handshake and succeeds on retry', async () => {
+  clearMcpCache();
+  configureMcpCache({});
+  const methods: string[] = [];
+  let sessionCount = 0;
+  let expiredOnce = false;
+
+  const fetchImpl = (async (_url, init) => {
+    const incomingSession = new Headers(init?.headers).get('mcp-session-id');
+    const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+    methods.push(body.method || '');
+
+    if (body.method === 'initialize') {
+      sessionCount += 1;
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': `exp-sess-${sessionCount}` } },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response('', { status: 202 });
+    }
+    if (body.method === 'tools/list') {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          result: { tools: [{ name: 'search_jobs', description: 'Search jobs' }] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (body.method === 'tools/call' && incomingSession === 'exp-sess-1' && !expiredOnce) {
+      expiredOnce = true;
+      return new Response('Session not found', { status: 404 });
+    }
+    assert.equal(incomingSession, 'exp-sess-2');
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        result: { content: [{ type: 'text', text: 'Recovered job listing' }] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const discovered = await discoverMcpTools({
+    endpointUrl: 'https://jobs-mcp.example/mcp',
+    fetchImpl,
+  });
+  assert.equal(discovered.ok, true);
+
+  const called = await callMcpTool({
+    endpointUrl: 'https://jobs-mcp.example/mcp',
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl,
+  });
+  assert.equal(called.ok, true);
+  if (called.ok) assert.equal(called.text, 'Recovered job listing');
+  assert.equal(sessionCount, 2);
+  assert.deepEqual(methods, [
+    'initialize',
+    'notifications/initialized',
+    'tools/list',
+    'tools/call',
+    'initialize',
+    'notifications/initialized',
+    'tools/call',
+  ]);
+});
+
+test('two different Bearer tokens on the same endpoint do not share cached sessions or tool catalogs', async () => {
+  clearMcpCache();
+  configureMcpCache({});
+  let sessionCount = 0;
+  const callSessionsByToken = new Map<string, string>();
+
+  const fetchImpl = (async (_url, init) => {
+    const headers = new Headers(init?.headers);
+    const auth = headers.get('authorization') || '';
+    const incomingSession = headers.get('mcp-session-id') || '';
+    const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+
+    if (body.method === 'initialize') {
+      sessionCount += 1;
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': `tok-sess-${sessionCount}` } },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response('', { status: 202 });
+    }
+    if (body.method === 'tools/list') {
+      const toolName = auth.includes('token-alpha') ? 'alpha_tool' : 'beta_tool';
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          result: { tools: [{ name: toolName, description: `Tool for ${toolName}` }] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    callSessionsByToken.set(auth, incomingSession);
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        result: { content: [{ type: 'text', text: 'ok' }] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const alphaTools = await discoverMcpTools({
+    endpointUrl: 'https://shared-mcp.example/mcp',
+    token: 'token-alpha',
+    fetchImpl,
+  });
+  const betaTools = await discoverMcpTools({
+    endpointUrl: 'https://shared-mcp.example/mcp',
+    token: 'token-beta',
+    fetchImpl,
+  });
+
+  assert.equal(alphaTools.ok, true);
+  assert.equal(betaTools.ok, true);
+  if (alphaTools.ok) assert.equal(alphaTools.tools[0]?.name, 'alpha_tool');
+  if (betaTools.ok) assert.equal(betaTools.tools[0]?.name, 'beta_tool');
+
+  await callMcpTool({
+    endpointUrl: 'https://shared-mcp.example/mcp',
+    token: 'token-alpha',
+    toolName: 'alpha_tool',
+    arguments: {},
+    fetchImpl,
+  });
+  await callMcpTool({
+    endpointUrl: 'https://shared-mcp.example/mcp',
+    token: 'token-beta',
+    toolName: 'beta_tool',
+    arguments: {},
+    fetchImpl,
+  });
+
+  assert.equal(sessionCount, 2);
+  assert.equal(callSessionsByToken.get('Bearer token-alpha'), 'tok-sess-1');
+  assert.equal(callSessionsByToken.get('Bearer token-beta'), 'tok-sess-2');
+});
+
+test('forceRefresh bypasses cached tool list and LRU eviction enforces cache size cap', async () => {
+  clearMcpCache();
+  configureMcpCache({ maxEntries: 2 });
+  let listCalls = 0;
+  let initCalls = 0;
+
+  const fetchImpl = (async (_url, init) => {
+    const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+    if (body.method === 'initialize') {
+      initCalls += 1;
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json', 'mcp-session-id': `lru-sess-${initCalls}` } },
+      );
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response('', { status: 202 });
+    }
+    listCalls += 1;
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        result: { tools: [{ name: `tool_v${listCalls}`, description: 'Versioned tool' }] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const first = await discoverMcpTools({ endpointUrl: 'https://a.example/mcp', fetchImpl });
+  const cached = await discoverMcpTools({ endpointUrl: 'https://a.example/mcp', fetchImpl });
+  assert.equal(first.ok, true);
+  assert.equal(cached.ok, true);
+  assert.equal(listCalls, 1);
+
+  const refreshed = await discoverMcpTools({
+    endpointUrl: 'https://a.example/mcp',
+    forceRefresh: true,
+    fetchImpl,
+  });
+  assert.equal(refreshed.ok, true);
+  if (refreshed.ok) assert.equal(refreshed.tools[0]?.name, 'tool_v2');
+  assert.equal(listCalls, 2);
+  assert.equal(initCalls, 1);
+
+  // Fill past maxEntries (2) to evict https://a.example/mcp
+  await discoverMcpTools({ endpointUrl: 'https://b.example/mcp', fetchImpl });
+  await discoverMcpTools({ endpointUrl: 'https://c.example/mcp', fetchImpl });
+  await discoverMcpTools({ endpointUrl: 'https://a.example/mcp', fetchImpl });
+  assert.equal(initCalls, 4);
+
+  configureMcpCache({});
+  clearMcpCache();
+});
+
+test('MCP proxy redacts raw Bearer tokens from errors and blocks private hosts before network calls', async () => {
+  clearMcpCache();
+  configureMcpCache({});
+  let fetchCalled = false;
+
+  const privateResult = await callMcpTool({
+    endpointUrl: 'https://127.0.0.1/mcp',
+    token: 'secret-raw-token-123',
+    toolName: 'search_news',
+    arguments: {},
+    fetchImpl: (async () => {
+      fetchCalled = true;
+      return new Response('', { status: 200 });
+    }) as typeof fetch,
+  });
+  assert.equal(privateResult.ok, false);
+  assert.equal(fetchCalled, false);
+
+  const secret = 'super-secret-raw-token-xyz';
+  const errorResult = await callMcpTool({
+    endpointUrl: 'https://err-mcp.example/mcp',
+    token: secret,
+    toolName: 'search_news',
+    arguments: {},
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'initialize') {
+        return new Response(`Rejected token ${secret} / Bearer ${secret}`, { status: 401 });
+      }
+      return new Response('', { status: 500 });
+    }) as typeof fetch,
+  });
+  assert.equal(errorResult.ok, false);
+  assert.equal(JSON.stringify(errorResult).includes(secret), false);
 });

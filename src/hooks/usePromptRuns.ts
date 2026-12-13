@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { McpTool } from '../lib/mcpProxy';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { buildToolArguments, extractFeedItems, pickTool, type RoutePlan } from '../lib/switchboardRouter';
 import {
@@ -21,8 +22,15 @@ interface MirrorHandlers {
 interface McpToolPayload {
   name: string;
   description?: string;
-  inputSchema?: { properties?: Record<string, { type?: string }> };
+  inputSchema?: McpTool['inputSchema'];
 }
+
+interface ClientToolCacheEntry {
+  tools: McpTool[];
+  expiresAt: number;
+}
+
+const CLIENT_TOOLS_TTL_MS = 5 * 60 * 1000;
 
 export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null) {
   const [batches, setBatches] = useState<PromptBatch[]>([]);
@@ -31,6 +39,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   const [hydrated, setHydrated] = useState(false);
   const batchesRef = useRef<PromptBatch[]>([]);
   const inFlight = useRef(new Set<string>());
+  const toolCacheRef = useRef(new Map<string, ClientToolCacheEntry>());
   const mirrorRef = useRef(mirror);
   mirrorRef.current = mirror;
 
@@ -100,9 +109,15 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     return batch.id;
   };
 
+  const clearClientTools = (endpointUrl: string) => {
+    toolCacheRef.current.delete(clientToolCacheKey(endpointUrl, true));
+    toolCacheRef.current.delete(clientToolCacheKey(endpointUrl, false));
+  };
+
   const saveToken = (agentName: string, endpointUrl: string, token: string) => {
     const key = mcpTokenKey(agentName, endpointUrl);
     if (token.trim()) saveMcpToken(key, token);
+    clearClientTools(endpointUrl);
     setTokenEpoch((value) => value + 1);
     commit(batchesRef.current.map((batch) => resettleBatch(batch, tokenFor)));
     for (const batch of batchesRef.current) void pump(batch.id);
@@ -110,6 +125,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
 
   const removeToken = (agentName: string, endpointUrl: string) => {
     clearMcpToken(mcpTokenKey(agentName, endpointUrl));
+    clearClientTools(endpointUrl);
     setTokenEpoch((value) => value + 1);
     commit(batchesRef.current.map((batch) => resettleBatch(batch, tokenFor)));
   };
@@ -211,35 +227,75 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       await mirrorStart(batchId, subtaskId);
       const latest = findSubtask(batchId, subtaskId) || initial;
       const token = readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl)) || undefined;
-      const discovered = await postMcp('/api/mcp/discover', {
-        endpointUrl: latest.endpointUrl,
-        token,
-      });
-      if (!discovered.ok || !Array.isArray(discovered.tools)) {
-        throw new Error(textField(discovered.error, 'Tool discovery failed.'));
+      const cacheKey = clientToolCacheKey(latest.endpointUrl, Boolean(token));
+      const cached = toolCacheRef.current.get(cacheKey);
+      let tools: McpTool[];
+      if (cached && cached.expiresAt > Date.now()) {
+        tools = cached.tools;
+      } else {
+        const discovered = await postMcp('/api/mcp/discover', {
+          endpointUrl: latest.endpointUrl,
+          token,
+        });
+        if (!discovered.ok || !Array.isArray(discovered.tools)) {
+          throw new Error(textField(discovered.error, 'Tool discovery failed.'));
+        }
+        tools = normalizeTools(discovered.tools);
+        toolCacheRef.current.set(cacheKey, {
+          tools,
+          expiresAt: Date.now() + CLIENT_TOOLS_TTL_MS,
+        });
       }
-      const tools = (discovered.tools as McpToolPayload[]).map((tool) => ({
-        name: String(tool.name || ''),
-        description: String(tool.description || ''),
-        inputSchema: tool.inputSchema,
-      })).filter((tool) => tool.name);
       writeSubtask(batchId, {
         ...(findSubtask(batchId, subtaskId) || latest),
         tools: tools.map(({ name, description }) => ({ name, description })),
         lastStep: 'Choosing a tool.',
       });
-      const chosen = pickTool(tools, latest.kind);
+      let chosen = pickTool(tools, latest.kind);
       if (!chosen) throw new Error(`${latest.agentName} did not list a tool that can run this.`);
       writeSubtask(batchId, {
         ...(findSubtask(batchId, subtaskId) || latest),
         lastStep: `Calling ${chosen.name}.`,
       });
-      const called = await postMcp('/api/mcp/call', {
+      let called = await postMcp('/api/mcp/call', {
         endpointUrl: latest.endpointUrl,
         token,
         toolName: chosen.name,
         arguments: buildToolArguments(latest.instruction, latest.kind, latest.inputs, chosen.inputSchema),
       });
+      if (isUnknownToolError(called)) {
+        toolCacheRef.current.delete(cacheKey);
+        const refreshed = await postMcp('/api/mcp/discover', {
+          endpointUrl: latest.endpointUrl,
+          token,
+          forceRefresh: true,
+        });
+        if (!refreshed.ok || !Array.isArray(refreshed.tools)) {
+          throw new Error(textField(refreshed.error, 'Tool discovery failed.'));
+        }
+        tools = normalizeTools(refreshed.tools);
+        toolCacheRef.current.set(cacheKey, {
+          tools,
+          expiresAt: Date.now() + CLIENT_TOOLS_TTL_MS,
+        });
+        writeSubtask(batchId, {
+          ...(findSubtask(batchId, subtaskId) || latest),
+          tools: tools.map(({ name, description }) => ({ name, description })),
+          lastStep: 'Choosing a tool.',
+        });
+        chosen = pickTool(tools, latest.kind);
+        if (!chosen) throw new Error(`${latest.agentName} did not list a tool that can run this.`);
+        writeSubtask(batchId, {
+          ...(findSubtask(batchId, subtaskId) || latest),
+          lastStep: `Calling ${chosen.name}.`,
+        });
+        called = await postMcp('/api/mcp/call', {
+          endpointUrl: latest.endpointUrl,
+          token,
+          toolName: chosen.name,
+          arguments: buildToolArguments(latest.instruction, latest.kind, latest.inputs, chosen.inputSchema),
+        });
+      }
       if (!called.ok) throw new Error(textField(called.error, 'The tool call failed.'));
       if (called.isError) throw new Error(textField(called.text, 'The tool reported a failure.'));
       const current = findSubtask(batchId, subtaskId) || latest;
@@ -279,7 +335,11 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     if (!subtask) return;
     const token = readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl)) || undefined;
     writeSubtask(batchId, { ...subtask, lastStep: 'Discovering tools.' });
-    const discovered = await postMcp('/api/mcp/discover', { endpointUrl: subtask.endpointUrl, token });
+    const discovered = await postMcp('/api/mcp/discover', {
+      endpointUrl: subtask.endpointUrl,
+      token,
+      forceRefresh: true,
+    });
     const current = findSubtask(batchId, subtaskId) || subtask;
     if (!discovered.ok || !Array.isArray(discovered.tools)) {
       writeSubtask(batchId, {
@@ -288,9 +348,12 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       });
       return;
     }
-    const tools = (discovered.tools as McpToolPayload[])
-      .map((tool) => ({ name: String(tool.name || ''), description: String(tool.description || '') }))
-      .filter((tool) => tool.name);
+    const normalized = normalizeTools(discovered.tools);
+    toolCacheRef.current.set(clientToolCacheKey(subtask.endpointUrl, Boolean(token)), {
+      tools: normalized,
+      expiresAt: Date.now() + CLIENT_TOOLS_TTL_MS,
+    });
+    const tools = normalized.map(({ name, description }) => ({ name, description }));
     writeSubtask(batchId, {
       ...current,
       tools,
@@ -380,4 +443,30 @@ function storageKey(uid: string) {
 
 function textField(value: unknown, fallback: string): string {
   return typeof value === 'string' && value.trim() ? value : fallback;
+}
+
+function clientToolCacheKey(endpointUrl: string, hasToken: boolean): string {
+  return `${endpointUrl.trim()}|${hasToken ? 'auth' : 'anon'}`;
+}
+
+function normalizeTools(rawTools: unknown[]): McpTool[] {
+  return (rawTools as McpToolPayload[])
+    .map((tool) => ({
+      name: String(tool.name || ''),
+      description: String(tool.description || ''),
+      inputSchema: tool.inputSchema,
+    }))
+    .filter((tool) => tool.name);
+}
+
+function isUnknownToolError(called: Record<string, unknown>): boolean {
+  const message = !called.ok
+    ? textField(called.error, '')
+    : called.isError
+      ? textField(called.text, '')
+      : '';
+  if (!message) return false;
+  return /unknown tool|tool\s+["'`]?[^"'`\s]+["'`]?\s+not found|not found.*tool|no such tool|unrecognized tool|invalid tool/i.test(
+    message,
+  );
 }
