@@ -944,16 +944,7 @@ export default function App() {
                     return (
                       <article
                         key={agent.id}
-                        onClick={() => openAgentDetail(agent.id)}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            openAgentDetail(agent.id);
-                          }
-                        }}
-                        className="group bg-white border border-slate-200 hover:border-slate-400 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer text-left"
+                        className="relative group bg-white border border-slate-200 hover:border-slate-400 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors text-left focus-within:ring-2 focus-within:ring-blue-600 focus-within:ring-offset-2"
                       >
                         <div>
                           {/* Agent Header */}
@@ -966,7 +957,13 @@ export default function App() {
                               </div>
                               <div className="min-w-0">
                                 <h3 className="text-base font-bold text-slate-950 group-hover:text-blue-700 transition-colors truncate">
-                                  {agent.name}
+                                  <button
+                                    type="button"
+                                    onClick={() => openAgentDetail(agent.id)}
+                                    className="block max-w-full truncate text-left cursor-pointer focus:outline-none after:content-[''] after:absolute after:inset-0 after:rounded-xl"
+                                  >
+                                    {agent.name}
+                                  </button>
                                 </h3>
                                 <div className="flex items-center gap-1.5 text-xs">
                                   <span className={`font-semibold ${statusMeta.textClass}`}>
@@ -1044,11 +1041,10 @@ export default function App() {
                                       type="button"
                                       title="Mark task done"
                                       aria-label={`Mark ${task.title} done`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
+                                      onClick={() => {
                                         void handleUpdateTaskStatus(task.id, 'completed');
                                       }}
-                                      className="p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer"
+                                      className="relative z-10 p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                                     >
                                       <CheckCircle2 className="w-4 h-4" />
                                     </button>
@@ -1066,7 +1062,10 @@ export default function App() {
 
                         {/* Card Footer */}
                         <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
-                          <span className="inline-flex items-center gap-1 font-medium text-slate-600 group-hover:text-slate-950">
+                          <span
+                            aria-hidden="true"
+                            className="inline-flex items-center gap-1 font-medium text-slate-600 group-hover:text-slate-950"
+                          >
                             <span>Inspect agent</span>
                             <ChevronRight className="w-3.5 h-3.5" />
                           </span>
@@ -1076,8 +1075,7 @@ export default function App() {
                               href={launchUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                              className="relative z-10 inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                             >
                               <span>Open</span>
                               <ExternalLink className="w-3 h-3" />
