@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
-import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
 import { sanitizeHttpsUrl } from '../lib/switchboardRouter';
 
@@ -21,6 +20,7 @@ interface PromptBoardProps {
   onCheckNow: (batchId: string, subtaskId: string) => void;
   onInterval: (batchId: string, subtaskId: string, intervalMs: number) => void;
   onDismiss: (batchId: string) => void;
+  hasToken: (agentName: string, endpointUrl: string) => boolean;
   onSaveToken: (agentName: string, endpointUrl: string, token: string) => void;
   onRemoveToken: (agentName: string, endpointUrl: string) => void;
 }
@@ -72,6 +72,7 @@ function SubtaskCard({
   onDiscover,
   onCheckNow,
   onInterval,
+  hasToken,
   onSaveToken,
   onRemoveToken,
 }: PromptBoardProps & { batchId: string; subtask: LiveSubtask }) {
@@ -79,7 +80,7 @@ function SubtaskCard({
   const elapsed = subtask.startedAt && subtask.status === 'running'
     ? formatElapsed(now - subtask.startedAt)
     : null;
-  const savedToken = tokenEpoch >= 0 && hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
+  const savedToken = tokenEpoch >= 0 && hasToken(subtask.agentName, subtask.endpointUrl);
   const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
   const safeResultLinks = Array.from(
     new Set(

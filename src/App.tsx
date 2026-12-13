@@ -57,6 +57,7 @@ import {
   updateTaskStatus,
 } from './lib/workspaceStore';
 import { usePromptRuns } from './hooks/usePromptRuns';
+import { clearAllMcpTokens } from './lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
 import {
   AgentConnectionType,
@@ -126,11 +127,16 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : { user: null }))
       .then((data: { user?: CloudflareUser | null }) => {
         if (cancelled) return;
-        setUser(data.user ?? null);
+        const nextUser = data.user ?? null;
+        if (!nextUser) {
+          clearAllMcpTokens();
+        }
+        setUser(nextUser);
         setAuthReady(true);
       })
       .catch(() => {
         if (cancelled) return;
+        clearAllMcpTokens();
         setUser(null);
         setAuthReady(true);
       });
@@ -351,6 +357,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    clearAllMcpTokens();
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
     setUser(null);
     setProfileReady(false);
@@ -759,6 +766,7 @@ export default function App() {
         {section === 'dashboard' && selectedAgent && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading agent...</div>}>
             <AgentDetailView
+              uid={user.uid}
               agent={selectedAgent}
               allAgents={agents}
               tasks={tasks}
@@ -805,6 +813,7 @@ export default function App() {
               onCheckNow={(batchId, subtaskId) => void runs.checkNow(batchId, subtaskId)}
               onInterval={runs.setMonitorInterval}
               onDismiss={runs.dismissBatch}
+              hasToken={runs.hasToken}
               onSaveToken={runs.saveToken}
               onRemoveToken={runs.removeToken}
             />

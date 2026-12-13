@@ -31,6 +31,7 @@ import {
 } from '../types';
 
 interface AgentDetailViewProps {
+  uid: string;
   agent: AgentRecord;
   allAgents: AgentRecord[];
   tasks: TaskRecord[];
@@ -69,6 +70,7 @@ function formatTaskTime(task: TaskRecord): string {
 }
 
 export function AgentDetailView({
+  uid,
   agent,
   allAgents,
   tasks,
@@ -102,12 +104,14 @@ export function AgentDetailView({
   const [dispatchingTaskId, setDispatchingTaskId] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
-  const [tokenSaved, setTokenSaved] = useState(false);
+  const [tokenEpoch, setTokenEpoch] = useState(0);
   const [discoveredTools, setDiscoveredTools] = useState<string[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
 
   const connectionType = resolveConnectionType(agent);
+  const tokenKey = mcpTokenKey(agent.name, agent.endpointUrl, uid);
+  const hasSavedToken = tokenEpoch >= 0 && hasMcpToken(tokenKey);
   const baseLaunchUrl = connectionType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
   const swatch = ACCENT_SWATCHES[agent.accentColor] || ACCENT_SWATCHES.blue;
   const statusMeta = AVAILABILITY_META[agent.availability];
@@ -441,9 +445,9 @@ export function AgentDetailView({
               onSubmit={(event) => {
                 event.preventDefault();
                 if (!tokenDraft.trim()) return;
-                saveMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), tokenDraft);
+                saveMcpToken(tokenKey, tokenDraft);
                 setTokenDraft('');
-                setTokenSaved(true);
+                setTokenEpoch((value) => value + 1);
                 onNotify(`Token saved for ${agent.name}. It will not be shown again.`);
               }}
             >
@@ -454,7 +458,7 @@ export function AgentDetailView({
                   autoComplete="off"
                   value={tokenDraft}
                   onChange={(event) => setTokenDraft(event.target.value)}
-                  placeholder={hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)) || tokenSaved ? 'Replace the saved token' : 'Paste the token here'}
+                  placeholder={hasSavedToken ? 'Replace the saved token' : 'Paste the token here'}
                   className="mt-1 w-full h-9 px-3 text-sm font-normal border border-slate-300 rounded-lg"
                 />
               </label>
@@ -468,7 +472,7 @@ export function AgentDetailView({
                   onClick={() => {
                     setDiscovering(true);
                     setDiscoverError(null);
-                    const token = readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)) || undefined;
+                    const token = readMcpToken(tokenKey) || undefined;
                     void fetch('/api/mcp/discover', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -490,12 +494,12 @@ export function AgentDetailView({
                 >
                   {discovering ? 'Discovering...' : 'Discover tools'}
                 </button>
-                {(tokenSaved || hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl))) && (
+                {hasSavedToken && (
                   <button
                     type="button"
                     onClick={() => {
-                      clearMcpToken(mcpTokenKey(agent.name, agent.endpointUrl));
-                      setTokenSaved(false);
+                      clearMcpToken(tokenKey);
+                      setTokenEpoch((value) => value + 1);
                       onNotify(`Removed the saved token for ${agent.name}.`);
                     }}
                     className="h-9 px-3 text-xs font-semibold text-slate-600 cursor-pointer"
@@ -505,7 +509,7 @@ export function AgentDetailView({
                 )}
               </div>
               <p className="sm:col-span-2 text-[11px] text-slate-500">
-                {(tokenSaved || hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl)))
+                {hasSavedToken
                   ? 'A token is saved for this browser session. It is used for discovery and calls only, and it is never shown again.'
                   : 'Leave this blank if the server does not need a token. Switchboard never displays a saved token.'}
               </p>

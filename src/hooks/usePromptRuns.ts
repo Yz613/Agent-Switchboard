@@ -33,6 +33,8 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   const inFlight = useRef(new Set<string>());
   const mirrorRef = useRef(mirror);
   mirrorRef.current = mirror;
+  const uidRef = useRef(uid);
+  uidRef.current = uid;
 
   useEffect(() => {
     if (!uid) {
@@ -83,7 +85,11 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     commit(batchesRef.current.map((item) => (item.id === batchId ? batch : item)));
   };
 
-  const tokenFor = (subtask: LiveSubtask) => hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
+  const tokenFor = (subtask: LiveSubtask) => {
+    const activeUid = uidRef.current;
+    if (!activeUid) return false;
+    return hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl, activeUid));
+  };
 
   const refreshBatch = (batchId: string) => {
     const current = batchesRef.current.find((batch) => batch.id === batchId);
@@ -92,8 +98,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   };
 
   const start = (plan: RoutePlan) => {
+    const activeUid = uidRef.current;
     const batch = createBatch(plan, Date.now(), (agentName, endpointUrl) =>
-      hasMcpToken(mcpTokenKey(agentName, endpointUrl)),
+      activeUid ? hasMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid)) : false,
     );
     commit([batch, ...batchesRef.current].slice(0, 15));
     void pump(batch.id);
@@ -101,7 +108,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   };
 
   const saveToken = (agentName: string, endpointUrl: string, token: string) => {
-    const key = mcpTokenKey(agentName, endpointUrl);
+    const activeUid = uidRef.current;
+    if (!activeUid) return;
+    const key = mcpTokenKey(agentName, endpointUrl, activeUid);
     if (token.trim()) saveMcpToken(key, token);
     setTokenEpoch((value) => value + 1);
     commit(batchesRef.current.map((batch) => resettleBatch(batch, tokenFor)));
@@ -109,7 +118,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   };
 
   const removeToken = (agentName: string, endpointUrl: string) => {
-    clearMcpToken(mcpTokenKey(agentName, endpointUrl));
+    const activeUid = uidRef.current;
+    if (!activeUid) return;
+    clearMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid));
     setTokenEpoch((value) => value + 1);
     commit(batchesRef.current.map((batch) => resettleBatch(batch, tokenFor)));
   };
@@ -210,7 +221,10 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     try {
       await mirrorStart(batchId, subtaskId);
       const latest = findSubtask(batchId, subtaskId) || initial;
-      const token = readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl)) || undefined;
+      const activeUid = uidRef.current;
+      const token = activeUid
+        ? readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl, activeUid)) || undefined
+        : undefined;
       const discovered = await postMcp('/api/mcp/discover', {
         endpointUrl: latest.endpointUrl,
         token,
@@ -277,7 +291,10 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   async function discover(batchId: string, subtaskId: string) {
     const subtask = findSubtask(batchId, subtaskId);
     if (!subtask) return;
-    const token = readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl)) || undefined;
+    const activeUid = uidRef.current;
+    const token = activeUid
+      ? readMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl, activeUid)) || undefined
+      : undefined;
     writeSubtask(batchId, { ...subtask, lastStep: 'Discovering tools.' });
     const discovered = await postMcp('/api/mcp/discover', { endpointUrl: subtask.endpointUrl, token });
     const current = findSubtask(batchId, subtaskId) || subtask;
@@ -355,7 +372,9 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     checkNow: runSubtask,
     hasToken: (agentName: string, endpointUrl: string) => {
       void tokenEpoch;
-      return hasMcpToken(mcpTokenKey(agentName, endpointUrl));
+      const activeUid = uidRef.current;
+      if (!activeUid) return false;
+      return hasMcpToken(mcpTokenKey(agentName, endpointUrl, activeUid));
     },
   };
 }
