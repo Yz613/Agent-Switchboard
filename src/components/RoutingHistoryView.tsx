@@ -79,8 +79,8 @@ export function RoutingHistoryView({
               {log.wasOverridden && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-amber-700">
-                    Recommended {log.recommendedAgentName}
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 font-medium">
+                    Overridden · Recommended {log.recommendedAgentName}
                   </span>
                 </>
               )}

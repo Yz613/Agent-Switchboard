@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
+import type { AgentAlternative } from '../lib/switchboardRouter';
+import { AgentSwitcherStrip, FitSignalChips, formatAgentMetaLine } from './RoutingSignalsStrip';
 
 interface PromptBoardProps {
   batches: PromptBatch[];
@@ -20,6 +22,7 @@ interface PromptBoardProps {
   onCheckNow: (batchId: string, subtaskId: string) => void;
   onInterval: (batchId: string, subtaskId: string, intervalMs: number) => void;
   onDismiss: (batchId: string) => void;
+  onReassign: (batchId: string, subtaskId: string, alternative: AgentAlternative) => void;
   onSaveToken: (agentName: string, endpointUrl: string, token: string) => void;
   onRemoveToken: (agentName: string, endpointUrl: string) => void;
 }
@@ -71,6 +74,7 @@ function SubtaskCard({
   onDiscover,
   onCheckNow,
   onInterval,
+  onReassign,
   onSaveToken,
   onRemoveToken,
 }: PromptBoardProps & { batchId: string; subtask: LiveSubtask }) {
@@ -80,21 +84,39 @@ function SubtaskCard({
     : null;
   const savedToken = tokenEpoch >= 0 && hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl));
   const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
+  const alternatives = Array.isArray(subtask.alternatives) ? subtask.alternatives : [];
+  const overriddenFrom =
+    subtask.recommendedAgentId && subtask.recommendedAgentId !== subtask.agentId
+      ? subtask.recommendedAgentName
+      : null;
 
   return (
-    <div className="border border-slate-200 rounded-xl p-4">
+    <div className="border border-slate-200 rounded-xl p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-bold text-slate-950">{subtask.title}</h3>
-        <span className={`text-[11px] font-semibold rounded-md px-2 py-0.5 ${chipClass(subtask)}`}>
-          {label}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-bold text-slate-950">{subtask.title}</h3>
+          <span className={`text-[11px] font-semibold rounded-full px-2 py-0.5 ${chipClass(subtask)}`}>
+            {label}
+          </span>
+        </div>
       </div>
-      <p className="mt-1 text-xs text-slate-600">
-        {subtask.agentName}
-        {subtask.mode === 'mcp' ? ' · MCP executor' : subtask.mode === 'launch' ? ' · Launch link' : ''}
+      <p className="mt-1 text-xs text-slate-600 tabular-nums">
+        {formatAgentMetaLine({
+          agentName: subtask.agentName,
+          mode: subtask.mode,
+          score: subtask.score,
+          signals: subtask.rationaleSignals,
+        })}
       </p>
-      <p className="mt-1 text-xs text-slate-500">{subtask.rationale}</p>
-      <p className="mt-2 text-xs text-slate-700">
+      <FitSignalChips signals={subtask.rationaleSignals} overriddenFrom={overriddenFrom} />
+      <p className="mt-2 text-xs text-slate-600">{subtask.rationale}</p>
+      <AgentSwitcherStrip
+        currentAgentName={subtask.agentName}
+        currentScore={subtask.score}
+        alternatives={alternatives}
+        onSelect={(alternative) => onReassign(batchId, subtask.id, alternative)}
+      />
+      <p className="mt-2.5 text-xs text-slate-700">
         {elapsed ? `${elapsed} · ` : ''}
         {subtask.lastStep}
       </p>

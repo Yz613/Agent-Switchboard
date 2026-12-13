@@ -48,6 +48,7 @@ import {
   deleteTask,
   ensureUserProfile,
   reassignTask,
+  recordRoutingLog,
   seedStarterRoster,
   subscribeToAgents,
   subscribeToRoutingLogs,
@@ -152,13 +153,33 @@ export default function App() {
               title: subtask.title,
               description: subtask.instruction,
               priority,
-              recommendedAgentId: subtask.agentId,
-              recommendedAgentName: subtask.agentName,
+              recommendedAgentId: subtask.recommendedAgentId || subtask.agentId,
+              recommendedAgentName: subtask.recommendedAgentName || subtask.agentName,
               assignedAgentId: subtask.agentId,
               assignedAgentName: subtask.agentName,
               matchScore: subtask.score,
               rationale: subtask.rationale,
             }),
+          onReassign: async (subtask, priority) => {
+            if (subtask.firestoreTaskId) {
+              try {
+                await reassignTask(uid, subtask.firestoreTaskId, subtask.agentId, subtask.agentName);
+              } catch {
+                // Task may already be completed in Firestore; still record the override log.
+              }
+            }
+            await recordRoutingLog({
+              uid,
+              prompt: subtask.instruction || subtask.title,
+              priority,
+              recommendedAgentId: subtask.recommendedAgentId || subtask.agentId,
+              recommendedAgentName: subtask.recommendedAgentName || subtask.agentName,
+              assignedAgentId: subtask.agentId,
+              assignedAgentName: subtask.agentName,
+              matchScore: subtask.score,
+              rationale: subtask.rationale,
+            });
+          },
           onStatus: (taskId, status) => updateTaskStatus(uid, taskId, status),
         }
       : null,
@@ -767,6 +788,7 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-2xl px-5 py-7 sm:px-10 sm:py-8">
               <TaskCommandBar
                 agents={agents}
+                overrideHints={overrideHints}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}
@@ -788,6 +810,7 @@ export default function App() {
               onCheckNow={(batchId, subtaskId) => void runs.checkNow(batchId, subtaskId)}
               onInterval={runs.setMonitorInterval}
               onDismiss={runs.dismissBatch}
+              onReassign={runs.reassignSubtask}
               onSaveToken={runs.saveToken}
               onRemoveToken={runs.removeToken}
             />

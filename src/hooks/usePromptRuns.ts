@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
-import { buildToolArguments, extractFeedItems, pickTool, type RoutePlan } from '../lib/switchboardRouter';
+import {
+  buildToolArguments,
+  extractFeedItems,
+  pickTool,
+  type AgentAlternative,
+  type RoutePlan,
+} from '../lib/switchboardRouter';
 import {
   applyMonitorItems,
+  applySubtaskReassignment,
   attemptSpendApproval,
   createBatch,
   reconfirmSpend,
@@ -15,6 +22,7 @@ import type { TaskPriority, TaskStatus } from '../types';
 interface MirrorHandlers {
   rosterIds: Set<string>;
   onAssign: (subtask: LiveSubtask, priority: TaskPriority) => Promise<string>;
+  onReassign?: (subtask: LiveSubtask, priority: TaskPriority) => Promise<void>;
   onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
 }
 
@@ -30,9 +38,19 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
   const [tokenEpoch, setTokenEpoch] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const batchesRef = useRef<PromptBatch[]>([]);
-  const inFlight = useRef(new Set<string>());
+  const activeRuns = useRef(new Map<string, number>());
+  const runGenerations = useRef(new Map<string, number>());
   const mirrorRef = useRef(mirror);
   mirrorRef.current = mirror;
+
+  const bumpGeneration = (subtaskId: string): number => {
+    const next = (runGenerations.current.get(subtaskId) ?? 0) + 1;
+    runGenerations.current.set(subtaskId, next);
+    return next;
+  };
+
+  const isCurrentGeneration = (subtaskId: string, generation: number): boolean =>
+    (runGenerations.current.get(subtaskId) ?? 0) === generation;
 
   useEffect(() => {
     if (!uid) {
@@ -181,6 +199,31 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     commit(batchesRef.current.filter((batch) => batch.id !== batchId));
   };
 
+  const reassignSubtask = (batchId: string, subtaskId: string, alternative: AgentAlternative) => {
+    const subtask = findSubtask(batchId, subtaskId);
+    if (!subtask || alternative.agentId === subtask.agentId) return;
+
+    // Invalidate any in-flight MCP discovery/call so stale responses are ignored.
+    bumpGeneration(subtaskId);
+    activeRuns.current.delete(subtaskId);
+
+    const reassigned = applySubtaskReassignment(subtask, alternative);
+    writeSubtask(batchId, reassigned);
+    refreshBatch(batchId);
+
+    const settled = findSubtask(batchId, subtaskId) || reassigned;
+    const willAutoStartInFirestore =
+      !settled.firestoreTaskId &&
+      settled.mode === 'mcp' &&
+      settled.status === 'queued';
+
+    if (!willAutoStartInFirestore) {
+      void mirrorReassign(batchId, subtaskId);
+    }
+
+    void pump(batchId);
+  };
+
   async function pump(batchId: string) {
     const batch = batchesRef.current.find((item) => item.id === batchId);
     if (!batch) return;
@@ -188,16 +231,17 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       subtask.mode === 'mcp' &&
       subtask.status === 'queued' &&
       subtask.dependsOn.every((id) => batch.subtasks.find((item) => item.id === id)?.status === 'done') &&
-      !inFlight.current.has(subtask.id)
+      !activeRuns.current.has(subtask.id)
     ));
     await Promise.all(ready.map((subtask) => runSubtask(batchId, subtask.id)));
   }
 
   async function runSubtask(batchId: string, subtaskId: string) {
     const initial = findSubtask(batchId, subtaskId);
-    if (!initial || initial.mode !== 'mcp' || inFlight.current.has(subtaskId)) return;
+    if (!initial || initial.mode !== 'mcp' || activeRuns.current.has(subtaskId)) return;
     if (initial.status !== 'queued' && initial.status !== 'monitoring') return;
-    inFlight.current.add(subtaskId);
+    const generation = bumpGeneration(subtaskId);
+    activeRuns.current.set(subtaskId, generation);
     const startedAt = initial.startedAt ?? Date.now();
     writeSubtask(batchId, {
       ...initial,
@@ -209,12 +253,14 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     });
     try {
       await mirrorStart(batchId, subtaskId);
+      if (!isCurrentGeneration(subtaskId, generation)) return;
       const latest = findSubtask(batchId, subtaskId) || initial;
       const token = readMcpToken(mcpTokenKey(latest.agentName, latest.endpointUrl)) || undefined;
       const discovered = await postMcp('/api/mcp/discover', {
         endpointUrl: latest.endpointUrl,
         token,
       });
+      if (!isCurrentGeneration(subtaskId, generation)) return;
       if (!discovered.ok || !Array.isArray(discovered.tools)) {
         throw new Error(textField(discovered.error, 'Tool discovery failed.'));
       }
@@ -240,6 +286,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
         toolName: chosen.name,
         arguments: buildToolArguments(latest.instruction, latest.kind, latest.inputs, chosen.inputSchema),
       });
+      if (!isCurrentGeneration(subtaskId, generation)) return;
       if (!called.ok) throw new Error(textField(called.error, 'The tool call failed.'));
       if (called.isError) throw new Error(textField(called.text, 'The tool reported a failure.'));
       const current = findSubtask(batchId, subtaskId) || latest;
@@ -256,6 +303,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
         await mirrorFinish(batchId, subtaskId);
       }
     } catch (error) {
+      if (!isCurrentGeneration(subtaskId, generation)) return;
       const current = findSubtask(batchId, subtaskId);
       if (current) {
         writeSubtask(batchId, {
@@ -268,9 +316,13 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
         });
       }
     } finally {
-      inFlight.current.delete(subtaskId);
-      refreshBatch(batchId);
-      void pump(batchId);
+      if (activeRuns.current.get(subtaskId) === generation) {
+        activeRuns.current.delete(subtaskId);
+      }
+      if (isCurrentGeneration(subtaskId, generation)) {
+        refreshBatch(batchId);
+        void pump(batchId);
+      }
     }
   }
 
@@ -326,6 +378,18 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     }
   }
 
+  async function mirrorReassign(batchId: string, subtaskId: string) {
+    const handlers = mirrorRef.current;
+    const batch = batchesRef.current.find((item) => item.id === batchId);
+    const subtask = batch?.subtasks.find((item) => item.id === subtaskId);
+    if (!handlers?.onReassign || !batch || !subtask || !handlers.rosterIds.has(subtask.agentId)) return;
+    try {
+      await handlers.onReassign(subtask, batch.priority);
+    } catch {
+      // Keep the visible reassignment in place even if workspace sync rejects the write.
+    }
+  }
+
   async function mirrorFinish(batchId: string, subtaskId: string) {
     const handlers = mirrorRef.current;
     const subtask = findSubtask(batchId, subtaskId);
@@ -351,6 +415,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     continueWithoutDependency,
     setMonitorInterval,
     dismissBatch,
+    reassignSubtask,
     discover,
     checkNow: runSubtask,
     hasToken: (agentName: string, endpointUrl: string) => {

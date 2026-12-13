@@ -1,11 +1,20 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, X } from 'lucide-react';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
-import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
+import {
+  buildPlan,
+  rosterForRouting,
+  swapPlannedSubtaskAgent,
+  type AgentAlternative,
+  type OverrideHint,
+  type RoutePlan,
+} from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
+import { AgentSwitcherStrip, FitSignalChips, formatAgentMetaLine } from './RoutingSignalsStrip';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
+  overrideHints?: OverrideHint[];
   draftPrompt: string;
   draftPriority: TaskPriority;
   onDraftPromptChange: (value: string) => void;
@@ -15,6 +24,7 @@ interface TaskCommandBarProps {
 
 export function TaskCommandBar({
   agents,
+  overrideHints = [],
   draftPrompt,
   draftPriority,
   onDraftPromptChange,
@@ -22,6 +32,7 @@ export function TaskCommandBar({
   onStart,
 }: TaskCommandBarProps) {
   const [plan, setPlan] = useState<RoutePlan | null>(null);
+  const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const roster = useMemo(
     () => rosterForRouting(agents.map((agent) => ({
@@ -43,15 +54,27 @@ export function TaskCommandBar({
       setPlan(null);
       return;
     }
-    const next = buildPlan(trimmed, roster, priority);
+    const next = buildPlan(trimmed, roster, priority, overrideHints);
     setErrorMessage(null);
-    if (next.needsConfirm) {
+    if (next.needsConfirm || reviewBeforeRun) {
       setPlan(next);
       return;
     }
     setPlan(null);
     onDraftPromptChange('');
     onStart(next);
+  };
+
+  const handleSwapPlannedAgent = (subtaskIndex: number, alternative: AgentAlternative) => {
+    setPlan((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        subtasks: current.subtasks.map((subtask, idx) =>
+          idx === subtaskIndex ? swapPlannedSubtaskAgent(subtask, alternative) : subtask,
+        ),
+      };
+    });
   };
 
   return (
@@ -110,25 +133,51 @@ export function TaskCommandBar({
         </div>
       </form>
 
-      {!plan && (
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1.5">
-          <span className="text-xs text-slate-400">Try:</span>
-          {EXAMPLE_ROUTING_PROMPTS.map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              onClick={() => {
-                onDraftPromptChange(item.prompt);
-                onDraftPriorityChange(item.priority);
-                routePrompt(item.prompt, item.priority);
-              }}
-              className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-950 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {item.label}
-            </button>
-          ))}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={reviewBeforeRun}
+            aria-label="Review before run"
+            onClick={() => setReviewBeforeRun((prev) => !prev)}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-600 focus:ring-offset-1 ${
+              reviewBeforeRun
+                ? 'bg-slate-900 border-slate-900'
+                : 'bg-slate-100 border-slate-300'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                reviewBeforeRun
+                  ? 'translate-x-4.5 bg-white'
+                  : 'translate-x-0.5 bg-slate-500'
+              }`}
+            />
+          </button>
+          <span className="text-xs font-medium text-slate-600">Review before run</span>
         </div>
-      )}
+
+        {!plan && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+            <span className="text-xs text-slate-400">Try:</span>
+            {EXAMPLE_ROUTING_PROMPTS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => {
+                  onDraftPromptChange(item.prompt);
+                  onDraftPriorityChange(item.priority);
+                  routePrompt(item.prompt, item.priority);
+                }}
+                className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-950 bg-slate-100 hover:bg-slate-200/80 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
 
       {errorMessage && (
         <p role="alert" className="mt-4 text-sm text-red-700">{errorMessage}</p>
@@ -140,8 +189,10 @@ export function TaskCommandBar({
             <div>
               <h2 className="text-base font-bold text-slate-950">Confirm this split</h2>
               <p className="mt-1 text-sm text-slate-600">
-                {plan.subtasks.length} {plan.subtasks.length === 1 ? 'subtask' : 'subtasks'}. One
-                approval covers the batch. Orders and messages still pause again before anything is sent.
+                {plan.subtasks.length} {plan.subtasks.length === 1 ? 'subtask' : 'subtasks'}.{' '}
+                {plan.confirmReasons.length > 0
+                  ? 'One approval covers the batch. Orders and messages still pause again before anything is sent.'
+                  : 'Review before run is enabled. Inspect fit signals or swap agents before starting.'}
               </p>
             </div>
             <button
@@ -153,32 +204,58 @@ export function TaskCommandBar({
               <X className="w-4 h-4" />
             </button>
           </div>
-          <ul className="mt-4 space-y-3">
-            {plan.confirmReasons.map((reason) => (
-              <li key={reason} className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                {reason}
-              </li>
-            ))}
-          </ul>
+          {plan.confirmReasons.length > 0 && (
+            <ul className="mt-4 space-y-2">
+              {plan.confirmReasons.map((reason) => (
+                <li key={reason} className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  {reason}
+                </li>
+              ))}
+            </ul>
+          )}
           <ol className="mt-4 space-y-3">
-            {plan.subtasks.map((subtask, index) => (
-              <li key={`${subtask.title}-${index}`} className="border border-slate-200 rounded-xl p-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-bold text-slate-950">{subtask.title}</h3>
-                  <ConnectionBadge mode={subtask.assignment.mode} name={subtask.assignment.agentName} />
-                </div>
-                <p className="mt-1.5 text-xs text-slate-600">{subtask.assignment.rationale}</p>
-                <p className="mt-2 text-xs text-slate-500">Done when: {subtask.successCondition}</p>
-                <dl className="mt-2 grid gap-1">
-                  {subtask.inputs.map((input) => (
-                    <div key={input.label} className="text-xs text-slate-700">
-                      <dt className="inline font-semibold">{input.label}: </dt>
-                      <dd className="inline">{input.value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </li>
-            ))}
+            {plan.subtasks.map((subtask, index) => {
+              const overriddenFrom =
+                subtask.recommendedAgentId !== subtask.assignment.agentId
+                  ? subtask.recommendedAgentName
+                  : null;
+              return (
+                <li key={`${subtask.title}-${index}`} className="border border-slate-200 rounded-xl p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-slate-950">{subtask.title}</h3>
+                    <ConnectionBadge mode={subtask.assignment.mode} name={subtask.assignment.agentName} />
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600 tabular-nums">
+                    {formatAgentMetaLine({
+                      agentName: subtask.assignment.agentName,
+                      mode: subtask.assignment.mode,
+                      score: subtask.assignment.score,
+                      signals: subtask.assignment.rationaleSignals,
+                    })}
+                  </p>
+                  <FitSignalChips
+                    signals={subtask.assignment.rationaleSignals}
+                    overriddenFrom={overriddenFrom}
+                  />
+                  <p className="mt-2 text-xs text-slate-600">{subtask.assignment.rationale}</p>
+                  <AgentSwitcherStrip
+                    currentAgentName={subtask.assignment.agentName}
+                    currentScore={subtask.assignment.score}
+                    alternatives={subtask.alternatives}
+                    onSelect={(alternative) => handleSwapPlannedAgent(index, alternative)}
+                  />
+                  <p className="mt-2.5 text-xs text-slate-500">Done when: {subtask.successCondition}</p>
+                  <dl className="mt-2 grid gap-1">
+                    {subtask.inputs.map((input) => (
+                      <div key={input.label} className="text-xs text-slate-700">
+                        <dt className="inline font-semibold">{input.label}: </dt>
+                        <dd className="inline">{input.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </li>
+              );
+            })}
           </ol>
           <div className="mt-4 flex justify-end">
             <button
