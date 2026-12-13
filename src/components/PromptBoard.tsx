@@ -91,9 +91,48 @@ function SubtaskCard({
       </div>
       <p className="mt-1 text-xs text-slate-600">
         {subtask.agentName}
-        {subtask.mode === 'mcp' ? ' · MCP executor' : subtask.mode === 'launch' ? ' · Launch link' : ''}
+        {subtask.mode === 'mcp'
+          ? ' · MCP executor'
+          : subtask.mode === 'webhook'
+            ? ' · Webhook'
+            : subtask.mode === 'local'
+              ? ' · Local agent'
+              : subtask.mode === 'launch'
+                ? ' · Launch link'
+                : ' · Capability gap'}
       </p>
       <p className="mt-1 text-xs text-slate-500">{subtask.rationale}</p>
+      {subtask.matchedCapabilities && subtask.matchedCapabilities.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {subtask.matchedCapabilities.map((cap) => (
+            <span
+              key={cap}
+              className="text-[11px] font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5"
+            >
+              {cap}
+            </span>
+          ))}
+        </div>
+      )}
+      {subtask.mode === 'unassigned' &&
+        subtask.recommendedConnectors &&
+        subtask.recommendedConnectors.length > 0 && (
+          <div className="mt-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+            <p className="font-semibold">Recommended connectors</p>
+            <ul className="mt-1 space-y-0.5">
+              {subtask.recommendedConnectors.map((connector) => (
+                <li key={connector.presetId}>
+                  <span className="font-semibold">{connector.name}</span>
+                  {' · '}
+                  {connector.connectionType === 'mcp' ? 'MCP' : connector.connectionType === 'webhook' ? 'Webhook' : 'Web launch'}
+                  {connector.matchedCapabilities.length > 0
+                    ? ` — ${connector.matchedCapabilities.join(', ')}`
+                    : ''}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       <p className="mt-2 text-xs text-slate-700">
         {elapsed ? `${elapsed} · ` : ''}
         {subtask.lastStep}

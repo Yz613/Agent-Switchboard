@@ -1,11 +1,14 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, X } from 'lucide-react';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
+import type { OverrideHint } from '../lib/capabilityScoring';
 import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
+  activeTaskCountByAgent?: Record<string, number>;
+  overrideHints?: OverrideHint[];
   draftPrompt: string;
   draftPriority: TaskPriority;
   onDraftPromptChange: (value: string) => void;
@@ -15,6 +18,8 @@ interface TaskCommandBarProps {
 
 export function TaskCommandBar({
   agents,
+  activeTaskCountByAgent,
+  overrideHints,
   draftPrompt,
   draftPriority,
   onDraftPromptChange,
@@ -24,16 +29,22 @@ export function TaskCommandBar({
   const [plan, setPlan] = useState<RoutePlan | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const roster = useMemo(
-    () => rosterForRouting(agents.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      description: agent.description,
-      capabilities: agent.capabilities,
-      connectionType: agent.connectionType,
-      endpointUrl: agent.endpointUrl,
-      availability: agent.availability,
-    }))),
-    [agents],
+    () =>
+      rosterForRouting(
+        agents.map((agent) => ({
+          id: agent.id,
+          name: agent.name,
+          tagline: agent.tagline,
+          description: agent.description,
+          capabilities: agent.capabilities,
+          connectionType: agent.connectionType,
+          endpointUrl: agent.endpointUrl,
+          availability: agent.availability,
+          maxConcurrentTasks: agent.maxConcurrentTasks,
+        })),
+        activeTaskCountByAgent,
+      ),
+    [agents, activeTaskCountByAgent],
   );
 
   const routePrompt = (prompt: string, priority: TaskPriority) => {
@@ -43,7 +54,7 @@ export function TaskCommandBar({
       setPlan(null);
       return;
     }
-    const next = buildPlan(trimmed, roster, priority);
+    const next = buildPlan(trimmed, roster, priority, { overrideHints });
     setErrorMessage(null);
     if (next.needsConfirm) {
       setPlan(next);
@@ -168,6 +179,32 @@ export function TaskCommandBar({
                   <ConnectionBadge mode={subtask.assignment.mode} name={subtask.assignment.agentName} />
                 </div>
                 <p className="mt-1.5 text-xs text-slate-600">{subtask.assignment.rationale}</p>
+                {subtask.assignment.matchedCapabilities && subtask.assignment.matchedCapabilities.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {subtask.assignment.matchedCapabilities.map((cap) => (
+                      <span
+                        key={cap}
+                        className="text-[11px] font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5"
+                      >
+                        {cap}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {subtask.assignment.mode === 'unassigned' &&
+                  subtask.assignment.recommendedConnectors &&
+                  subtask.assignment.recommendedConnectors.length > 0 && (
+                    <div className="mt-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                      <span className="font-semibold">Suggested connectors: </span>
+                      {subtask.assignment.recommendedConnectors
+                        .map((connector) =>
+                          connector.matchedCapabilities.length > 0
+                            ? `${connector.name} (${connector.matchedCapabilities.join(', ')})`
+                            : connector.name,
+                        )
+                        .join(' · ')}
+                    </div>
+                  )}
                 <p className="mt-2 text-xs text-slate-500">Done when: {subtask.successCondition}</p>
                 <dl className="mt-2 grid gap-1">
                   {subtask.inputs.map((input) => (
@@ -204,8 +241,14 @@ function ConnectionBadge({ mode, name }: { mode: RoutePlan['subtasks'][number]['
   if (mode === 'mcp') {
     return <span className="text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-1.5 py-0.5">{name} · MCP</span>;
   }
+  if (mode === 'webhook') {
+    return <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-1.5 py-0.5">{name} · Webhook</span>;
+  }
+  if (mode === 'local') {
+    return <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-1.5 py-0.5">{name} · Local</span>;
+  }
   if (mode === 'launch') {
     return <span className="text-[11px] font-semibold text-violet-800 bg-violet-50 border border-violet-200 rounded-md px-1.5 py-0.5">Opens in {name}</span>;
   }
-  return <span className="text-[11px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5">No MCP executor</span>;
+  return <span className="text-[11px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5">Capability gap</span>;
 }

@@ -4,6 +4,7 @@ import {
   diffFeed,
   type AgentChoice,
   type ApprovalReason,
+  type ConnectorRecommendation,
   type FeedItem,
   type PlanInput,
   type PlannedSubtask,
@@ -54,6 +55,12 @@ export interface LiveSubtask {
   score: number;
   rationale: string;
   launchUrl: string | null;
+  matchedCapabilities?: string[];
+  recommendedConnectors?: ConnectorRecommendation[];
+  agentTagline?: string;
+  agentDescription?: string;
+  agentCapabilities?: string[];
+  agentMaxConcurrentTasks?: number;
   status: LiveStatus;
   blockKind: BlockKind;
   blockedReason: string | null;
@@ -151,7 +158,7 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
       status: 'blocked',
       blockKind: 'no_executor',
       blockedReason: subtask.rationale,
-      unblockAction: subtask.launchUrl ? 'Open it for me' : 'Connect an MCP executor',
+      unblockAction: subtask.launchUrl ? 'Open it for me' : 'Connect a matching agent',
       lastStep: 'Nothing is running.',
     };
   }
@@ -167,7 +174,7 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
         : 'Paused before it spends money, sends a message, or contacts someone.',
     };
   }
-  if (subtask.authRequired && !hasToken) {
+  if (subtask.mode === 'mcp' && subtask.authRequired && !hasToken) {
     return {
       ...subtask,
       status: 'blocked',
@@ -177,13 +184,21 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
       lastStep: 'Blocked on authentication.',
     };
   }
+  const queuedStep =
+    subtask.mode === 'webhook'
+      ? 'Queued to dispatch webhook.'
+      : subtask.mode === 'local'
+        ? 'Queued for local execution.'
+        : subtask.lastStep === 'Discovering tools'
+          ? subtask.lastStep
+          : 'Queued to run.';
   return {
     ...subtask,
     status: 'queued',
     blockKind: null,
     blockedReason: null,
     unblockAction: null,
-    lastStep: subtask.lastStep === 'Discovering tools' ? subtask.lastStep : 'Queued to run.',
+    lastStep: queuedStep,
   };
 }
 
@@ -346,6 +361,12 @@ function fromPlanned(planned: PlannedSubtask, id: string, dependsOn: string[]): 
     score: planned.assignment.score,
     rationale: planned.assignment.rationale,
     launchUrl: planned.assignment.launchUrl,
+    matchedCapabilities: planned.assignment.matchedCapabilities ?? [],
+    recommendedConnectors: planned.assignment.recommendedConnectors ?? [],
+    agentTagline: planned.assignment.agentTagline,
+    agentDescription: planned.assignment.agentDescription,
+    agentCapabilities: planned.assignment.agentCapabilities,
+    agentMaxConcurrentTasks: planned.assignment.agentMaxConcurrentTasks,
     status: 'queued',
     blockKind: null,
     blockedReason: null,

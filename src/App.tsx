@@ -767,6 +767,8 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-2xl px-5 py-7 sm:px-10 sm:py-8">
               <TaskCommandBar
                 agents={agents}
+                activeTaskCountByAgent={activeTaskCountByAgent}
+                overrideHints={overrideHints}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}

@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
+import { routeTaskLocally, type OverrideHint } from './src/lib/capabilityScoring.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,22 +20,11 @@ interface AgentRoutingInput {
   maxConcurrentTasks: number;
 }
 
-interface OverrideHint {
-  prompt: string;
-  assignedAgentId: string;
-}
-
 interface RouteTaskRequestBody {
   prompt?: string;
   priority?: 'low' | 'medium' | 'high' | 'urgent';
   agents?: AgentRoutingInput[];
   overrideHints?: OverrideHint[];
-}
-
-interface RoutingAlternative {
-  agentId: string;
-  matchScore: number;
-  tradeoffNote: string;
 }
 
 type RunExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'launched' | 'cancelled';
@@ -84,29 +74,6 @@ interface QueuedRunJob {
 
 const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 const VALID_AVAILABILITY = new Set(['available', 'busy', 'offline']);
-
-const STOP_WORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'before', 'by', 'can', 'do', 'for', 'from',
-  'help', 'i', 'in', 'into', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'our', 'please',
-  'should', 'that', 'the', 'this', 'to', 'us', 'we', 'with', 'you', 'your',
-]);
-
-const TERM_GROUPS = [
-  ['research', 'researching', 'investigate', 'investigation', 'analyze', 'analysis', 'competitive', 'market', 'source', 'sourcing', 'fact', 'verify', 'verification'],
-  ['writing', 'write', 'draft', 'copy', 'copywriting', 'editorial', 'polish', 'announcement', 'email', 'narrative', 'storytelling'],
-  ['engineering', 'engineer', 'code', 'coding', 'bug', 'debug', 'api', 'architecture', 'script', 'automation', 'pull', 'request', 'test', 'technical'],
-  ['planning', 'plan', 'planning', 'roadmap', 'strategy', 'prioritize', 'priority', 'sprint', 'project'],
-  ['finance', 'financial', 'budget', 'budgeting', 'cost', 'spend', 'audit', 'vendor', 'pricing', 'compliance'],
-  ['operations', 'operational', 'workflow', 'process', 'sop', 'checklist', 'organize', 'organization'],
-  ['decision', 'decide', 'decision', 'triage', 'risk', 'incident', 'escalation', 'mitigation'],
-  ['data', 'dataset', 'spreadsheet', 'metrics', 'statistics', 'quantitative', 'modeling'],
-];
-
-const TERM_TO_GROUP = new Map<string, string>();
-for (const group of TERM_GROUPS) {
-  const canonical = group[0];
-  for (const term of group) TERM_TO_GROUP.set(term, canonical);
-}
 
 const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
 const taskRuns = new Map<string, TaskRunRecord>();
@@ -192,109 +159,6 @@ function isBlockedWebhookHost(host: string): boolean {
     /^169\.254\./.test(lower) ||
     /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
   );
-}
-
-function termsFor(text: string): Set<string> {
-  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  return new Set(
-    words
-      .filter((word) => word.length > 1 && !STOP_WORDS.has(word))
-      .map((word) => TERM_TO_GROUP.get(word) ?? word),
-  );
-}
-
-function routeLocally(
-  prompt: string,
-  priority: string,
-  agents: AgentRoutingInput[],
-  overrideHints: OverrideHint[] = [],
-) {
-  const taskTerms = termsFor(prompt);
-  const urgent = priority === 'high' || priority === 'urgent';
-  const eligible = agents.filter((agent) => agent.availability !== 'offline');
-  const candidates = eligible.length > 0 ? eligible : agents;
-
-  // Compute override boost per agent from past user overrides with overlapping terms
-  const overrideBoostByAgent = new Map<string, number>();
-  for (const hint of overrideHints.slice(0, 40)) {
-    const hintTerms = termsFor(hint.prompt);
-    const overlap = [...taskTerms].filter((t) => hintTerms.has(t)).length;
-    if (overlap > 0) {
-      const current = overrideBoostByAgent.get(hint.assignedAgentId) ?? 0;
-      overrideBoostByAgent.set(hint.assignedAgentId, Math.min(18, current + overlap * 4));
-    }
-  }
-
-  const ranked = candidates
-    .map((agent) => {
-      const capabilityTerms = termsFor(agent.capabilities.join(' '));
-      const profileTerms = termsFor(`${agent.name} ${agent.tagline} ${agent.description}`);
-      const capabilityHits = [...taskTerms].filter((term) => capabilityTerms.has(term));
-      const profileHits = [...taskTerms].filter((term) => profileTerms.has(term));
-      const capabilityScore = taskTerms.size
-        ? Math.round(Math.min(100, (capabilityHits.length / Math.max(2, taskTerms.size * 0.45)) * 100))
-        : 0;
-      const profileScore = taskTerms.size
-        ? Math.round(Math.min(100, (profileHits.length / Math.max(3, taskTerms.size * 0.7)) * 100))
-        : 0;
-      const workload = agent.activeTaskCount / Math.max(1, agent.maxConcurrentTasks);
-      const availabilityScore =
-        agent.availability === 'offline'
-          ? 0
-          : Math.max(5, Math.round((agent.availability === 'busy' ? 72 : 100) - Math.min(70, workload * 55)));
-      const overrideBoost = overrideBoostByAgent.get(agent.id) ?? 0;
-      const matchScore = Math.min(
-        100,
-        Math.round(
-          25 +
-            capabilityScore * (urgent ? 0.42 : 0.45) +
-            profileScore * (urgent ? 0.18 : 0.2) +
-            availabilityScore * (urgent ? 0.15 : 0.1) +
-            overrideBoost,
-        ),
-      );
-      return {
-        agent,
-        capabilityScore,
-        profileScore,
-        availabilityScore,
-        matchScore,
-        overrideBoost,
-        hits: capabilityHits,
-      };
-    })
-    .sort(
-      (a, b) =>
-        b.matchScore - a.matchScore ||
-        b.availabilityScore - a.availabilityScore ||
-        a.agent.name.localeCompare(b.agent.name),
-    );
-
-  const best = ranked[0];
-  const matchedSkills = best.hits.slice(0, 3);
-  const learnedNote = best.overrideBoost > 0 ? ' (boosted by your past routing preferences)' : '';
-  const rationale = matchedSkills.length
-    ? `${best.agent.name} matches ${matchedSkills.join(', ')} and has ${best.agent.availability} capacity (${best.agent.activeTaskCount}/${best.agent.maxConcurrentTasks} active tasks)${learnedNote}.`
-    : `${best.agent.name} is the best available fit based on its role and current workload${learnedNote}.`;
-  const alternatives = ranked.slice(1, 3).map(
-    (candidate): RoutingAlternative => ({
-      agentId: candidate.agent.id,
-      matchScore: candidate.matchScore,
-      tradeoffNote: candidate.hits.length
-        ? `Also matches ${candidate.hits.slice(0, 2).join(', ')}.`
-        : `${candidate.agent.availability} with ${candidate.agent.activeTaskCount}/${candidate.agent.maxConcurrentTasks} active tasks.`,
-    }),
-  );
-
-  return {
-    suggestedTaskTitle: prompt.split(/\s+/).slice(0, 10).join(' ').replace(/[.!?]+$/, '').slice(0, 100),
-    primaryAgentId: best.agent.id,
-    matchScore: Math.min(100, best.matchScore),
-    capabilityScore: Math.round(best.capabilityScore * 0.8 + best.profileScore * 0.2),
-    availabilityScore: best.availabilityScore,
-    rationale,
-    alternatives,
-  };
 }
 
 async function fetchWithRetry(
@@ -787,7 +651,7 @@ async function startServer() {
             .filter((h) => h && typeof h.prompt === 'string' && typeof h.assignedAgentId === 'string')
         : [];
 
-      const recommendation = routeLocally(rawPrompt, priority, sanitizedAgents, overrideHints);
+      const recommendation = routeTaskLocally(rawPrompt, priority, sanitizedAgents, overrideHints);
       return res.json(recommendation);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unexpected routing error.';

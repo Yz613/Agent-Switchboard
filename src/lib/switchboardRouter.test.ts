@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STARTER_AGENTS } from './starterAgents';
+import { ONE_CLICK_CONNECTORS } from './agentConnectors';
+import { routeTaskLocally } from './capabilityScoring';
+import { EXAMPLE_ROUTING_PROMPTS, STARTER_AGENTS } from './starterAgents';
 import { discoverMcpTools } from './mcpProxy';
 import { parsePublicHttpsUrl, redactSecrets } from './publicUrl';
 import {
@@ -286,3 +288,288 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.equal(settled.status, 'blocked');
   assert.match(settled.unblockAction || '', /Open Muse/);
 });
+
+function buildFull17AgentRoster() {
+  const starter = STARTER_AGENTS.map((agent) => ({
+    id: agent.slugId,
+    name: agent.name,
+    tagline: agent.tagline,
+    description: agent.description,
+    capabilities: agent.capabilities,
+    connectionType: agent.connectionType,
+    endpointUrl: agent.endpointUrl,
+    availability: agent.availability,
+    maxConcurrentTasks: agent.maxConcurrentTasks,
+  }));
+
+  const starterNames = new Set(starter.map((agent) => agent.name.toLowerCase()));
+  const connectors = ONE_CLICK_CONNECTORS
+    .filter((preset) => !starterNames.has(preset.agent.name.toLowerCase()))
+    .map((preset) => ({
+      id: preset.id,
+      name: preset.agent.name,
+      tagline: preset.agent.tagline,
+      description: preset.agent.description,
+      capabilities: preset.agent.capabilities,
+      connectionType: preset.agent.connectionType,
+      endpointUrl: preset.agent.endpointUrl,
+      availability: preset.agent.availability,
+      maxConcurrentTasks: preset.agent.maxConcurrentTasks,
+    }));
+
+  const customWebhook = {
+    id: 'outage-webhook',
+    name: 'Outage Alert Webhook',
+    tagline: 'Dispatches urgent outage alerts and on-call notifications via HTTPS webhook',
+    description: 'Sends structured outage alert payloads to PagerDuty and Slack webhook endpoints for immediate on-call escalation.',
+    capabilities: ['Outage Alerts', 'Webhook Dispatch', 'On-Call Notifications', 'PagerDuty Escalation'],
+    connectionType: 'webhook' as const,
+    endpointUrl: 'https://hooks.example.com/outage-alerts',
+    availability: 'available' as const,
+    maxConcurrentTasks: 10,
+  };
+
+  return rosterForRouting([...starter, ...connectors, customWebhook]);
+}
+
+test('routes at least 11 of 12 benchmark tasks to the highest-fit agent across the 17-agent roster', () => {
+  const roster = buildFull17AgentRoster();
+  assert.equal(roster.length, 17);
+
+  const cases: Array<{ prompt: string; expectedAgent: string; expectedMode: 'mcp' | 'webhook' | 'local' | 'launch'; priority?: 'medium' | 'high' | 'urgent' }> = [
+    { prompt: 'Find me remote senior frontend jobs', expectedAgent: 'Himalayas', expectedMode: 'mcp' },
+    { prompt: 'Monitor news headlines about AI chip regulations', expectedAgent: 'RSS News', expectedMode: 'mcp' },
+    { prompt: 'Order ergonomic mouse on Amazon under $50', expectedAgent: 'Fo', expectedMode: 'mcp' },
+    {
+      prompt: 'Urgent triage: checkout webhook failures spiked 18% in the last hour—rank immediate mitigation options and assign owners.',
+      expectedAgent: 'Instinct',
+      expectedMode: 'local',
+      priority: 'urgent',
+    },
+    {
+      prompt: 'Compare our SaaS vendor renewals for Q4 and build a structured cost-reduction checklist for finance review.',
+      expectedAgent: 'Ledger',
+      expectedMode: 'local',
+    },
+    {
+      prompt: 'Design system architecture and API specs for our automation scripts',
+      expectedAgent: 'Forge',
+      expectedMode: 'local',
+    },
+    {
+      prompt: 'Review pull request #412 and create a test planning checklist for debugging',
+      expectedAgent: 'GitHub Copilot',
+      expectedMode: 'launch',
+    },
+    {
+      prompt: 'Prioritize sprint planning issues and build a checkout release checklist',
+      expectedAgent: 'Linear',
+      expectedMode: 'launch',
+    },
+    {
+      prompt: 'Fact-check competitor pricing with cited research and source discovery',
+      expectedAgent: 'Perplexity',
+      expectedMode: 'launch',
+    },
+    {
+      prompt: 'Turn meeting summaries into team documentation and operations SOP playbooks',
+      expectedAgent: 'Notion AI',
+      expectedMode: 'launch',
+    },
+    {
+      prompt: 'Write a long-form strategy memo with nuanced editorial review',
+      expectedAgent: 'Claude',
+      expectedMode: 'launch',
+    },
+    {
+      prompt: 'Dispatch an urgent outage alert notification to our PagerDuty webhook',
+      expectedAgent: 'Outage Alert Webhook',
+      expectedMode: 'webhook',
+      priority: 'urgent',
+    },
+  ];
+
+  let hits = 0;
+  const misses: string[] = [];
+  for (const item of cases) {
+    const plan = buildPlan(item.prompt, roster, item.priority ?? 'medium');
+    const first = plan.subtasks[0];
+    if (first.assignment.agentName === item.expectedAgent && first.assignment.mode === item.expectedMode) {
+      hits += 1;
+    } else {
+      misses.push(
+        `"${item.prompt}" -> got ${first.assignment.agentName} (${first.assignment.mode}), expected ${item.expectedAgent} (${item.expectedMode})`,
+      );
+    }
+  }
+  assert.ok(hits >= 11, `Expected at least 11/12 matches, got ${hits}/12:\n${misses.join('\n')}`);
+});
+
+test('starter example prompts for checkout triage and Q4 vendor audit route to Instinct and Ledger', () => {
+  const starterRoster = rosterForRouting(
+    STARTER_AGENTS.map((agent) => ({
+      id: agent.slugId,
+      name: agent.name,
+      tagline: agent.tagline,
+      description: agent.description,
+      capabilities: agent.capabilities,
+      connectionType: agent.connectionType,
+      endpointUrl: agent.endpointUrl,
+      availability: agent.availability,
+      maxConcurrentTasks: agent.maxConcurrentTasks,
+    })),
+  );
+
+  const triageExample = EXAMPLE_ROUTING_PROMPTS.find((item) => item.label === 'Escalate checkout outage')!;
+  const triagePlan = buildPlan(triageExample.prompt, starterRoster, triageExample.priority);
+  assert.equal(triagePlan.subtasks[0].kind, 'general');
+  assert.equal(triagePlan.subtasks[0].requiresApproval, false);
+  assert.equal(triagePlan.subtasks[0].assignment.agentName, 'Instinct');
+  assert.equal(triagePlan.subtasks[0].assignment.mode, 'local');
+
+  const auditExample = EXAMPLE_ROUTING_PROMPTS.find((item) => item.label === 'Q4 vendor spend audit')!;
+  const auditPlan = buildPlan(auditExample.prompt, starterRoster, auditExample.priority);
+  for (const subtask of auditPlan.subtasks) {
+    assert.equal(subtask.assignment.agentName, 'Ledger');
+    assert.equal(subtask.assignment.mode, 'local');
+  }
+});
+
+test('disambiguates technical checkout mentions from shopping purchases', () => {
+  const roster = buildFull17AgentRoster();
+  const technical = buildPlan('Investigate checkout webhook failures and update the checkout release checklist', roster);
+  for (const subtask of technical.subtasks) {
+    assert.notEqual(subtask.kind, 'purchase');
+    assert.equal(subtask.requiresApproval, false);
+  }
+
+  const shopping = buildPlan('Proceed to checkout my cart under $40', roster);
+  assert.equal(shopping.subtasks[0].kind, 'purchase');
+  assert.equal(shopping.subtasks[0].requiresApproval, true);
+});
+
+test('rosterForRouting does not silently inject unconnected catalog agents', () => {
+  const instinct = STARTER_AGENTS.find((agent) => agent.slugId === 'instinct')!;
+  const roster = rosterForRouting([
+    {
+      id: instinct.slugId,
+      name: instinct.name,
+      tagline: instinct.tagline,
+      description: instinct.description,
+      capabilities: instinct.capabilities,
+      connectionType: instinct.connectionType,
+      endpointUrl: instinct.endpointUrl,
+      availability: instinct.availability,
+      maxConcurrentTasks: instinct.maxConcurrentTasks,
+    },
+  ]);
+  assert.equal(roster.length, 1);
+  assert.equal(roster[0].name, 'Instinct');
+  assert.equal(rosterForRouting([]).length, 0);
+});
+
+test('settleSubtask queues webhook and local subtasks for execution', () => {
+  const roster = buildFull17AgentRoster();
+
+  const webhookPlan = buildPlan('Dispatch an urgent outage alert notification to our PagerDuty webhook', roster, 'urgent');
+  assert.equal(webhookPlan.subtasks[0].assignment.mode, 'webhook');
+  const webhookBatch = createBatch(webhookPlan);
+  assert.equal(webhookBatch.subtasks[0].status, 'queued');
+  assert.equal(webhookBatch.subtasks[0].blockKind, null);
+  assert.match(webhookBatch.subtasks[0].lastStep, /webhook/i);
+
+  const localPlan = buildPlan('Compare our SaaS vendor renewals for Q4 and build a structured cost-reduction checklist for finance review.', roster, 'medium');
+  assert.equal(localPlan.subtasks[0].assignment.mode, 'local');
+  const localBatch = createBatch(localPlan);
+  assert.equal(localBatch.subtasks[0].status, 'queued');
+  assert.equal(localBatch.subtasks[0].blockKind, null);
+  assert.match(localBatch.subtasks[0].lastStep, /local/i);
+});
+
+test('marks capability gaps as unassigned with connector recommendations instead of falling back to Grokbot', () => {
+  const limitedRoster = rosterForRouting(
+    STARTER_AGENTS.filter((agent) => agent.slugId === 'grokbot' || agent.slugId === 'muse').map((agent) => ({
+      id: agent.slugId,
+      name: agent.name,
+      tagline: agent.tagline,
+      description: agent.description,
+      capabilities: agent.capabilities,
+      connectionType: agent.connectionType,
+      endpointUrl: agent.endpointUrl,
+      availability: agent.availability,
+      maxConcurrentTasks: agent.maxConcurrentTasks,
+    })),
+  );
+
+  const codeGap = buildPlan('Review pull request #99 and debug failing unit tests', limitedRoster);
+  assert.equal(codeGap.subtasks[0].assignment.mode, 'unassigned');
+  assert.notEqual(codeGap.subtasks[0].assignment.agentName, 'Grokbot');
+  assert.match(codeGap.subtasks[0].assignment.rationale, /capability gap/i);
+  assert.ok(
+    codeGap.subtasks[0].assignment.recommendedConnectors?.some((connector) => connector.name === 'GitHub Copilot'),
+    'Expected GitHub Copilot to be recommended for PR review gap',
+  );
+
+  const batch = createBatch(codeGap);
+  assert.equal(batch.subtasks[0].status, 'blocked');
+  assert.equal(batch.subtasks[0].blockKind, 'no_executor');
+
+  const obscureGap = buildPlan('Sculpt a ceramic bonsai pot on a pottery wheel', limitedRoster);
+  assert.equal(obscureGap.subtasks[0].assignment.mode, 'unassigned');
+  assert.notEqual(obscureGap.subtasks[0].assignment.agentName, 'Grokbot');
+  assert.equal(obscureGap.subtasks[0].assignment.recommendedConnectors?.length, 0);
+});
+
+test('applies workload and overrideHints consistently across client buildPlan and server routeTaskLocally', () => {
+  const baseAgents = [
+    {
+      id: 'ops-alpha',
+      name: 'Ops Alpha',
+      tagline: 'Operations workflow and SOP checklist specialist',
+      description: 'Maintains operations SOP checklists and workflow playbooks.',
+      capabilities: ['Operations SOPs', 'Workflow Checklists'],
+      connectionType: 'none' as const,
+      endpointUrl: '',
+      availability: 'available' as const,
+      maxConcurrentTasks: 4,
+    },
+    {
+      id: 'ops-beta',
+      name: 'Ops Beta',
+      tagline: 'Operations workflow and SOP checklist specialist',
+      description: 'Maintains operations SOP checklists and workflow playbooks.',
+      capabilities: ['Operations SOPs', 'Workflow Checklists'],
+      connectionType: 'none' as const,
+      endpointUrl: '',
+      availability: 'available' as const,
+      maxConcurrentTasks: 4,
+    },
+  ];
+
+  const prompt = 'Update our operations SOP workflow checklist';
+  const busyCounts = { 'ops-alpha': 4, 'ops-beta': 0 };
+  const clientRoster = rosterForRouting(baseAgents, busyCounts);
+  const clientPlan = buildPlan(prompt, clientRoster, 'high');
+  const serverRec = routeTaskLocally(
+    prompt,
+    'high',
+    baseAgents.map((agent) => ({ ...agent, activeTaskCount: busyCounts[agent.id as keyof typeof busyCounts] })),
+  );
+  assert.equal(clientPlan.subtasks[0].assignment.agentId, 'ops-beta');
+  assert.equal(serverRec.primaryAgentId, 'ops-beta');
+
+  const overrideHints = [
+    { prompt: 'Update operations SOP workflow checklist for onboarding', assignedAgentId: 'ops-alpha' },
+  ];
+  const equalRoster = rosterForRouting(baseAgents, { 'ops-alpha': 0, 'ops-beta': 0 });
+  const hintedClientPlan = buildPlan(prompt, equalRoster, 'medium', { overrideHints });
+  const hintedServerRec = routeTaskLocally(
+    prompt,
+    'medium',
+    baseAgents.map((agent) => ({ ...agent, activeTaskCount: 0 })),
+    overrideHints,
+  );
+  assert.equal(hintedClientPlan.subtasks[0].assignment.agentId, 'ops-alpha');
+  assert.equal(hintedServerRec.primaryAgentId, 'ops-alpha');
+});
+
