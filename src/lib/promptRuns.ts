@@ -1,4 +1,4 @@
-import type { TaskPriority } from '../types';
+import type { MCPToolInfo, TaskPriority } from '../types';
 import {
   decideSpendApproval,
   diffFeed,
@@ -63,7 +63,7 @@ export interface LiveSubtask {
   startedAt: number | null;
   resultText: string;
   resultLinks: string[];
-  tools: Array<{ name: string; description: string }>;
+  tools: MCPToolInfo[];
   approval: LiveApproval | null;
   monitor: LiveMonitor | null;
   firestoreTaskId?: string;

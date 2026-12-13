@@ -100,6 +100,14 @@
           "type": "string",
           "enum": ["none", "web_launch", "webhook", "mcp"]
         },
+        "verifiedMcpTools": {
+          "type": "array",
+          "description": "Bounded list of up to 40 verified MCP tool manifests with sanitized input schemas."
+        },
+        "mcpInspectedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

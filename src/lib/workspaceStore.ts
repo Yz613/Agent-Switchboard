@@ -2,12 +2,14 @@ import {
   AgentFormValues,
   AgentRecord,
   AvailabilityStatus,
+  MCPToolInfo,
   RoutingLogRecord,
   TaskPriority,
   TaskRecord,
   TaskStatus,
   UserProfile,
 } from '../types';
+import { sanitizeVerifiedMcpTools } from './mcpManifest';
 import { STARTER_AGENTS, sanitizeAgentForm } from './starterAgents';
 
 export interface CloudflareUser {
@@ -194,6 +196,21 @@ export async function updateAgentConnection(
     a.id === agentId ? { ...a, endpointUrl: cleanUrl, connectionType: resolvedType } : a,
   );
   writeWorkspace(uid, ws);
+}
+
+export async function updateAgentMcpTools(
+  uid: string,
+  agentId: string,
+  tools: MCPToolInfo[],
+): Promise<MCPToolInfo[]> {
+  const sanitized = sanitizeVerifiedMcpTools(tools);
+  const ws = readWorkspace(uid);
+  const inspectedAt = new Date().toISOString();
+  ws.agents = ws.agents.map((a) =>
+    a.id === agentId ? { ...a, verifiedMcpTools: sanitized, mcpInspectedAt: inspectedAt } : a,
+  );
+  writeWorkspace(uid, ws);
+  return sanitized;
 }
 
 export async function deleteAgent(uid: string, agentId: string): Promise<void> {

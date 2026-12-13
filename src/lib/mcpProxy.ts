@@ -12,9 +12,19 @@ export interface McpTool {
   name: string;
   description: string;
   inputSchema?: {
+    type?: string;
     properties?: Record<string, { type?: string; description?: string }>;
     required?: string[];
+    [key: string]: unknown;
   };
+}
+
+export interface McpDiscoverySuccess {
+  ok: true;
+  serverName: string;
+  serverVersion: string;
+  protocolVersion: string;
+  tools: McpTool[];
 }
 
 type FetchImpl = typeof fetch;
@@ -48,7 +58,7 @@ export async function discoverMcpTools(params: {
   token?: string;
   fetchImpl?: FetchImpl;
   lookupImpl?: LookupImpl;
-}): Promise<{ ok: true; tools: McpTool[] } | { ok: false; error: string }> {
+}): Promise<McpDiscoverySuccess | { ok: false; error: string }> {
   const checked = parsePublicHttpsUrl(params.endpointUrl);
   if (!checked.ok) return checked;
   const token = params.token?.trim() || undefined;
@@ -85,6 +95,9 @@ export async function discoverMcpTools(params: {
       continue;
     }
 
+    const initResult = unwrapResult(init.payload);
+    const serverMeta = readServerMetadata(initResult, checked.url, protocolVersion);
+
     await rpc(params.fetchImpl, params.lookupImpl, checked.url, token, sessionId, {
       jsonrpc: '2.0',
       method: 'notifications/initialized',
@@ -99,7 +112,13 @@ export async function discoverMcpTools(params: {
     if (!listed.ok) return { ok: false, error: listed.error };
     const listError = rpcErrorMessage(listed.payload, token);
     if (listError) return { ok: false, error: listError };
-    return { ok: true, tools: readTools(listed.payload) };
+    return {
+      ok: true,
+      serverName: serverMeta.serverName,
+      serverVersion: serverMeta.serverVersion,
+      protocolVersion: serverMeta.protocolVersion,
+      tools: readTools(listed.payload),
+    };
   }
 
   return { ok: false, error: lastError };
@@ -332,6 +351,35 @@ function rpcErrorMessage(payload: unknown, token?: string): string | null {
   if (typeof error === 'string') return redactSecrets(error, token);
   if (error && typeof error.message === 'string') return redactSecrets(error.message, token);
   return 'The MCP server returned an error.';
+}
+
+function readServerMetadata(
+  initResult: unknown,
+  url: URL,
+  fallbackProtocolVersion: string,
+): { serverName: string; serverVersion: string; protocolVersion: string } {
+  const fallbackName = url.hostname.replace(/^www\./, '');
+  if (!initResult || typeof initResult !== 'object') {
+    return { serverName: fallbackName, serverVersion: '', protocolVersion: fallbackProtocolVersion };
+  }
+  const record = initResult as {
+    protocolVersion?: unknown;
+    serverInfo?: { name?: unknown; version?: unknown };
+  };
+  const serverInfo = record.serverInfo && typeof record.serverInfo === 'object' ? record.serverInfo : undefined;
+  const serverName =
+    typeof serverInfo?.name === 'string' && serverInfo.name.trim()
+      ? serverInfo.name.trim().slice(0, 120)
+      : fallbackName;
+  const serverVersion =
+    typeof serverInfo?.version === 'string' && serverInfo.version.trim()
+      ? serverInfo.version.trim().slice(0, 60)
+      : '';
+  const protocolVersion =
+    typeof record.protocolVersion === 'string' && record.protocolVersion.trim()
+      ? record.protocolVersion.trim().slice(0, 40)
+      : fallbackProtocolVersion;
+  return { serverName, serverVersion, protocolVersion };
 }
 
 function readTools(payload: unknown): McpTool[] {

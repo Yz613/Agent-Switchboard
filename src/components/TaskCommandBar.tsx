@@ -43,6 +43,8 @@ export function TaskCommandBar({
       connectionType: agent.connectionType,
       endpointUrl: agent.endpointUrl,
       availability: agent.availability,
+      verifiedMcpTools: agent.verifiedMcpTools,
+      mcpInspectedAt: agent.mcpInspectedAt,
       maxConcurrentTasks: agent.maxConcurrentTasks,
       activeTaskCount: activeTaskCountByAgent?.[agent.id] ?? 0,
     }))),

@@ -17,6 +17,7 @@ import {
   copyPromptToClipboard,
   dispatchToAgentWebhook,
   getHostDisplay,
+  inspectMcpServer,
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
@@ -28,6 +29,7 @@ import {
   AgentConnectionType,
   AgentRecord,
   AvailabilityStatus,
+  MCPToolInfo,
   TaskPriority,
   TaskRecord,
   TaskStatus,
@@ -46,6 +48,7 @@ interface AgentDetailViewProps {
     endpointUrl: string,
     connectionType: AgentConnectionType,
   ) => Promise<void>;
+  onPersistMcpTools: (agentId: string, tools: MCPToolInfo[]) => Promise<void>;
   onDirectAssignTask: (params: {
     title: string;
     description: string;
@@ -83,6 +86,7 @@ export function AgentDetailView({
   onEditAgent,
   onChangeAvailability,
   onUpdateConnection,
+  onPersistMcpTools,
   onDirectAssignTask,
   onUpdateTaskStatus,
   onReassignTask,
@@ -110,9 +114,33 @@ export function AgentDetailView({
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
   const [tokenEpoch, setTokenEpoch] = useState(0);
-  const [discoveredTools, setDiscoveredTools] = useState<string[]>([]);
+  const [localDiscovered, setLocalDiscovered] = useState<{ agentId: string; tools: MCPToolInfo[] } | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
+
+  const verifiedTools: MCPToolInfo[] =
+    localDiscovered?.agentId === agent.id
+      ? localDiscovered.tools
+      : Array.isArray(agent.verifiedMcpTools)
+        ? agent.verifiedMcpTools
+        : [];
+  const inspectedAtLabel = useMemo(() => {
+    const raw = agent.mcpInspectedAt;
+    const parsed =
+      raw && typeof raw === 'object' && 'toDate' in raw && typeof raw.toDate === 'function'
+        ? raw.toDate()
+        : typeof raw === 'string'
+          ? new Date(raw)
+          : null;
+    const date = parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
+    if (!date) return localDiscovered?.agentId === agent.id ? 'Verified just now' : null;
+    return `Verified ${new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(date)}`;
+  }, [agent.mcpInspectedAt, agent.id, localDiscovered]);
 
   const connectionType = resolveConnectionType(agent);
   const tokenKey = mcpTokenKey(agent.name, agent.endpointUrl, uid);
@@ -474,21 +502,21 @@ export function AgentDetailView({
                     setDiscovering(true);
                     setDiscoverError(null);
                     const token = readMcpToken(tokenKey) || undefined;
-                    void fetch('/api/mcp/discover', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ endpointUrl: agent.endpointUrl, token }),
-                    })
-                      .then(async (response) => response.json() as Promise<{ ok?: boolean; tools?: { name: string }[]; error?: string }>)
-                      .then((payload) => {
-                        if (!payload.ok) {
-                          setDiscoverError(payload.error || 'Discovery failed.');
-                          setDiscoveredTools([]);
-                          return;
-                        }
-                        setDiscoveredTools((payload.tools || []).map((tool) => tool.name).filter(Boolean));
+                    void inspectMcpServer(agent.endpointUrl, token)
+                      .then(async (result) => {
+                        setLocalDiscovered({ agentId: agent.id, tools: result.tools });
+                        await onPersistMcpTools(agent.id, result.tools);
+                        onNotify(
+                          result.tools.length > 0
+                            ? `Verified ${result.tools.length} tools for ${agent.name}.`
+                            : `${agent.name} responded with no tools.`,
+                        );
                       })
-                      .catch(() => setDiscoverError('Discovery failed.'))
+                      .catch((error) => {
+                        setDiscoverError(
+                          error instanceof Error ? error.message : 'Discovery failed.',
+                        );
+                      })
                       .finally(() => setDiscovering(false));
                   }}
                   className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg cursor-pointer"
@@ -520,10 +548,18 @@ export function AgentDetailView({
                 message={discoverError}
                 className="sm:col-span-2"
               />
-              {discoveredTools.length > 0 && (
+              {inspectedAtLabel && (
+                <p className="sm:col-span-2 text-[11px] font-medium text-emerald-700">
+                  {inspectedAtLabel} · {verifiedTools.length} {verifiedTools.length === 1 ? 'tool' : 'tools'} saved for routing
+                </p>
+              )}
+              {verifiedTools.length > 0 && (
                 <ul className="sm:col-span-2 text-xs text-slate-700 space-y-1">
-                  {discoveredTools.map((name) => (
-                    <li key={name} className="font-medium">{name}</li>
+                  {verifiedTools.map((tool) => (
+                    <li key={tool.name}>
+                      <span className="font-medium text-slate-900">{tool.name}</span>
+                      {tool.description ? <span className="text-slate-600"> — {tool.description}</span> : null}
+                    </li>
                   ))}
                 </ul>
               )}

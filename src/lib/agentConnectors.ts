@@ -3,6 +3,8 @@ import {
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
+  MCPInspectResult,
+  MCPToolInfo,
   ProviderStatusMap,
   TaskPriority,
   TaskRunRecord,
@@ -395,13 +397,7 @@ export async function dispatchToAgentWebhook(params: {
 export async function inspectMcpServer(
   serverUrl: string,
   authToken?: string,
-): Promise<{
-  ok: boolean;
-  serverName: string;
-  serverVersion: string;
-  protocolVersion: string;
-  tools: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
-}> {
+): Promise<MCPInspectResult> {
   const response = await fetch('/api/mcp/inspect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -412,7 +408,7 @@ export async function inspectMcpServer(
     serverName?: string;
     serverVersion?: string;
     protocolVersion?: string;
-    tools?: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
+    tools?: MCPToolInfo[];
     error?: string;
   };
   if (!response.ok || !data.ok) {

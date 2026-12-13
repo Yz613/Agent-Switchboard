@@ -1,7 +1,7 @@
 import { buildLaunchUrl, recommendPresetsForSubtask, type PresetRecommendation } from './agentConnectors';
 import type { McpTool } from './mcpProxy';
 import { ROUTING_GUIDANCE } from './routingGuidance';
-import type { AgentConnectionType, TaskPriority } from '../types';
+import type { AgentConnectionType, MCPToolInfo, TaskPriority } from '../types';
 
 export type SubtaskKind = 'jobs' | 'news' | 'purchase' | 'message' | 'writing' | 'general';
 export type Domain = 'jobs' | 'news' | 'purchase' | 'errand' | 'writing' | 'research' | 'general';
@@ -23,6 +23,8 @@ export interface RouterAgent {
   authRequired: boolean;
   preference: Partial<Record<SubtaskKind, number>>;
   matchNames: string[];
+  verifiedMcpTools?: MCPToolInfo[];
+  mcpInspectedAt?: unknown;
 }
 
 export interface PlanInput {
@@ -40,6 +42,7 @@ export interface AgentChoice {
   rationale: string;
   mode: 'mcp' | 'launch' | 'unassigned' | 'capability_gap';
   launchUrl: string | null;
+  matchedToolName?: string | null;
 }
 
 export interface PlannedSubtask {
@@ -83,6 +86,10 @@ export interface SpendApproval {
 export type SpendDecision =
   | { ok: true }
   | { ok: false; code: 'missing' | 'over_cap'; message: string };
+
+export type ToolArgumentsResult =
+  | { ok: true; arguments: Record<string, unknown> }
+  | { ok: false; missingRequired: string[]; error: string };
 
 const CATALOG: RouterAgent[] = [
   {
@@ -175,7 +182,13 @@ const KIND_DOMAIN: Record<SubtaskKind, Domain> = {
 };
 
 export function catalogAgents(): RouterAgent[] {
-  return CATALOG.map((agent) => ({ ...agent, preference: { ...agent.preference }, matchNames: [...agent.matchNames] }));
+  return CATALOG.map((agent) => ({
+    ...agent,
+    preference: { ...agent.preference },
+    matchNames: [...agent.matchNames],
+    verifiedMcpTools: [],
+    mcpInspectedAt: null,
+  }));
 }
 
 export function rosterForRouting(
@@ -187,6 +200,8 @@ export function rosterForRouting(
     connectionType?: AgentConnectionType;
     endpointUrl: string;
     availability: 'available' | 'busy' | 'offline';
+    verifiedMcpTools?: MCPToolInfo[];
+    mcpInspectedAt?: unknown;
     activeTaskCount?: number;
     maxConcurrentTasks?: number;
   }>,
@@ -350,19 +365,23 @@ export function extractFeedItems(text: string): FeedItem[] {
   return [{ id: stableId(trimmed), title: trimmed.slice(0, 180) }];
 }
 
+const TOOL_PATTERNS: Record<SubtaskKind, RegExp> = {
+  jobs: /job|role|career|hiring|vacancy|position/i,
+  news: /news|rss|feed|headline|article/i,
+  purchase: /order|buy|purchase|checkout|product|errand|shop/i,
+  message: /email|message|send|call|book|errand/i,
+  writing: /writ|draft|chat|complete/i,
+  general: /search|query|ask|tool/i,
+};
+
 export function pickTool(tools: McpTool[], kind: SubtaskKind): McpTool | null {
   if (tools.length === 0) return null;
-  const patterns: Record<SubtaskKind, RegExp> = {
-    jobs: /job|role|career|search|find|list/i,
-    news: /news|rss|feed|headline|search/i,
-    purchase: /order|buy|purchase|checkout|product|errand|shop/i,
-    message: /email|message|send|call|book|errand/i,
-    writing: /writ|draft|chat|complete/i,
-    general: /search|query|ask|tool/i,
-  };
-  const pattern = patterns[kind];
-  const ranked = [...tools].sort((a, b) => toolRank(b, pattern) - toolRank(a, pattern) || a.name.localeCompare(b.name));
-  return ranked[0] ?? null;
+  const pattern = TOOL_PATTERNS[kind];
+  const matched = tools
+    .map((tool) => ({ tool, rank: toolRank(tool, pattern) }))
+    .filter((entry) => entry.rank > 0)
+    .sort((a, b) => b.rank - a.rank || a.tool.name.localeCompare(b.tool.name));
+  return matched[0]?.tool ?? null;
 }
 
 export function buildToolArguments(
@@ -370,31 +389,71 @@ export function buildToolArguments(
   kind: SubtaskKind,
   inputs: PlanInput[],
   schema?: McpTool['inputSchema'],
-): Record<string, unknown> {
-  const query = inputs.find((input) => /query|topic|item|request/i.test(input.label))?.value || instruction;
+): ToolArgumentsResult {
+  const query = inputs.find((input) => /query|topic|item|request|search/i.test(input.label))?.value || instruction;
   const properties = schema?.properties ?? {};
   const keys = Object.keys(properties);
-  if (keys.length === 0) return { query: query.slice(0, 1000) };
+  const required = Array.isArray(schema?.required)
+    ? schema.required.filter((field): field is string => typeof field === 'string' && field.trim().length > 0)
+    : [];
+
+  if (keys.length === 0) {
+    if (required.length > 0) {
+      return {
+        ok: false,
+        missingRequired: required,
+        error: `Cannot call tool: missing required input${required.length === 1 ? '' : 's'} (${required.join(', ')}).`,
+      };
+    }
+    return { ok: true, arguments: { query: query.slice(0, 1000) } };
+  }
 
   const args: Record<string, unknown> = {};
-  const write = (names: string[], value: string | number | null) => {
+  const write = (names: string[], value: string | number | null | undefined) => {
     if (value == null || value === '') return;
     const key = keys.find((candidate) => names.includes(candidate.toLowerCase()));
-    if (key) args[key] = value;
+    if (key && args[key] === undefined) args[key] = value;
   };
-  write(['query', 'q', 'search', 'keywords', 'keyword', 'topic', 'prompt', 'text', 'request', 'question', 'message', 'input'], query.slice(0, 1000));
+  write(
+    ['query', 'q', 'search', 'keywords', 'keyword', 'topic', 'prompt', 'text', 'request', 'question', 'message', 'input'],
+    query.slice(0, 1000),
+  );
   const location = inputs.find((input) => input.label === 'Location')?.value;
   const cap = inputs.find((input) => input.label === 'Price cap')?.value;
+  const item = inputs.find((input) => input.label === 'Item')?.value;
+  const address = inputs.find((input) => input.label === 'Delivery address')?.value;
+  const recipient = inputs.find((input) => input.label === 'Recipient')?.value;
+  const subject = inputs.find((input) => input.label === 'Subject')?.value;
+  const body = inputs.find((input) => input.label === 'Body')?.value;
+
   write(['location', 'city', 'where'], location || null);
+  write(['item', 'product', 'product_name'], item || null);
+  write(['address', 'shipping_address', 'delivery_address'], address || null);
+  write(['recipient', 'to', 'email'], recipient || null);
+  write(['subject', 'title'], subject || null);
+  write(['body', 'content'], body || null);
+
   if (kind === 'purchase' && cap) {
     const amount = Number(cap.replace(/[^0-9.]/g, ''));
     if (!Number.isNaN(amount)) write(['max_price', 'budget', 'price_cap', 'cap'], amount);
   }
-  if (Object.keys(args).length === 0) {
-    const first = keys.find((key) => !properties[key]?.type || properties[key]?.type === 'string') ?? keys[0];
-    args[first] = query.slice(0, 1000);
+
+  const missingRequired = required.filter((field) => {
+    const value = args[field];
+    if (value === undefined || value === null) return true;
+    if (typeof value === 'string' && value.trim() === '') return true;
+    return false;
+  });
+
+  if (missingRequired.length > 0) {
+    return {
+      ok: false,
+      missingRequired,
+      error: `Cannot call tool: missing required input${missingRequired.length === 1 ? '' : 's'} (${missingRequired.join(', ')}).`,
+    };
   }
-  return args;
+
+  return { ok: true, arguments: args };
 }
 
 export function formatMoney(amount: number): string {
@@ -410,6 +469,8 @@ function enrichAgent(
     connectionType?: AgentConnectionType;
     endpointUrl: string;
     availability: 'available' | 'busy' | 'offline';
+    verifiedMcpTools?: MCPToolInfo[];
+    mcpInspectedAt?: unknown;
     activeTaskCount?: number;
     maxConcurrentTasks?: number;
   },
@@ -435,6 +496,8 @@ function enrichAgent(
     authRequired: catalog?.authRequired || false,
     preference: catalog?.preference || {},
     matchNames: catalog?.matchNames || [agent.name.trim().toLowerCase()],
+    verifiedMcpTools: Array.isArray(agent.verifiedMcpTools) ? agent.verifiedMcpTools : [],
+    mcpInspectedAt: agent.mcpInspectedAt ?? null,
   };
 }
 
@@ -759,6 +822,8 @@ interface ScoredAgent {
   agent: RouterAgent;
   score: number;
   domainHit: boolean;
+  matchedTool: McpTool | null;
+  matchedToolRank: number;
   loadRatio: number;
   activeTaskCount: number;
 }
@@ -772,6 +837,7 @@ const AVAILABILITY_RANK: Record<RouterAgent['availability'], number> = {
 function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent[]): ScoredAgent[] {
   const domain = KIND_DOMAIN[kind];
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
+  const pattern = TOOL_PATTERNS[kind];
   return agents
     .map((agent) => {
       const domainHit = agent.domains.includes(domain) || (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
@@ -779,9 +845,25 @@ function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent
       const capacity = Math.max(1, agent.maxConcurrentTasks ?? 1);
       const loadRatio = activeTaskCount / capacity;
 
+      if (agent.connectionType === 'mcp') {
+        const verifiedTools = Array.isArray(agent.verifiedMcpTools) ? agent.verifiedMcpTools : [];
+        const matchedTool = pickTool(verifiedTools, kind);
+        const matchedToolRank = matchedTool ? toolRank(matchedTool, pattern) : 0;
+        if (!matchedTool || matchedToolRank <= 0) {
+          return { agent, score: 0, domainHit, matchedTool: null, matchedToolRank: 0, loadRatio, activeTaskCount };
+        }
+        let score = (domainHit ? 60 : 45) + 30 + matchedToolRank * 2;
+        score += agent.preference[kind] ?? 0;
+        if (agent.availability === 'offline') score -= 10;
+        if (agent.availability === 'busy') score -= 12;
+        if (loadRatio > 0) score -= Math.round(loadRatio * 10);
+        if (activeTaskCount >= capacity) score -= 15;
+        if (instruction && agent.description.toLowerCase().includes(kind === 'purchase' ? 'order' : kind)) score += 2;
+        return { agent, score, domainHit: true, matchedTool, matchedToolRank, loadRatio, activeTaskCount };
+      }
+
       let score = domainHit ? 60 : 0;
-      if (domainHit && agent.connectionType === 'mcp') score += 30;
-      if (domainHit && toolKind && agent.connectionType !== 'mcp') score -= 35;
+      if (domainHit && toolKind) score -= 35;
       if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch') score += 15;
       score += agent.preference[kind] ?? 0;
       if (agent.availability === 'offline') score -= 10;
@@ -789,7 +871,7 @@ function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent
       if (loadRatio > 0) score -= Math.round(loadRatio * 10);
       if (activeTaskCount >= capacity) score -= 15;
       if (instruction && agent.description.toLowerCase().includes(kind === 'purchase' ? 'order' : kind)) score += 2;
-      return { agent, score, domainHit, loadRatio, activeTaskCount };
+      return { agent, score, domainHit, matchedTool: null, matchedToolRank: 0, loadRatio, activeTaskCount };
     })
     .sort((a, b) =>
       b.score - a.score
@@ -812,8 +894,15 @@ const KIND_LABELS: Record<SubtaskKind, string> = {
 function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent[]): AgentChoice {
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
   const onlineScored = scored.filter((entry) => entry.agent.availability !== 'offline');
-  const bestMcp = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp');
-  const bestLaunch = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl);
+  const bestMcp = onlineScored.find(
+    (entry) =>
+      entry.agent.connectionType === 'mcp' &&
+      entry.matchedTool != null &&
+      entry.matchedToolRank > 0,
+  );
+  const bestLaunch = onlineScored.find(
+    (entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl,
+  );
   const bestOnline = onlineScored[0];
 
   if (toolKind && bestMcp) {
@@ -822,7 +911,7 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
   if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'web_launch' && bestOnline.agent.endpointUrl) {
     return toChoice(bestOnline, 'launch', instruction);
   }
-  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'mcp') {
+  if (!toolKind && bestOnline && bestOnline.agent.connectionType === 'mcp' && bestOnline.matchedTool != null && bestOnline.matchedToolRank > 0) {
     return toChoice(bestOnline, 'mcp', instruction);
   }
   if (!toolKind && bestLaunch) {
@@ -836,11 +925,16 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
       endpointUrl: bestLaunch.agent.endpointUrl,
       authRequired: false,
       score: bestLaunch.score,
-      rationale: `No MCP executor can run this. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.`,
+      rationale: `No MCP executor has a verified tool for this task. ${bestLaunch.agent.name} is a matching launch link for ${KIND_LABELS[kind]}. Switchboard will not open it unless you choose to.`,
       mode: 'unassigned',
       launchUrl: buildLaunchUrl(bestLaunch.agent.endpointUrl, instruction),
+      matchedToolName: null,
     };
   }
+
+  const hasUnverifiedMcpForDomain = onlineScored.some(
+    (entry) => entry.agent.connectionType === 'mcp' && entry.domainHit,
+  );
 
   return {
     agentId: '',
@@ -850,17 +944,23 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
     authRequired: false,
     score: 0,
     rationale: toolKind
-      ? `No connected MCP executor covers ${KIND_LABELS[kind]}.`
+      ? hasUnverifiedMcpForDomain
+        ? `No MCP executor has a verified tool for ${KIND_LABELS[kind]}. Inspect a connected MCP agent to verify its tools first.`
+        : `No connected MCP executor covers ${KIND_LABELS[kind]}.`
       : `No connected agent covers ${KIND_LABELS[kind]}.`,
     mode: 'capability_gap',
     launchUrl: null,
+    matchedToolName: null,
   };
 }
 
 function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: string): AgentChoice {
   const launchUrl = entry.agent.connectionType === 'web_launch' ? buildLaunchUrl(entry.agent.endpointUrl, instruction) : null;
+  const matchedToolName = mode === 'mcp' ? entry.matchedTool?.name ?? null : null;
   const rationale = mode === 'mcp'
-    ? `${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.`
+    ? matchedToolName
+      ? `${entry.agent.name} is an MCP executor with verified tool "${matchedToolName}", so Switchboard can run it here and show the result on this page.`
+      : `${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.`
     : `${entry.agent.name} is a launch link, clearly labeled as opening ${entry.agent.name}. The result does not return to Switchboard, and this is not marked running.`;
   return {
     agentId: entry.agent.id,
@@ -872,6 +972,7 @@ function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: strin
     rationale,
     mode,
     launchUrl,
+    matchedToolName,
   };
 }
 
@@ -989,8 +1090,9 @@ function stableId(value: string): string {
 }
 
 function toolRank(tool: McpTool, pattern: RegExp): number {
+  if (!pattern.test(`${tool.name} ${tool.description}`)) return 0;
   const name = tool.name.toLowerCase();
-  let score = pattern.test(`${tool.name} ${tool.description}`) ? 2 : 0;
+  let score = 2;
   if (pattern.test(tool.name)) score += 2;
   if (/search|find|query/.test(name)) score += 3;
   if (/^get_/.test(name) || /^list_/.test(name)) score += 1;

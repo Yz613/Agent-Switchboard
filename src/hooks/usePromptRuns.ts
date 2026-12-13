@@ -12,18 +12,20 @@ import {
   type LiveSubtask,
   type PromptBatch,
 } from '../lib/promptRuns';
-import type { TaskPriority, TaskStatus } from '../types';
+import type { MCPToolInfo, MCPToolInputSchema, TaskPriority, TaskStatus } from '../types';
+import { sanitizeVerifiedMcpTools } from '../lib/mcpManifest';
 
 interface MirrorHandlers {
   rosterIds: Set<string>;
   onAssign: (subtask: LiveSubtask, priority: TaskPriority) => Promise<string>;
   onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
+  onPersistMcpTools?: (agentId: string, tools: MCPToolInfo[]) => Promise<void>;
 }
 
 interface McpToolPayload {
   name: string;
   description?: string;
-  inputSchema?: { properties?: Record<string, { type?: string }> };
+  inputSchema?: MCPToolInputSchema;
 }
 
 export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null) {
@@ -233,18 +235,42 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       if (!discovered.ok || !Array.isArray(discovered.tools)) {
         throw new Error(textField(discovered.error, 'Tool discovery failed.'));
       }
-      const tools = (discovered.tools as McpToolPayload[]).map((tool) => ({
-        name: String(tool.name || ''),
-        description: String(tool.description || ''),
-        inputSchema: tool.inputSchema,
-      })).filter((tool) => tool.name);
+      const tools = sanitizeVerifiedMcpTools(
+        (discovered.tools as McpToolPayload[]).map((tool) => ({
+          name: String(tool.name || ''),
+          description: String(tool.description || ''),
+          inputSchema: tool.inputSchema,
+        })),
+      );
+      if (mirrorRef.current?.onPersistMcpTools && mirrorRef.current.rosterIds.has(latest.agentId)) {
+        void mirrorRef.current.onPersistMcpTools(latest.agentId, tools).catch(() => {
+          // Non-fatal if Firestore persistence fails during live execution.
+        });
+      }
       writeSubtask(batchId, {
         ...(findSubtask(batchId, subtaskId) || latest),
-        tools: tools.map(({ name, description }) => ({ name, description })),
+        tools,
         lastStep: 'Choosing a tool.',
       });
       const chosen = pickTool(tools, latest.kind);
       if (!chosen) throw new Error(`${latest.agentName} did not list a tool that can run this.`);
+      const effectiveInputs = [...latest.inputs];
+      const appendIfMissing = (label: string, value: string | undefined) => {
+        const trimmed = value?.trim();
+        if (!trimmed) return;
+        if (!effectiveInputs.some((entry) => entry.label.toLowerCase() === label.toLowerCase())) {
+          effectiveInputs.push({ label, value: trimmed });
+        }
+      };
+      if (latest.approval) {
+        appendIfMissing('Item', latest.approval.item);
+        appendIfMissing('Delivery address', latest.approval.address);
+        appendIfMissing('Recipient', latest.approval.recipient);
+      }
+      const builtArgs = buildToolArguments(latest.instruction, latest.kind, effectiveInputs, chosen.inputSchema);
+      if (!builtArgs.ok) {
+        throw new Error(`${latest.agentName} (${chosen.name}): ${builtArgs.error}`);
+      }
       writeSubtask(batchId, {
         ...(findSubtask(batchId, subtaskId) || latest),
         lastStep: `Calling ${chosen.name}.`,
@@ -253,7 +279,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
         endpointUrl: latest.endpointUrl,
         token,
         toolName: chosen.name,
-        arguments: buildToolArguments(latest.instruction, latest.kind, latest.inputs, chosen.inputSchema),
+        arguments: builtArgs.arguments,
       });
       if (!called.ok) throw new Error(textField(called.error, 'The tool call failed.'));
       if (called.isError) throw new Error(textField(called.text, 'The tool reported a failure.'));
@@ -312,9 +338,18 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       });
       return;
     }
-    const tools = (discovered.tools as McpToolPayload[])
-      .map((tool) => ({ name: String(tool.name || ''), description: String(tool.description || '') }))
-      .filter((tool) => tool.name);
+    const tools = sanitizeVerifiedMcpTools(
+      (discovered.tools as McpToolPayload[]).map((tool) => ({
+        name: String(tool.name || ''),
+        description: String(tool.description || ''),
+        inputSchema: tool.inputSchema,
+      })),
+    );
+    if (mirrorRef.current?.onPersistMcpTools && mirrorRef.current.rosterIds.has(current.agentId)) {
+      void mirrorRef.current.onPersistMcpTools(current.agentId, tools).catch(() => {
+        // Non-fatal if Firestore persistence fails during manual discovery.
+      });
+    }
     writeSubtask(batchId, {
       ...current,
       tools,
