@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
+import { createRunPersister } from './src/lib/runPersistence.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -110,6 +111,10 @@ for (const group of TERM_GROUPS) {
 
 const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
 const taskRuns = new Map<string, TaskRunRecord>();
+const runPersister = createRunPersister({
+  filePath: RUNS_FILE,
+  getRuns: () => taskRuns.values(),
+});
 const activeControllers = new Map<string, AbortController>();
 const runningCountByAgent = new Map<string, number>();
 const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
@@ -159,14 +164,7 @@ function loadPersistedRuns() {
 }
 
 function persistRuns() {
-  try {
-    const items = [...taskRuns.values()]
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .slice(0, 200);
-    fs.writeFileSync(RUNS_FILE, JSON.stringify(items, null, 2), 'utf8');
-  } catch (err) {
-    console.warn('Could not persist runs:', err);
-  }
+  runPersister.schedule();
 }
 
 function updateRun(run: TaskRunRecord, logMessage?: string) {
@@ -1193,8 +1191,39 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Switchboard server listening on http://0.0.0.0:${port}`);
+  });
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, flushing persisted runs before shutdown...`);
+    try {
+      await runPersister.flush();
+    } finally {
+      runPersister.dispose();
+      for (const client of sseClients) {
+        try {
+          client.end();
+        } catch {
+          // Ignore already-closed SSE connections
+        }
+      }
+      sseClients.clear();
+      server.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 3000).unref();
+    }
+  };
+
+  process.once('SIGINT', () => {
+    void handleShutdown('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
   });
 }
 
