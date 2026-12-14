@@ -257,3 +257,81 @@ test('GET /api/runs and SSE snapshot omit output while GET /api/runs/:taskId and
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('POST /api/bus/send stores the user message and a local agent replies', async () => {
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const channelId = `bus-test-${Date.now()}`;
+
+  try {
+    const sendRes = await fetch(`${baseUrl}/api/bus/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channelId,
+        content: 'Hello from the test bench',
+        senderName: 'Tester',
+        agents: [
+          {
+            id: 'fo',
+            name: 'Fo',
+            tagline: 'Buys things',
+            description: 'Real-world errands outside Switchboard.',
+            capabilities: ['Purchases'],
+            connectionType: 'mcp',
+            endpointUrl: 'https://mcp.api.wajo.ai/fo',
+          },
+          {
+            id: 'local-1',
+            name: 'Desk Agent',
+            tagline: 'Local only',
+            description: 'Not connected',
+            capabilities: ['Notes'],
+            connectionType: 'none',
+            endpointUrl: '',
+          },
+        ],
+      }),
+    });
+    assert.equal(sendRes.status, 202);
+    const sent = (await sendRes.json()) as {
+      ok: boolean;
+      userMessage: { content: string; channelId: string };
+    };
+    assert.equal(sent.ok, true);
+    assert.equal(sent.userMessage.content, 'Hello from the test bench');
+    assert.equal(sent.userMessage.channelId, channelId);
+
+    let agentReply = '';
+    for (let i = 0; i < 20; i += 1) {
+      const listRes = await fetch(`${baseUrl}/api/bus/messages?channelId=${encodeURIComponent(channelId)}`);
+      assert.equal(listRes.status, 200);
+      const list = (await listRes.json()) as {
+        messages: { senderType: string; content: string; status: string }[];
+      };
+      const reply = list.messages.find((m) => m.senderType === 'agent' && m.status === 'complete');
+      if (reply) {
+        agentReply = reply.content;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.match(agentReply, /Desk Agent received your message/);
+    assert.match(agentReply, /isn't connected/);
+    assert.doesNotMatch(agentReply, /Discovering MCP/);
+
+    const clearRes = await fetch(`${baseUrl}/api/bus/channels/${encodeURIComponent(channelId)}/clear`, {
+      method: 'POST',
+    });
+    assert.equal(clearRes.status, 200);
+    const after = await fetch(`${baseUrl}/api/bus/messages?channelId=${encodeURIComponent(channelId)}`);
+    const afterJson = (await after.json()) as { messages: unknown[] };
+    assert.equal(afterJson.messages.length, 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

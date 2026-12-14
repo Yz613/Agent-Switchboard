@@ -95,6 +95,9 @@ service cloud.firestore {
           'accentColor',
           'endpointUrl',
           'connectionType',
+          'provider',
+          'model',
+          'systemPrompt',
           'createdAt',
           'updatedAt'
         ])
@@ -109,7 +112,10 @@ service cloud.firestore {
         && data.maxConcurrentTasks is int && data.maxConcurrentTasks >= 1 && data.maxConcurrentTasks <= 20
         && data.accentColor in ['blue', 'emerald', 'amber', 'violet', 'rose', 'slate']
         && data.endpointUrl is string && data.endpointUrl.size() <= 300
-        && (!('connectionType' in data) || data.connectionType in ['none', 'web_launch', 'webhook', 'mcp'])
+        && (!('connectionType' in data) || data.connectionType in ['none', 'web_launch', 'webhook', 'mcp', 'api'])
+        && (!('provider' in data) || data.provider in ['openai', 'anthropic', 'gemini', 'xai', 'ollama', 'openai_compatible'])
+        && (!('model' in data) || (data.model is string && data.model.size() >= 1 && data.model.size() <= 120))
+        && (!('systemPrompt' in data) || (data.systemPrompt is string && data.systemPrompt.size() >= 1 && data.systemPrompt.size() <= 2000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -248,6 +254,8 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['availability', 'updatedAt'])
             // Action: Quick one-click connection endpoint update
             || incoming().diff(existing()).affectedKeys().hasOnly(['endpointUrl', 'connectionType', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['endpointUrl', 'connectionType', 'provider', 'model', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['endpointUrl', 'connectionType', 'provider', 'model', 'systemPrompt', 'updatedAt'])
             // Action: Full agent profile edit
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'name',
@@ -259,6 +267,21 @@ service cloud.firestore {
               'accentColor',
               'endpointUrl',
               'connectionType',
+              'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'tagline',
+              'description',
+              'capabilities',
+              'availability',
+              'maxConcurrentTasks',
+              'accentColor',
+              'endpointUrl',
+              'connectionType',
+              'provider',
+              'model',
+              'systemPrompt',
               'updatedAt'
             ])
           );

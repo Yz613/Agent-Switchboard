@@ -185,13 +185,22 @@ export async function updateAgentConnection(
   uid: string,
   agentId: string,
   endpointUrl: string,
-  connectionType: 'none' | 'web_launch' | 'webhook' | 'mcp',
+  connectionType: 'none' | 'web_launch' | 'webhook' | 'mcp' | 'api',
+  extra?: { provider?: AgentFormValues['provider']; model?: string },
 ): Promise<void> {
   const ws = readWorkspace(uid);
   const cleanUrl = endpointUrl.trim().slice(0, 300);
-  const resolvedType = !cleanUrl ? 'none' : connectionType;
+  const resolvedType = connectionType === 'api' ? 'api' : !cleanUrl ? 'none' : connectionType;
   ws.agents = ws.agents.map((a) =>
-    a.id === agentId ? { ...a, endpointUrl: cleanUrl, connectionType: resolvedType } : a,
+    a.id === agentId
+      ? {
+          ...a,
+          endpointUrl: cleanUrl,
+          connectionType: resolvedType,
+          ...(extra?.provider !== undefined ? { provider: extra.provider } : {}),
+          ...(extra?.model !== undefined ? { model: extra.model } : {}),
+        }
+      : a,
   );
   writeWorkspace(uid, ws);
 }

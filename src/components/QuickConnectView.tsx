@@ -1,21 +1,36 @@
 import React, { useState } from 'react';
-import { Check, ExternalLink, Link2, Plus, Send, Zap } from 'lucide-react';
+import { Check, ExternalLink, KeyRound, Link2, Plus, Send, Zap } from 'lucide-react';
 import { InlineFeedback } from './InlineFeedback';
 import {
   ConnectorPreset,
   ONE_CLICK_CONNECTORS,
   QUICK_CONNECTION_STYLES,
   buildLaunchUrl,
-  dispatchToAgentWebhook,
   findMatchingAgentForPreset,
   getHostDisplay,
   resolveConnectionType,
+  testAgentConnection,
 } from '../lib/agentConnectors';
-import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
+import {
+  ClientProviderKeys,
+  DEFAULT_PROVIDER_ENDPOINTS,
+  DEFAULT_PROVIDER_MODELS,
+  readProviderKeys,
+  saveProviderKey,
+} from '../lib/agentKeys';
+import {
+  AgentApiProvider,
+  AgentConnectionType,
+  AgentFormValues,
+  AgentRecord,
+  ProviderStatusMap,
+} from '../types';
 import { SegmentedControl } from './ui/SegmentedControl';
 
 interface QuickConnectViewProps {
+  uid: string;
   agents: AgentRecord[];
+  providers: ProviderStatusMap;
   onQuickConnectPreset: (preset: ConnectorPreset) => Promise<void>;
   onCreateCustomAgent: (values: AgentFormValues) => Promise<void>;
   onUpdateAgentConnection: (
@@ -24,20 +39,50 @@ interface QuickConnectViewProps {
     connectionType: AgentConnectionType,
   ) => Promise<void>;
   onSelectAgent: (agentId: string) => void;
+  onNotify?: (message: string) => void;
 }
 
+const PROVIDER_KEY_FIELDS: {
+  key: keyof ClientProviderKeys;
+  label: string;
+  placeholder: string;
+  serverKey: keyof ProviderStatusMap;
+  isUrl?: boolean;
+}[] = [
+  { key: 'openai', label: 'OpenAI API Key', placeholder: 'sk-...', serverKey: 'openai' },
+  { key: 'anthropic', label: 'Anthropic API Key', placeholder: 'sk-ant-...', serverKey: 'anthropic' },
+  { key: 'gemini', label: 'Google Gemini API Key', placeholder: 'AIza...', serverKey: 'gemini' },
+  { key: 'xai', label: 'xAI (Grok) API Key', placeholder: 'xai-...', serverKey: 'xai' },
+  {
+    key: 'ollamaUrl',
+    label: 'Ollama Local URL',
+    placeholder: 'http://127.0.0.1:11434',
+    serverKey: 'ollama',
+    isUrl: true,
+  },
+];
+
 export function QuickConnectView({
+  uid,
   agents,
+  providers,
   onQuickConnectPreset,
   onCreateCustomAgent,
   onUpdateAgentConnection,
   onSelectAgent,
+  onNotify,
 }: QuickConnectViewProps) {
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [keyEpoch, setKeyEpoch] = useState(0);
+
   const [customName, setCustomName] = useState('');
   const [customTagline, setCustomTagline] = useState('');
   const [customUrl, setCustomUrl] = useState('');
-  const [customMode, setCustomMode] = useState<'web_launch' | 'webhook' | 'mcp'>('web_launch');
+  const [customMode, setCustomMode] = useState<'api' | 'mcp' | 'webhook' | 'web_launch'>('api');
+  const [customProvider, setCustomProvider] = useState<AgentApiProvider>('openai');
+  const [customModel, setCustomModel] = useState(DEFAULT_PROVIDER_MODELS.openai);
+  const [customSystemPrompt, setCustomSystemPrompt] = useState('');
   const [customSaving, setCustomSaving] = useState(false);
   const [testingCustom, setTestingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState<{
@@ -49,7 +94,20 @@ export function QuickConnectView({
   const [inlineUrls, setInlineUrls] = useState<Record<string, string>>({});
   const [inlineModes, setInlineModes] = useState<Record<string, 'web_launch' | 'webhook' | 'mcp'>>({});
 
+  const savedSessionKeys = keyEpoch >= 0 ? readProviderKeys(uid) : {};
   const unlinkedAgents = agents.filter((a) => resolveConnectionType(a) === 'none');
+
+  const handleSaveProviderKey = (field: (typeof PROVIDER_KEY_FIELDS)[number]) => {
+    const val = (keyDrafts[field.key] || '').trim();
+    saveProviderKey(uid, field.key, val);
+    setKeyDrafts((prev) => ({ ...prev, [field.key]: '' }));
+    setKeyEpoch((e) => e + 1);
+    onNotify?.(
+      val
+        ? `Saved ${field.label} for this browser session.`
+        : `Cleared ${field.label} from this session.`,
+    );
+  };
 
   const handlePresetClick = async (preset: ConnectorPreset) => {
     setConnectingId(preset.id);
@@ -60,25 +118,32 @@ export function QuickConnectView({
     }
   };
 
-  const handleTestCustomWebhook = async () => {
-    const trimmed = customUrl.trim();
-    if (!trimmed) {
-      setCustomFeedback({ type: 'error', text: 'Paste an HTTPS webhook URL first.' });
-      return;
-    }
+  const handleTestCustom = async () => {
     setTestingCustom(true);
     setCustomFeedback(null);
     try {
-      const result = await dispatchToAgentWebhook({
-        endpointUrl: trimmed,
-        agentName: customName.trim() || 'Custom Agent',
-        isTest: true,
+      const result = await testAgentConnection({
+        agent: {
+          id: 'test_preview',
+          name: customName.trim() || 'Custom Agent',
+          endpointUrl:
+            customMode === 'api'
+              ? customUrl.trim() || DEFAULT_PROVIDER_ENDPOINTS[customProvider]
+              : customUrl.trim(),
+          connectionType: customMode,
+          provider: customMode === 'api' ? customProvider : undefined,
+          model: customMode === 'api' ? customModel.trim() || DEFAULT_PROVIDER_MODELS[customProvider] : undefined,
+        },
+        providerKeys: readProviderKeys(uid),
       });
-      setCustomFeedback({ type: 'success', text: result.message });
+      setCustomFeedback({
+        type: result.ok ? 'success' : 'error',
+        text: `${result.message}${result.latencyMs ? ` (${result.latencyMs}ms)` : ''}`,
+      });
     } catch (err) {
       setCustomFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to reach webhook.',
+        text: err instanceof Error ? err.message : 'Connection test failed.',
       });
     } finally {
       setTestingCustom(false);
@@ -93,35 +158,44 @@ export function QuickConnectView({
       setCustomFeedback({ type: 'error', text: 'Enter a name for your agent.' });
       return;
     }
-    if (!url) {
-      setCustomFeedback({ type: 'error', text: 'Paste your agent URL or HTTPS webhook.' });
-      return;
-    }
-    try {
-      const parsed = new URL(url.replaceAll('{{prompt}}', 'test'));
-      if ((customMode === 'webhook' || customMode === 'mcp') && parsed.protocol !== 'https:') {
-        setCustomFeedback({ type: 'error', text: 'Webhooks and MCP servers must use https://.' });
+
+    if (customMode !== 'api') {
+      if (!url) {
+        setCustomFeedback({ type: 'error', text: 'Paste your agent URL, MCP server, or HTTPS webhook.' });
         return;
       }
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        setCustomFeedback({ type: 'error', text: 'URL must start with https:// or http://.' });
+      try {
+        const parsed = new URL(url.replaceAll('{{prompt}}', 'test'));
+        if ((customMode === 'webhook' || customMode === 'mcp') && parsed.protocol !== 'https:') {
+          setCustomFeedback({ type: 'error', text: 'Webhooks and MCP servers must use https://.' });
+          return;
+        }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          setCustomFeedback({ type: 'error', text: 'URL must start with https:// or http://.' });
+          return;
+        }
+      } catch {
+        setCustomFeedback({ type: 'error', text: 'Enter a valid URL (e.g., https://...)' });
         return;
       }
-    } catch {
-      setCustomFeedback({ type: 'error', text: 'Enter a valid URL (e.g., https://...)' });
-      return;
     }
 
     setCustomSaving(true);
     setCustomFeedback(null);
     try {
+      const finalUrl =
+        customMode === 'api'
+          ? url || DEFAULT_PROVIDER_ENDPOINTS[customProvider]
+          : url;
       const tagline =
         customTagline.trim() ||
-        (customMode === 'webhook'
-          ? 'Connected via live HTTPS webhook dispatch'
-          : customMode === 'mcp'
-            ? 'MCP executor. Switchboard calls it and shows the result here.'
-            : `Launch link on ${getHostDisplay(url)}. The result stays in that app.`);
+        (customMode === 'api'
+          ? `Direct ${customProvider.toUpperCase()} API (${customModel.trim() || DEFAULT_PROVIDER_MODELS[customProvider]})`
+          : customMode === 'webhook'
+            ? 'Connected via live HTTPS webhook dispatch'
+            : customMode === 'mcp'
+              ? 'MCP executor. Switchboard calls it and shows the result here.'
+              : `Launch link on ${getHostDisplay(finalUrl)}. The result stays in that app.`);
 
       await onCreateCustomAgent({
         name,
@@ -129,18 +203,28 @@ export function QuickConnectView({
         description: `${name} is connected directly to Switchboard (${tagline}).`,
         capabilities: [
           name.slice(0, 40),
-          customMode === 'webhook' ? 'Webhook Automation' : customMode === 'mcp' ? 'MCP Executor' : 'Web Assistant',
+          customMode === 'api'
+            ? 'Live AI API'
+            : customMode === 'webhook'
+              ? 'Webhook Automation'
+              : customMode === 'mcp'
+                ? 'MCP Executor'
+                : 'Web Assistant',
         ],
         availability: 'available',
         maxConcurrentTasks: 5,
-        accentColor: 'blue',
-        endpointUrl: url,
+        accentColor: customMode === 'api' ? 'emerald' : 'blue',
+        endpointUrl: finalUrl,
         connectionType: customMode,
+        provider: customMode === 'api' ? customProvider : undefined,
+        model: customMode === 'api' ? customModel.trim() || DEFAULT_PROVIDER_MODELS[customProvider] : undefined,
+        systemPrompt: customMode === 'api' && customSystemPrompt.trim() ? customSystemPrompt.trim() : undefined,
       });
       setCustomName('');
       setCustomTagline('');
       setCustomUrl('');
-      setCustomFeedback({ type: 'success', text: `${name} connected and ready to receive tasks.` });
+      setCustomSystemPrompt('');
+      setCustomFeedback({ type: 'success', text: `${name} connected and ready to stream live responses.` });
     } catch (err) {
       setCustomFeedback({
         type: 'error',
@@ -167,12 +251,73 @@ export function QuickConnectView({
   return (
     <div className="space-y-8">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-950">One-Click Connections</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-950">Connections & Live API Keys</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Connect a provider once. MCP executors run here and return a result. Launch links open
-          another app only when you ask. Webhooks post the task and do not count as running it.
+          Add a provider API key below (stored only in your browser session) or connect MCP servers and webhooks so every agent streams live feedback directly into Switchboard.
         </p>
       </div>
+
+      {/* Live AI Provider Keys (Session) */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-blue-600" />
+            <h2 className="text-sm font-bold text-slate-950">Live AI Provider Keys (Browser Session)</h2>
+          </div>
+          <span className="text-xs text-slate-500">
+            Stored in sessionStorage only — cleared when you sign out or close the tab
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {PROVIDER_KEY_FIELDS.map((field) => {
+            const hasSession = Boolean(savedSessionKeys[field.key]);
+            const hasServer = Boolean(providers[field.serverKey]);
+            const isReady = hasSession || hasServer;
+            return (
+              <div
+                key={field.key}
+                className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor={`provider-key-${field.key}`} className="text-xs font-semibold text-slate-800">
+                    {field.label}
+                  </label>
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                      isReady
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-500'
+                    }`}
+                  >
+                    {hasSession ? 'Session key set' : hasServer ? 'Server .env set' : 'Not set'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id={`provider-key-${field.key}`}
+                    type={field.isUrl ? 'url' : 'password'}
+                    autoComplete="off"
+                    value={keyDrafts[field.key] || ''}
+                    onChange={(e) =>
+                      setKeyDrafts((prev) => ({ ...prev, [field.key]: e.target.value }))
+                    }
+                    placeholder={hasSession ? 'Replace saved key...' : field.placeholder}
+                    className="flex-1 h-8 px-2.5 text-xs bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSaveProviderKey(field)}
+                    className="h-8 px-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0"
+                  >
+                    {(keyDrafts[field.key] || '').trim() ? 'Save' : hasSession ? 'Clear' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
 
       {/* 1-Click Popular Agent Connectors */}
       <section className="space-y-3">
@@ -207,7 +352,13 @@ export function QuickConnectView({
                         isLinked ? 'text-emerald-700' : 'text-slate-400'
                       }`}
                     >
-                      {isLinked ? 'Connected' : preset.supportsPromptParam ? 'Auto-fill prompt' : 'Quick launch'}
+                      {isLinked
+                        ? 'Connected'
+                        : preset.agent.provider
+                          ? 'Live API ready'
+                          : preset.supportsPromptParam
+                            ? 'Auto-fill prompt'
+                            : 'Quick launch'}
                     </span>
                   </div>
 
@@ -228,7 +379,7 @@ export function QuickConnectView({
                         onClick={() => onSelectAgent(existing.id)}
                         className="text-xs font-semibold text-slate-900 hover:text-blue-700 cursor-pointer whitespace-nowrap"
                       >
-                        View tasks
+                        Configure
                       </button>
                       {launchHref && (
                         <a
@@ -279,8 +430,7 @@ export function QuickConnectView({
               Finish Connecting Agents Already in Your Roster
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Paste the web URL or HTTPS webhook for these agents so Switchboard can launch or
-              dispatch tasks directly.
+              Paste the web URL, MCP server, or HTTPS webhook for these agents.
             </p>
           </div>
           <div className="divide-y divide-slate-200">
@@ -344,17 +494,15 @@ export function QuickConnectView({
         </section>
       )}
 
-      {/* Fast Custom Agent / Webhook Form */}
+      {/* Fast Custom Agent / API / MCP / Webhook Form */}
       <section className="bg-white border border-slate-200 rounded-xl p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200">
           <div>
             <h2 className="text-sm font-bold text-slate-950">
-              Connect Any Custom Agent or Webhook
+              Connect Any Custom Agent, AI API, MCP Server, or Webhook
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Add a launch link, an MCP server, or an HTTPS webhook. Launch links can include{' '}
-              <code className="font-mono text-slate-700">{'{{prompt}}'}</code> so the task is
-              prefilled. Only MCP executors return a result to this page.
+              Direct AI API, MCP, and bidirectional Webhooks stream live responses directly into Switchboard and can message other agents.
             </p>
           </div>
           <SegmentedControl
@@ -365,9 +513,10 @@ export function QuickConnectView({
             onChange={setCustomMode}
             options={
               [
-                { id: 'web_launch', label: 'Web App URL' },
-                { id: 'webhook', label: 'Live Webhook' },
+                { id: 'api', label: 'Direct AI API' },
                 { id: 'mcp', label: 'MCP Server' },
+                { id: 'webhook', label: 'Live Webhook' },
+                { id: 'web_launch', label: 'Web URL' },
               ] as const
             }
           />
@@ -385,7 +534,7 @@ export function QuickConnectView({
                 maxLength={60}
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
-                placeholder="e.g., Muse, Instinct, Ops Bot"
+                placeholder="e.g., Researcher, Code Reviewer, Ops Bot"
                 className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
@@ -399,31 +548,108 @@ export function QuickConnectView({
                 maxLength={120}
                 value={customTagline}
                 onChange={(e) => setCustomTagline(e.target.value)}
-                placeholder="e.g., Creative copy & launch campaigns"
+                placeholder="e.g., Architecture review & debugging"
                 className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
-            <div>
-              <label htmlFor="quick-custom-url" className="block text-xs font-semibold text-slate-700">
-                {customMode === 'webhook' ? 'HTTPS Webhook URL' : customMode === 'mcp' ? 'MCP Server URL' : 'Agent Web URL'}
-              </label>
-              <input
-                id="quick-custom-url"
-                type="url"
-                maxLength={300}
-                value={customUrl}
-                onChange={(e) => setCustomUrl(e.target.value)}
-                placeholder={
-                  customMode === 'webhook'
-                    ? 'https://hooks.zapier.com/...'
+
+            {customMode === 'api' ? (
+              <div>
+                <label htmlFor="quick-custom-provider" className="block text-xs font-semibold text-slate-700">
+                  AI Provider
+                </label>
+                <select
+                  id="quick-custom-provider"
+                  value={customProvider}
+                  onChange={(e) => {
+                    const next = e.target.value as AgentApiProvider;
+                    setCustomProvider(next);
+                    setCustomModel(DEFAULT_PROVIDER_MODELS[next]);
+                  }}
+                  className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                >
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic (Claude)</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="xai">xAI (Grok)</option>
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="openai_compatible">OpenAI-Compatible (OpenRouter, Groq, vLLM)</option>
+                </select>
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="quick-custom-url" className="block text-xs font-semibold text-slate-700">
+                  {customMode === 'webhook'
+                    ? 'HTTPS Webhook URL'
                     : customMode === 'mcp'
-                      ? 'https://mcp.example.com/mcp'
-                      : 'https://chatgpt.com/g/g-custom-id'
-                }
-                className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
-              />
-            </div>
+                      ? 'MCP Server URL'
+                      : 'Agent Web URL'}
+                </label>
+                <input
+                  id="quick-custom-url"
+                  type="url"
+                  maxLength={300}
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  placeholder={
+                    customMode === 'webhook'
+                      ? 'https://hooks.zapier.com/...'
+                      : customMode === 'mcp'
+                        ? 'https://mcp.example.com/mcp'
+                        : 'https://chatgpt.com/g/g-custom-id'
+                  }
+                  className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                />
+              </div>
+            )}
           </div>
+
+          {customMode === 'api' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="quick-custom-model" className="block text-xs font-semibold text-slate-700">
+                  Model ID
+                </label>
+                <input
+                  id="quick-custom-model"
+                  type="text"
+                  maxLength={120}
+                  value={customModel}
+                  onChange={(e) => setCustomModel(e.target.value)}
+                  placeholder={DEFAULT_PROVIDER_MODELS[customProvider]}
+                  className="mt-1.5 w-full h-10 px-3 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label htmlFor="quick-custom-api-url" className="block text-xs font-semibold text-slate-700">
+                  Custom Endpoint URL (optional)
+                </label>
+                <input
+                  id="quick-custom-api-url"
+                  type="url"
+                  maxLength={300}
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  placeholder={DEFAULT_PROVIDER_ENDPOINTS[customProvider]}
+                  className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="quick-custom-system" className="block text-xs font-semibold text-slate-700">
+                  System instructions (optional)
+                </label>
+                <input
+                  id="quick-custom-system"
+                  type="text"
+                  maxLength={800}
+                  value={customSystemPrompt}
+                  onChange={(e) => setCustomSystemPrompt(e.target.value)}
+                  placeholder="e.g., You are a concise staff engineer. Hand off copywriting tasks to @Claude."
+                  className="mt-1.5 w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                />
+              </div>
+            </div>
+          )}
 
           <InlineFeedback
             variant="error"
@@ -438,15 +664,15 @@ export function QuickConnectView({
           />
 
           <div className="flex flex-wrap items-center justify-end gap-2.5">
-            {customMode === 'webhook' && (
+            {customMode !== 'web_launch' && (
               <button
                 type="button"
-                disabled={testingCustom || !customUrl.trim()}
-                onClick={() => void handleTestCustomWebhook()}
+                disabled={testingCustom || (customMode !== 'api' && !customUrl.trim())}
+                onClick={() => void handleTestCustom()}
                 className="h-10 px-4 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>{testingCustom ? 'Testing...' : 'Test Webhook'}</span>
+                <span>{testingCustom ? 'Testing...' : 'Test Connection'}</span>
               </button>
             )}
             <button

@@ -14,6 +14,8 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  AgentApiProvider,
+  AgentConnectionType,
   AgentFormValues,
   AgentRecord,
   AvailabilityStatus,
@@ -232,15 +234,21 @@ export async function updateAgentConnection(
   uid: string,
   agentId: string,
   endpointUrl: string,
-  connectionType: 'none' | 'web_launch' | 'webhook' | 'mcp',
+  connectionType: AgentConnectionType,
+  extra?: { provider?: AgentApiProvider; model?: string; systemPrompt?: string },
 ): Promise<void> {
   const path = `users/${uid}/agents/${agentId}`;
   const cleanUrl = endpointUrl.trim().slice(0, 300);
-  const resolvedType = !cleanUrl ? 'none' : connectionType;
+  const resolvedType = connectionType === 'api' ? 'api' : !cleanUrl ? 'none' : connectionType;
+  const model = extra?.model?.trim().slice(0, 120) || '';
+  const systemPrompt = extra?.systemPrompt?.trim().slice(0, 2000) || '';
   try {
     await updateDoc(doc(db, 'users', uid, 'agents', agentId), {
       endpointUrl: cleanUrl,
       connectionType: resolvedType,
+      ...(extra?.provider ? { provider: extra.provider } : {}),
+      ...(model ? { model } : {}),
+      ...(systemPrompt ? { systemPrompt } : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
