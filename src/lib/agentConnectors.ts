@@ -1,5 +1,6 @@
 import {
   AgentAccentColor,
+  AgentConnectionTestResult,
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
@@ -125,6 +126,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'slate',
       endpointUrl: 'https://grok.com/?q={{prompt}}',
       connectionType: 'web_launch',
+      provider: 'xai',
+      model: 'grok-3-mini',
     },
   },
   {
@@ -150,6 +153,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'emerald',
       endpointUrl: 'https://chatgpt.com/?q={{prompt}}',
       connectionType: 'web_launch',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
     },
   },
   {
@@ -175,6 +180,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'amber',
       endpointUrl: 'https://claude.ai/new?q={{prompt}}',
       connectionType: 'web_launch',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-20250514',
     },
   },
   {
@@ -200,6 +207,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'blue',
       endpointUrl: 'https://gemini.google.com/app',
       connectionType: 'web_launch',
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
     },
   },
   {
@@ -307,6 +316,9 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
 export function resolveConnectionType(
   agent: Pick<AgentRecord, 'endpointUrl' | 'connectionType'>,
 ): AgentConnectionType {
+  if (agent.connectionType === 'api') {
+    return 'api';
+  }
   if (!agent.endpointUrl || !agent.endpointUrl.trim()) {
     return 'none';
   }
@@ -402,10 +414,10 @@ export async function inspectMcpServer(
   protocolVersion: string;
   tools: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
 }> {
-  const response = await fetch('/api/mcp/inspect', {
+  const response = await fetch('/api/mcp/discover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ serverUrl, authToken: authToken || undefined }),
+    body: JSON.stringify({ endpointUrl: serverUrl, token: authToken || undefined }),
   });
   const data = (await response.json()) as {
     ok?: boolean;
@@ -437,19 +449,62 @@ export async function callMcpTool(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      serverUrl: params.serverUrl,
+      endpointUrl: params.serverUrl,
       toolName: params.toolName,
-      toolArgs: params.toolArgs,
-      authToken: params.authToken || undefined,
+      arguments: params.toolArgs,
+      token: params.authToken || undefined,
     }),
   });
-  const data = (await response.json()) as { ok?: boolean; output?: string; error?: string };
-  if (!response.ok) {
+  const data = (await response.json()) as { ok?: boolean; text?: string; output?: string; error?: string };
+  if (!response.ok || !data.ok) {
     throw new Error(data.error || 'MCP tool call failed.');
   }
   return {
     ok: Boolean(data.ok),
-    output: data.output || '',
+    output: data.text || data.output || '',
+  };
+}
+
+export async function testAgentConnection(params: {
+  agent: Pick<AgentRecord, 'id' | 'name' | 'endpointUrl' | 'connectionType' | 'provider' | 'model'>;
+  apiKey?: string;
+  mcpToken?: string;
+  providerKeys?: {
+    gemini?: string;
+    openai?: string;
+    anthropic?: string;
+    xai?: string;
+    ollamaUrl?: string;
+  };
+}): Promise<AgentConnectionTestResult> {
+  const response = await fetch('/api/agents/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent: {
+        id: params.agent.id,
+        name: params.agent.name,
+        endpointUrl: params.agent.endpointUrl,
+        connectionType: resolveConnectionType(params.agent),
+        provider: params.agent.provider,
+        model: params.agent.model,
+      },
+      apiKey: params.apiKey,
+      mcpToken: params.mcpToken,
+      providerKeys: params.providerKeys,
+    }),
+  });
+  const data = (await response.json().catch(() => ({}))) as Partial<AgentConnectionTestResult> & {
+    error?: string;
+  };
+  return {
+    ok: Boolean(response.ok && data.ok),
+    connectionType: data.connectionType ?? resolveConnectionType(params.agent),
+    provider: data.provider,
+    model: data.model,
+    latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : 0,
+    message: data.message || data.error || (response.ok ? 'Connection verified.' : 'Connection test failed.'),
+    tools: Array.isArray(data.tools) ? data.tools : undefined,
   };
 }
 
@@ -733,9 +788,28 @@ export async function startTaskRun(params: {
   priority: TaskPriority;
   matchScore?: number;
   launchedInBrowser?: boolean;
+  apiKey?: string;
+  mcpToken?: string;
+  providerKeys?: {
+    gemini?: string;
+    openai?: string;
+    anthropic?: string;
+    xai?: string;
+    ollamaUrl?: string;
+  };
   agent: Pick<
     AgentRecord,
-    'id' | 'name' | 'tagline' | 'description' | 'capabilities' | 'endpointUrl' | 'connectionType' | 'maxConcurrentTasks'
+    | 'id'
+    | 'name'
+    | 'tagline'
+    | 'description'
+    | 'capabilities'
+    | 'endpointUrl'
+    | 'connectionType'
+    | 'maxConcurrentTasks'
+    | 'provider'
+    | 'model'
+    | 'systemPrompt'
   >;
 }): Promise<TaskRunRecord> {
   const response = await fetch('/api/run-task', {
@@ -748,6 +822,9 @@ export async function startTaskRun(params: {
       priority: params.priority,
       matchScore: params.matchScore,
       launchedInBrowser: params.launchedInBrowser,
+      apiKey: params.apiKey,
+      mcpToken: params.mcpToken,
+      providerKeys: params.providerKeys,
       agent: {
         id: params.agent.id,
         name: params.agent.name,
@@ -757,6 +834,9 @@ export async function startTaskRun(params: {
         endpointUrl: params.agent.endpointUrl,
         connectionType: resolveConnectionType(params.agent),
         maxConcurrentTasks: params.agent.maxConcurrentTasks,
+        provider: params.agent.provider,
+        model: params.agent.model,
+        systemPrompt: params.agent.systemPrompt,
       },
     }),
   });

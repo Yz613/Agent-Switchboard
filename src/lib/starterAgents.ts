@@ -223,13 +223,18 @@ export function sanitizeAgentForm(values: AgentFormValues): AgentFormValues {
 
   const cleanUrl = values.endpointUrl.trim().slice(0, 300);
   const resolvedType =
-    !cleanUrl
-      ? 'none'
-      : values.connectionType === 'webhook'
-        ? 'webhook'
-        : values.connectionType === 'mcp'
-          ? 'mcp'
-          : 'web_launch';
+    values.connectionType === 'api'
+      ? 'api'
+      : !cleanUrl
+        ? 'none'
+        : values.connectionType === 'webhook'
+          ? 'webhook'
+          : values.connectionType === 'mcp'
+            ? 'mcp'
+            : 'web_launch';
+
+  const model = values.model?.trim().slice(0, 120) || '';
+  const systemPrompt = values.systemPrompt?.trim().slice(0, 2000) || '';
 
   return {
     name: values.name.trim().slice(0, 60),
@@ -241,5 +246,8 @@ export function sanitizeAgentForm(values: AgentFormValues): AgentFormValues {
     accentColor: values.accentColor,
     endpointUrl: cleanUrl,
     connectionType: resolvedType,
+    ...(values.provider ? { provider: values.provider } : {}),
+    ...(model ? { model } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
   };
 }

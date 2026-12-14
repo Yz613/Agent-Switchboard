@@ -2,7 +2,14 @@ import { Timestamp } from 'firebase/firestore';
 
 export type AvailabilityStatus = 'available' | 'busy' | 'offline';
 export type AgentAccentColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate';
-export type AgentConnectionType = 'none' | 'web_launch' | 'webhook' | 'mcp';
+export type AgentConnectionType = 'none' | 'web_launch' | 'webhook' | 'mcp' | 'api';
+export type AgentApiProvider =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'xai'
+  | 'ollama'
+  | 'openai_compatible';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskStatus = 'queued' | 'in_progress' | 'completed';
 export type WorkspaceView = 'overview' | 'agents' | 'tasks' | 'history';
@@ -43,6 +50,9 @@ export interface AgentRecord {
   accentColor: AgentAccentColor;
   endpointUrl: string;
   connectionType?: AgentConnectionType;
+  provider?: AgentApiProvider;
+  model?: string;
+  systemPrompt?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -57,6 +67,9 @@ export interface AgentFormValues {
   accentColor: AgentAccentColor;
   endpointUrl: string;
   connectionType: AgentConnectionType;
+  provider?: AgentApiProvider;
+  model?: string;
+  systemPrompt?: string;
 }
 
 export interface TaskRecord {
@@ -127,7 +140,17 @@ export interface TaskRunRecord {
   connectionType: AgentConnectionType;
   endpointUrl: string;
   status: RunExecutionStatus;
-  mode: 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'web_launch' | 'local';
+  mode:
+    | 'gemini'
+    | 'openai'
+    | 'anthropic'
+    | 'xai'
+    | 'ollama'
+    | 'openai_compatible'
+    | 'mcp'
+    | 'webhook'
+    | 'web_launch'
+    | 'local';
   startedAt: string;
   completedAt?: string;
   durationMs?: number;
@@ -137,4 +160,53 @@ export interface TaskRunRecord {
   pipelineStep?: number;
   pipelineTotal?: number;
   logs: { at: string; message: string }[];
+}
+
+export type BusSenderType = 'user' | 'agent' | 'system';
+export type BusMessageStatus = 'streaming' | 'complete' | 'error';
+
+export interface BusMessage {
+  id: string;
+  channelId: string;
+  senderType: BusSenderType;
+  senderId: string;
+  senderName: string;
+  senderColor?: AgentAccentColor;
+  targetAgentId?: string;
+  targetAgentName?: string;
+  content: string;
+  status: BusMessageStatus;
+  mode?: string;
+  replyToId?: string;
+  handoffDepth?: number;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BusChannel {
+  id: string;
+  name: string;
+  description?: string;
+  participantAgentIds: string[];
+  createdAt: string;
+}
+
+export interface AgentTypingState {
+  channelId: string;
+  messageId: string;
+  agentId: string;
+  agentName: string;
+  status: 'typing' | 'idle';
+  updatedAt: string;
+}
+
+export interface AgentConnectionTestResult {
+  ok: boolean;
+  connectionType: AgentConnectionType;
+  provider?: string;
+  model?: string;
+  latencyMs: number;
+  message: string;
+  tools?: MCPToolInfo[];
 }

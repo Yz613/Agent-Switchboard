@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Link2,
   Pencil,
@@ -18,7 +20,14 @@ import {
   dispatchToAgentWebhook,
   getHostDisplay,
   resolveConnectionType,
+  testAgentConnection,
 } from '../lib/agentConnectors';
+import {
+  hasAgentApiKey,
+  readAgentApiKey,
+  readProviderKeys,
+  saveAgentApiKey,
+} from '../lib/agentKeys';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
 import { InlineFeedback } from './InlineFeedback';
@@ -105,7 +114,10 @@ export function AgentDetailView({
         : 'web_launch',
   );
   const [savingLink, setSavingLink] = useState(false);
-  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [apiKeyEpoch, setApiKeyEpoch] = useState(0);
+  const [copiedInbound, setCopiedInbound] = useState(false);
   const [dispatchingTaskId, setDispatchingTaskId] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
@@ -117,6 +129,11 @@ export function AgentDetailView({
   const connectionType = resolveConnectionType(agent);
   const tokenKey = mcpTokenKey(agent.name, agent.endpointUrl, uid);
   const hasSavedToken = tokenEpoch >= 0 && hasMcpToken(tokenKey);
+  const hasSavedApiKey = apiKeyEpoch >= 0 && hasAgentApiKey(uid, agent.id);
+  const inboundUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/agents/${encodeURIComponent(agent.id)}/inbound`
+      : `/api/agents/${encodeURIComponent(agent.id)}/inbound`;
   const baseLaunchUrl = connectionType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
   const swatch = ACCENT_SWATCHES[agent.accentColor] || ACCENT_SWATCHES.blue;
   const statusMeta = AVAILABILITY_META[agent.availability];
@@ -205,21 +222,23 @@ export function AgentDetailView({
     }
   };
 
-  const handleTestWebhook = async () => {
-    const targetUrl = editingLink ? linkUrl.trim() : agent.endpointUrl;
-    if (!targetUrl) return;
-    setTestingWebhook(true);
+  const handleTestConnection = async () => {
+    setTestingConn(true);
     try {
-      const result = await dispatchToAgentWebhook({
-        endpointUrl: targetUrl,
-        agentName: agent.name,
-        isTest: true,
+      const result = await testAgentConnection({
+        agent: {
+          ...agent,
+          endpointUrl: editingLink ? linkUrl.trim() : agent.endpointUrl,
+        },
+        apiKey: readAgentApiKey(uid, agent.id),
+        mcpToken: connectionType === 'mcp' ? readMcpToken(tokenKey) || undefined : undefined,
+        providerKeys: readProviderKeys(uid),
       });
-      onNotify(result.message);
+      onNotify(`${result.ok ? 'Connected: ' : 'Error: '}${result.message}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Webhook test failed.');
+      onNotify(err instanceof Error ? err.message : 'Connection test failed.');
     } finally {
-      setTestingWebhook(false);
+      setTestingConn(false);
     }
   };
 
@@ -317,11 +336,13 @@ export function AgentDetailView({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
                 <span className="font-semibold text-emerald-700">
-                  {connectionType === 'webhook'
-                    ? 'Webhook connected'
-                    : connectionType === 'mcp'
-                      ? 'MCP executor'
-                      : 'Launch link connected'}
+                  {connectionType === 'api'
+                    ? `Live API (${(agent.provider || 'api').toUpperCase()}${agent.model ? ` · ${agent.model}` : ''})`
+                    : connectionType === 'webhook'
+                      ? 'Webhook connected'
+                      : connectionType === 'mcp'
+                        ? 'MCP executor'
+                        : 'Launch link connected'}
                 </span>
                 <span className="text-slate-300" aria-hidden="true">
                   ·
@@ -343,15 +364,15 @@ export function AgentDetailView({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
-                {connectionType === 'webhook' && (
+                {(connectionType === 'api' || connectionType === 'mcp' || connectionType === 'webhook') && (
                   <button
                     type="button"
-                    disabled={testingWebhook}
-                    onClick={() => void handleTestWebhook()}
+                    disabled={testingConn}
+                    onClick={() => void handleTestConnection()}
                     className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 cursor-pointer whitespace-nowrap"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>{testingWebhook ? 'Testing...' : 'Test webhook'}</span>
+                    <span>{testingConn ? 'Testing...' : 'Test connection'}</span>
                   </button>
                 )}
                 <button
@@ -440,6 +461,62 @@ export function AgentDetailView({
               </div>
             </div>
           )}
+          {(connectionType === 'api' || connectionType === 'webhook') && (
+            <form
+              className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveAgentApiKey(uid, agent.id, apiKeyDraft);
+                setApiKeyDraft('');
+                setApiKeyEpoch((v) => v + 1);
+                onNotify(
+                  apiKeyDraft.trim()
+                    ? `Saved session API key for ${agent.name}.`
+                    : `Cleared session API key for ${agent.name}.`,
+                );
+              }}
+            >
+              <label className="text-xs font-semibold text-slate-700">
+                Agent-specific API key / Bearer token (optional — overrides provider key)
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  placeholder={hasSavedApiKey ? 'Replace saved session key' : 'Paste API key or bearer token'}
+                  className="mt-1 w-full h-9 px-3 text-sm font-normal border border-slate-300 rounded-lg"
+                />
+              </label>
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  className="h-9 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer"
+                >
+                  {apiKeyDraft.trim() ? 'Save key' : hasSavedApiKey ? 'Clear key' : 'Save key'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div className="min-w-0">
+              <span className="font-semibold text-slate-700">Inbound feedback URL: </span>
+              <code className="font-mono text-[11px] text-slate-600 break-all">{inboundUrl}</code>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(inboundUrl);
+                setCopiedInbound(true);
+                window.setTimeout(() => setCopiedInbound(false), 1800);
+              }}
+              className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md shrink-0 cursor-pointer"
+            >
+              {copiedInbound ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedInbound ? 'Copied' : 'Copy URL'}</span>
+            </button>
+          </div>
+
           {connectionType === 'mcp' && (
             <form
               className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end"

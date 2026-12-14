@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Link2,
   LogOut,
+  MessageSquare,
   Plus,
   Zap,
 } from 'lucide-react';
@@ -29,6 +30,9 @@ const RoutingHistoryView = lazy(() =>
 );
 const TaskRunsView = lazy(() =>
   import('./components/TaskRunsView').then((m) => ({ default: m.TaskRunsView })),
+);
+const LiveHubView = lazy(() =>
+  import('./components/LiveHubView').then((m) => ({ default: m.LiveHubView })),
 );
 import {
   ConnectorPreset,
@@ -61,13 +65,21 @@ import {
   updateTaskStatus,
 } from './lib/workspaceStore';
 import { usePromptRuns } from './hooks/usePromptRuns';
-import { clearAllMcpTokens } from './lib/mcpTokens';
+import { clearAllMcpTokens, mcpTokenKey, readMcpToken } from './lib/mcpTokens';
+import {
+  clearAllAgentKeys,
+  readProviderKeys,
+  resolveApiKeyForAgent,
+} from './lib/agentKeys';
+import { subscribeToBusStream } from './lib/agentBus';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
 import {
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
+  AgentTypingState,
   AvailabilityStatus,
+  BusMessage,
   ProviderStatusMap,
   RoutingLogRecord,
   TaskPriority,
@@ -76,7 +88,7 @@ import {
   TaskStatus,
 } from './types';
 
-type TopSection = 'dashboard' | 'runs' | 'connections' | 'history';
+type TopSection = 'dashboard' | 'hub' | 'runs' | 'connections' | 'history';
 type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 
 export default function App() {
@@ -91,6 +103,8 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [logs, setLogs] = useState<RoutingLogRecord[]>([]);
   const [runsByTaskId, setRunsByTaskId] = useState<Record<string, TaskRunRecord>>({});
+  const [busMessages, setBusMessages] = useState<BusMessage[]>([]);
+  const [typingStates, setTypingStates] = useState<AgentTypingState[]>([]);
   const [providers, setProviders] = useState<ProviderStatusMap>({
     gemini: false,
     openai: false,
@@ -137,6 +151,7 @@ export default function App() {
         const nextUser = data.user ?? null;
         if (!nextUser) {
           clearAllMcpTokens();
+          clearAllAgentKeys();
         }
         setUser(nextUser);
         setAuthReady(true);
@@ -144,6 +159,7 @@ export default function App() {
       .catch(() => {
         if (cancelled) return;
         clearAllMcpTokens();
+        clearAllAgentKeys();
         setUser(null);
         setAuthReady(true);
       });
@@ -286,6 +302,51 @@ export default function App() {
   }, [authReady, uid, section]);
 
   useEffect(() => {
+    if (!uid) {
+      setBusMessages([]);
+      setTypingStates([]);
+      return;
+    }
+    return subscribeToBusStream({
+      onSnapshot: (messages, typing) => {
+        setBusMessages(messages);
+        setTypingStates(typing);
+      },
+      onMessageUpsert: (message) => {
+        setBusMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === message.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = message;
+            return copy;
+          }
+          return [...prev, message];
+        });
+      },
+      onMessageDelta: ({ messageId, content }) => {
+        setBusMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === messageId);
+          if (idx < 0) return prev;
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], content, status: 'streaming' };
+          return copy;
+        });
+      },
+      onTyping: (state) => {
+        setTypingStates((prev) => {
+          const filtered = prev.filter(
+            (t) => !(t.channelId === state.channelId && t.agentId === state.agentId),
+          );
+          return state.status === 'typing' ? [...filtered, state] : filtered;
+        });
+      },
+      onChannelCleared: (channelId) => {
+        setBusMessages((prev) => prev.filter((m) => m.channelId !== channelId));
+      },
+    });
+  }, [uid]);
+
+  useEffect(() => {
     if (!uid) return;
     return subscribeToRunStream({
       onSnapshot: (runs, nextProviders) => {
@@ -418,6 +479,7 @@ export default function App() {
 
   const handleSignOut = async () => {
     clearAllMcpTokens();
+    clearAllAgentKeys();
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
     setUser(null);
     profileReadyRef.current = null;
@@ -516,6 +578,27 @@ export default function App() {
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
   };
 
+  const getAgentCreds = (agent: AgentRecord) => {
+    if (!uid) return {};
+    const apiKey = resolveApiKeyForAgent(uid, agent.id, agent.provider);
+    const mcpToken =
+      agent.connectionType === 'mcp' && agent.endpointUrl
+        ? readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl, uid)) || undefined
+        : undefined;
+    const providerKeys = readProviderKeys(uid);
+    return { apiKey, mcpToken, providerKeys };
+  };
+
+  const activeTypingAgents = useMemo(
+    () => typingStates.filter((t) => t.status === 'typing'),
+    [typingStates],
+  );
+  const typingAgentIds = useMemo(
+    () => new Set(activeTypingAgents.map((t) => t.agentId)),
+    [activeTypingAgents],
+  );
+  const latestBusMessage = busMessages.length > 0 ? busMessages[busMessages.length - 1] : null;
+
   const handleRunTask = async (
     task: TaskRecord,
     agent: AgentRecord,
@@ -533,6 +616,7 @@ export default function App() {
       priority: task.priority,
       matchScore: task.matchScore,
       launchedInBrowser,
+      ...getAgentCreds(agent),
       agent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [task.id]: run }));
@@ -578,6 +662,7 @@ export default function App() {
       prompt: chainedPrompt,
       priority: sourceTask.priority,
       matchScore: 100,
+      ...getAgentCreds(targetAgent),
       agent: targetAgent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
@@ -616,6 +701,7 @@ export default function App() {
           priority: rest.priority,
           matchScore: rest.matchScore,
           launchedInBrowser,
+          ...getAgentCreds(targetAgent),
           agent: targetAgent,
         });
         setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
@@ -655,6 +741,7 @@ export default function App() {
       prompt: params.description || params.title,
       priority: params.priority,
       matchScore: 100,
+      ...getAgentCreds(params.agent),
       agent: params.agent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
@@ -754,6 +841,7 @@ export default function App() {
             {(
               [
                 { id: 'dashboard', label: 'Dashboard' },
+                { id: 'hub', label: 'Live Hub' },
                 { id: 'runs', label: 'Tasks & Runs' },
                 { id: 'connections', label: 'Connections' },
                 { id: 'history', label: 'History' },
@@ -775,7 +863,15 @@ export default function App() {
                       : 'border-transparent text-slate-500 hover:text-slate-900'
                   }`}
                 >
-                  {nav.label}
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{nav.label}</span>
+                    {nav.id === 'hub' && activeTypingAgents.length > 0 && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 bg-emerald-100 rounded-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        {activeTypingAgents.length}
+                      </span>
+                    )}
+                  </span>
                 </button>
               );
             })}
@@ -824,6 +920,26 @@ export default function App() {
             </button>
           }
         />
+
+        {/* UNIFIED LIVE AGENT HUB & MESSAGE BUS */}
+        {section === 'hub' && (
+          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading Live Hub...</div>}>
+            <LiveHubView
+              uid={user.uid}
+              userName={user.displayName || user.email || 'You'}
+              agents={agents}
+              messages={busMessages}
+              typingStates={typingStates}
+              providers={providers}
+              onOpenConnections={() => {
+                setSelectedAgentId(null);
+                setSection('connections');
+              }}
+              onSelectAgent={openAgentDetail}
+              onNotify={showToast}
+            />
+          </Suspense>
+        )}
 
         {/* CENTRALIZED TASKS & LIVE RUNS VIEW */}
         {section === 'runs' && (
@@ -908,6 +1024,44 @@ export default function App() {
               onSaveToken={runs.saveToken}
               onRemoveToken={runs.removeToken}
             />
+
+            {/* Live Agent Activity & Handoff Banner */}
+            {(activeTypingAgents.length > 0 || latestBusMessage) && (
+              <section className="bg-slate-900 text-white rounded-xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
+                    <MessageSquare className="w-4 h-4 text-emerald-400" />
+                  </div>
+                  <div className="min-w-0">
+                    {activeTypingAgents.length > 0 ? (
+                      <p className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>
+                          {activeTypingAgents.map((t) => t.agentName).join(', ')}{' '}
+                          {activeTypingAgents.length === 1 ? 'is' : 'are'} typing live...
+                        </span>
+                      </p>
+                    ) : (
+                      <p className="text-xs font-semibold text-slate-300">
+                        Latest from {latestBusMessage?.senderName}
+                      </p>
+                    )}
+                    {latestBusMessage && (
+                      <p className="text-xs text-slate-300 truncate mt-0.5">
+                        {latestBusMessage.content}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSection('hub')}
+                  className="h-8 px-3 text-xs font-semibold text-slate-900 bg-white rounded-lg hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Open Live Hub →
+                </button>
+              </section>
+            )}
 
             {/* 2. One-Click Connect Bar right on the Dashboard */}
             {quickPresets.length > 0 && (
@@ -1081,13 +1235,20 @@ export default function App() {
                               </div>
                             </div>
 
-                            {connType !== 'none' ? (
+                            {typingAgentIds.has(agent.id) ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 shrink-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                Typing...
+                              </span>
+                            ) : connType !== 'none' ? (
                               <span className="text-[11px] font-mono text-slate-400 truncate max-w-[110px]">
-                                {connType === 'webhook'
-                                  ? 'Webhook'
-                                  : connType === 'mcp'
-                                    ? 'MCP'
-                                    : getHostDisplay(agent.endpointUrl)}
+                                {connType === 'api'
+                                  ? (agent.provider || 'API').toUpperCase()
+                                  : connType === 'webhook'
+                                    ? 'Webhook'
+                                    : connType === 'mcp'
+                                      ? 'MCP'
+                                      : getHostDisplay(agent.endpointUrl)}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 shrink-0">
@@ -1191,7 +1352,10 @@ export default function App() {
         {section === 'connections' && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading connections...</div>}>
             <QuickConnectView
+              uid={user.uid}
               agents={agents}
+              providers={providers}
+              onNotify={showToast}
               onQuickConnectPreset={handleQuickConnectPreset}
               onCreateCustomAgent={(values) => handleSaveAgent(values)}
               onUpdateAgentConnection={handleUpdateAgentConnection}
@@ -1226,6 +1390,7 @@ export default function App() {
       </main>
 
       <AgentModal
+        uid={user.uid}
         isOpen={modalOpen}
         editingAgent={editingAgent}
         activeTaskCount={editingAgent ? activeTaskCountByAgent[editingAgent.id] || 0 : 0}

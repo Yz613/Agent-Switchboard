@@ -3,12 +3,18 @@ import { Check, Plus, Send, Trash2, X } from 'lucide-react';
 import { InlineFeedback } from './InlineFeedback';
 import {
   ONE_CLICK_CONNECTORS,
-  dispatchToAgentWebhook,
   resolveConnectionType,
+  testAgentConnection,
 } from '../lib/agentConnectors';
+import {
+  DEFAULT_PROVIDER_ENDPOINTS,
+  DEFAULT_PROVIDER_MODELS,
+  readProviderKeys,
+} from '../lib/agentKeys';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
 import {
   AgentAccentColor,
+  AgentApiProvider,
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
@@ -17,6 +23,7 @@ import {
 import { SegmentedControl } from './ui/SegmentedControl';
 
 interface AgentModalProps {
+  uid?: string;
   isOpen: boolean;
   editingAgent: AgentRecord | null;
   activeTaskCount: number;
@@ -35,11 +42,15 @@ const DEFAULT_VALUES: AgentFormValues = {
   accentColor: 'blue',
   endpointUrl: '',
   connectionType: 'none',
+  provider: undefined,
+  model: '',
+  systemPrompt: '',
 };
 
 const COLOR_OPTIONS: AgentAccentColor[] = ['blue', 'emerald', 'amber', 'violet', 'rose', 'slate'];
 
 export function AgentModal({
+  uid = '',
   isOpen,
   editingAgent,
   activeTaskCount,
@@ -53,7 +64,7 @@ export function AgentModal({
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
   const [testNotice, setTestNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,6 +81,9 @@ export function AgentModal({
         accentColor: editingAgent.accentColor,
         endpointUrl: editingAgent.endpointUrl || '',
         connectionType: resolveConnectionType(editingAgent),
+        provider: editingAgent.provider,
+        model: editingAgent.model || '',
+        systemPrompt: editingAgent.systemPrompt || '',
       });
     } else {
       setForm(DEFAULT_VALUES);
@@ -103,26 +117,35 @@ export function AgentModal({
     }));
   };
 
-  const handleTestWebhook = async () => {
-    const trimmed = form.endpointUrl.trim();
-    if (!trimmed) {
-      setError('Enter an HTTPS webhook URL to test.');
-      return;
-    }
-    setTestingWebhook(true);
+  const handleTestConnection = async () => {
+    setTestingConn(true);
     setError(null);
     setTestNotice(null);
     try {
-      const res = await dispatchToAgentWebhook({
-        endpointUrl: trimmed,
-        agentName: form.name.trim() || 'Assistant Agent',
-        isTest: true,
+      const provider = form.provider || 'openai';
+      const res = await testAgentConnection({
+        agent: {
+          id: editingAgent?.id || 'modal_test',
+          name: form.name.trim() || 'Assistant Agent',
+          endpointUrl:
+            form.connectionType === 'api'
+              ? form.endpointUrl.trim() || DEFAULT_PROVIDER_ENDPOINTS[provider]
+              : form.endpointUrl.trim(),
+          connectionType: form.connectionType === 'none' ? 'api' : form.connectionType,
+          provider: form.connectionType === 'api' ? provider : undefined,
+          model: form.connectionType === 'api' ? form.model?.trim() || DEFAULT_PROVIDER_MODELS[provider] : undefined,
+        },
+        providerKeys: uid ? readProviderKeys(uid) : undefined,
       });
-      setTestNotice(res.message);
+      if (res.ok) {
+        setTestNotice(`${res.message}${res.latencyMs ? ` (${res.latencyMs}ms)` : ''}`);
+      } else {
+        setError(res.message);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Webhook test failed.');
+      setError(err instanceof Error ? err.message : 'Connection test failed.');
     } finally {
-      setTestingWebhook(false);
+      setTestingConn(false);
     }
   };
 
@@ -152,7 +175,36 @@ export function AgentModal({
     }
 
     const cleanUrl = form.endpointUrl.trim();
-    let resolvedType: AgentConnectionType = 'none';
+    let resolvedType: AgentConnectionType = form.connectionType;
+
+    if (resolvedType === 'api') {
+      const provider = form.provider || 'openai';
+      const fallbackUrl = cleanUrl || DEFAULT_PROVIDER_ENDPOINTS[provider];
+      setSaving(true);
+      setError(null);
+      try {
+        await onSave(
+          {
+            ...form,
+            capabilities: mergedCaps,
+            endpointUrl: fallbackUrl,
+            connectionType: 'api',
+            provider,
+            model: form.model?.trim() || DEFAULT_PROVIDER_MODELS[provider],
+            systemPrompt: form.systemPrompt?.trim() || undefined,
+          },
+          editingAgent?.id,
+        );
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save agent.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    resolvedType = 'none';
     if (cleanUrl) {
       try {
         const parsed = new URL(cleanUrl.replaceAll('{{prompt}}', 'test'));
@@ -164,11 +216,12 @@ export function AgentModal({
           setError('Agent URL must start with https:// or http://.');
           return;
         }
-        resolvedType = form.connectionType === 'webhook'
-          ? 'webhook'
-          : form.connectionType === 'mcp'
-            ? 'mcp'
-            : 'web_launch';
+        resolvedType =
+          form.connectionType === 'webhook'
+            ? 'webhook'
+            : form.connectionType === 'mcp'
+              ? 'mcp'
+              : 'web_launch';
       } catch {
         setError('Enter a valid URL (e.g., https://grok.com/?q={{prompt}}) or leave it blank.');
         return;
@@ -184,6 +237,7 @@ export function AgentModal({
           capabilities: mergedCaps,
           endpointUrl: cleanUrl,
           connectionType: resolvedType,
+          systemPrompt: form.systemPrompt?.trim() || undefined,
         },
         editingAgent?.id,
       );
@@ -209,6 +263,8 @@ export function AgentModal({
     }
   };
 
+  const activeConnTab = form.connectionType === 'none' ? 'api' : form.connectionType;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 overflow-y-auto"
@@ -223,7 +279,7 @@ export function AgentModal({
               {editingAgent ? `Edit ${editingAgent.name}` : 'Connect Assistant Agent'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Pick a preset or configure a custom agent URL, webhook, and capabilities.
+              Connect via live AI API, MCP server, webhook, or web launch link.
             </p>
           </div>
           <button
@@ -282,7 +338,7 @@ export function AgentModal({
                 maxLength={60}
                 value={form.name}
                 onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder="e.g., Grokbot, Muse, Instinct"
+                placeholder="e.g., Grokbot, Claude, Ops Bot"
                 className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
@@ -310,24 +366,71 @@ export function AgentModal({
           </div>
 
           <div className="space-y-2.5 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="agent-url" className="text-xs font-semibold text-slate-700">
-                Direct connection
+                Connection mode
               </label>
               <SegmentedControl
                 ariaLabel="Direct connection type"
                 variant="compact"
-                value={form.connectionType === 'none' ? 'web_launch' : form.connectionType}
-                onChange={(type) => setForm((prev) => ({ ...prev, connectionType: type }))}
+                value={activeConnTab}
+                onChange={(type) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    connectionType: type,
+                    provider: type === 'api' ? prev.provider || 'openai' : prev.provider,
+                    model:
+                      type === 'api'
+                        ? prev.model || DEFAULT_PROVIDER_MODELS[prev.provider || 'openai']
+                        : prev.model,
+                  }))
+                }
                 options={
                   [
-                    { id: 'web_launch', label: 'Launch link' },
+                    { id: 'api', label: 'AI API' },
                     { id: 'mcp', label: 'MCP' },
                     { id: 'webhook', label: 'Webhook' },
+                    { id: 'web_launch', label: 'Launch' },
                   ] as const
                 }
               />
             </div>
+
+            {activeConnTab === 'api' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <select
+                  aria-label="AI Provider"
+                  value={form.provider || 'openai'}
+                  onChange={(e) => {
+                    const next = e.target.value as AgentApiProvider;
+                    setForm((prev) => ({
+                      ...prev,
+                      connectionType: 'api',
+                      provider: next,
+                      model: DEFAULT_PROVIDER_MODELS[next],
+                    }));
+                  }}
+                  className="px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                >
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic (Claude)</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="xai">xAI (Grok)</option>
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="openai_compatible">OpenAI-Compatible</option>
+                </select>
+                <input
+                  type="text"
+                  aria-label="Model ID"
+                  value={form.model || ''}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, connectionType: 'api', model: e.target.value }))
+                  }
+                  placeholder={DEFAULT_PROVIDER_MODELS[form.provider || 'openai']}
+                  className="px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                />
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <input
@@ -340,40 +443,58 @@ export function AgentModal({
                     ...prev,
                     endpointUrl: e.target.value,
                     connectionType:
-                      e.target.value.trim() === ''
-                        ? 'none'
-                        : prev.connectionType === 'webhook' || prev.connectionType === 'mcp'
-                          ? prev.connectionType
-                          : 'web_launch',
+                      prev.connectionType === 'api'
+                        ? 'api'
+                        : e.target.value.trim() === ''
+                          ? 'none'
+                          : prev.connectionType === 'webhook' || prev.connectionType === 'mcp'
+                            ? prev.connectionType
+                            : 'web_launch',
                   }))
                 }
                 placeholder={
-                  form.connectionType === 'webhook'
-                    ? 'https://hooks.zapier.com/hooks/catch/...'
-                    : form.connectionType === 'mcp'
-                      ? 'https://mcp.example.com/mcp'
-                      : 'https://grok.com/?q={{prompt}}'
+                  activeConnTab === 'api'
+                    ? `Optional custom endpoint (${DEFAULT_PROVIDER_ENDPOINTS[form.provider || 'openai']})`
+                    : activeConnTab === 'webhook'
+                      ? 'https://hooks.zapier.com/hooks/catch/...'
+                      : activeConnTab === 'mcp'
+                        ? 'https://mcp.example.com/mcp'
+                        : 'https://grok.com/?q={{prompt}}'
                 }
                 className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
-              {form.connectionType === 'webhook' && (
+              {activeConnTab !== 'web_launch' && (
                 <button
                   type="button"
-                  disabled={testingWebhook || !form.endpointUrl.trim()}
-                  onClick={() => void handleTestWebhook()}
+                  disabled={testingConn || (activeConnTab !== 'api' && !form.endpointUrl.trim())}
+                  onClick={() => void handleTestConnection()}
                   className="px-3 py-2 inline-flex items-center gap-1 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>{testingWebhook ? 'Testing...' : 'Test'}</span>
+                  <span>{testingConn ? 'Testing...' : 'Test'}</span>
                 </button>
               )}
             </div>
+
+            {activeConnTab === 'api' && (
+              <input
+                type="text"
+                maxLength={800}
+                value={form.systemPrompt || ''}
+                onChange={(e) => setForm((prev) => ({ ...prev, systemPrompt: e.target.value }))}
+                placeholder="Optional custom system prompt / persona for this agent"
+                className="w-full px-3 py-2 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+              />
+            )}
+
             <p className="text-[11px] text-slate-500">
-              {form.connectionType === 'webhook'
-                ? 'A webhook is not auto-run. Switchboard only posts to it when you send the task.'
-                : form.connectionType === 'mcp'
-                  ? 'Switchboard calls this server and shows the result here. Launch links are never treated as running.'
-                  : 'Include {{prompt}} so the task is prefilled. The result does not return to Switchboard.'}
+              {activeConnTab === 'api'
+                ? 'Streams live responses directly inside Switchboard using your session or .env API key, and can @mention peer agents.'
+                : activeConnTab === 'webhook'
+                  ? 'Posts tasks/messages to your HTTPS webhook and displays any returned reply in Switchboard.'
+                  : activeConnTab === 'mcp'
+                    ? 'Switchboard discovers and calls tools on this MCP server and returns results live.'
+                    : 'Include {{prompt}} so the task is prefilled when opened in a new tab.'}
             </p>
           </div>
 
