@@ -55,6 +55,7 @@ import {
   deleteTask,
   ensureUserProfile,
   reassignTask,
+  pullWorkspace,
   seedStarterRoster,
   subscribeToAgents,
   subscribeToRoutingLogs,
@@ -342,6 +343,9 @@ export default function App() {
       },
       onChannelCleared: (channelId) => {
         setBusMessages((prev) => prev.filter((m) => m.channelId !== channelId));
+      },
+      onWorkspaceUpdated: () => {
+        void pullWorkspace(uid);
       },
     });
   }, [uid]);

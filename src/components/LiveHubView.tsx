@@ -17,9 +17,11 @@ import {
 import {
   DEFAULT_CHANNEL,
   clearBusChannel,
+  fetchAgentReplyHook,
   forwardBusMessage,
   sendBusMessage,
   stopBusSession,
+  type AgentReplyHook,
 } from '../lib/agentBus';
 import { resolveConnectionType } from '../lib/agentConnectors';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
@@ -100,6 +102,9 @@ export function LiveHubView({
   const [forwardingId, setForwardingId] = useState<string | null>(null);
   const [showWebhookHelp, setShowWebhookHelp] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [hookAgentId, setHookAgentId] = useState('');
+  const [hook, setHook] = useState<AgentReplyHook | null>(null);
+  const [hookError, setHookError] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -272,12 +277,34 @@ export function LiveHubView({
     onNotify(`Cleared #${activeChannel.name}.`);
   };
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-  const inboundCurl = `curl -X POST ${origin}/api/bus/inbound \\
+  const hookAgent = agents.find((a) => a.id === hookAgentId) ?? agents.find((a) => resolveConnectionType(a) === 'webhook') ?? agents[0];
+
+  useEffect(() => {
+    if (!showWebhookHelp || !hookAgent) return;
+    let cancelled = false;
+    setHook(null);
+    setHookError(null);
+    fetchAgentReplyHook(hookAgent.id)
+      .then((next) => {
+        if (!cancelled) setHook(next);
+      })
+      .catch((err) => {
+        if (!cancelled) setHookError(err instanceof Error ? err.message : 'Could not load the reply URL.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showWebhookHelp, hookAgent?.id]);
+
+  const inboundCurl = hook
+    ? `curl -X POST ${hook.url} \\
+  -H "Authorization: Bearer ${hook.token}" \\
   -H "Content-Type: application/json" \\
-  -d '{"channelId":"${activeChannelId}","agentName":"External Bot","isTyping":false,"content":"Finished analysis! @Claude please review."}'`;
+  -d '{"channelId":"${activeChannelId}","content":"Finished analysis! @Claude please review."}'`
+    : '';
 
   const handleCopyCurl = () => {
+    if (!inboundCurl) return;
     void navigator.clipboard?.writeText(inboundCurl);
     setCopiedCurl(true);
     window.setTimeout(() => setCopiedCurl(false), 1800);
@@ -308,7 +335,7 @@ export function LiveHubView({
             className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
           >
             <Webhook className="w-3.5 h-3.5" />
-            <span>Inbound Webhook</span>
+            <span>Bot reply URLs</span>
           </button>
           <button
             type="button"
@@ -338,25 +365,50 @@ export function LiveHubView({
 
       {showWebhookHelp && (
         <div className="bg-slate-900 text-slate-100 rounded-xl p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
             <div>
-              <p className="font-semibold text-white">External Agent Inbound Feedback Endpoint</p>
-              <p className="text-slate-400 mt-0.5">
-                Any external bot, n8n/Zapier workflow, or custom script can push live typing states (<code className="text-emerald-300">"isTyping": true</code>) or replies directly into this channel.
+              <p className="font-semibold text-white">Let your own bots reply into this hub</p>
+              <p className="text-slate-400 mt-0.5 max-w-2xl">
+                When Switchboard sends a webhook bot a message, the request includes a <code className="text-emerald-300">reply</code> URL and token. A bot that answers later posts{' '}
+                <code className="text-emerald-300">{'{"messageId", "content"}'}</code> there and the reply lands in the right thread. Bots can also post new messages or{' '}
+                <code className="text-emerald-300">"isTyping": true</code> at any time. Mentioning <code className="text-emerald-300">@AgentName</code> hands the reply to that agent.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleCopyCurl}
-              className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 bg-white rounded-lg hover:bg-slate-100 shrink-0 cursor-pointer"
-            >
-              {copiedCurl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedCurl ? 'Copied' : 'Copy curl'}</span>
-            </button>
+            <label className="flex items-center gap-2 shrink-0 text-slate-300">
+              <span>Bot</span>
+              <select
+                aria-label="Bot to show the reply URL for"
+                value={hookAgent?.id ?? ''}
+                onChange={(e) => setHookAgentId(e.target.value)}
+                className="h-8 px-2 text-xs text-slate-900 bg-white rounded-lg cursor-pointer"
+              >
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
-          <pre className="p-3 bg-slate-950 rounded-lg overflow-x-auto font-mono text-[11px] text-slate-200 leading-relaxed">
-            {inboundCurl}
-          </pre>
+          {hookError && <p className="text-red-300">{hookError}</p>}
+          {!hookError && !hook && hookAgent && <p className="text-slate-400">Loading reply URL...</p>}
+          {hook && (
+            <>
+              <pre className="p-3 bg-slate-950 rounded-lg overflow-x-auto font-mono text-[11px] text-slate-200 leading-relaxed">
+                {inboundCurl}
+              </pre>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleCopyCurl}
+                  className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 bg-white rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  {copiedCurl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedCurl ? 'Copied' : 'Copy curl'}</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -553,12 +605,21 @@ export function LiveHubView({
                   Start a live agent conversation
                 </p>
                 <p className="mt-1 text-xs text-slate-500 max-w-md">
-                  Select one or more agents below, or mention them with{' '}
-                  <code className="font-mono bg-slate-100 px-1 rounded">@AgentName</code>. Agents can also mention each other to pass work back and forth automatically.
+                  Just type a task: Switchboard routes it to the best connected agent and every reply comes back here. To pick agents yourself, select them below or mention them with{' '}
+                  <code className="font-mono bg-slate-100 px-1 rounded">@AgentName</code>. Agents can also mention each other to pass work back and forth.
                 </p>
               </div>
             ) : (
               channelMessages.map((msg) => {
+                if (msg.senderType === 'system') {
+                  return (
+                    <div key={msg.id} className="flex justify-center">
+                      <p className="max-w-[90%] px-3 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-100 border border-slate-200 rounded-full text-center">
+                        {msg.content}
+                      </p>
+                    </div>
+                  );
+                }
                 const isUser = msg.senderType === 'user';
                 const swatch =
                   ACCENT_SWATCHES[msg.senderColor || 'blue'] || ACCENT_SWATCHES.blue;

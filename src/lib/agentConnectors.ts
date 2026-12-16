@@ -8,6 +8,7 @@ import {
   TaskPriority,
   TaskRunRecord,
 } from '../types';
+import { openHubStream } from './hubStream';
 import { ROUTING_GUIDANCE } from './routingGuidance';
 
 export interface ConnectorPreset {
@@ -118,7 +119,7 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
     category: 'assistant',
     agent: {
       name: 'Grokbot',
-      tagline: 'Fast answers and a second opinion. Opens grok.com; nothing returns here.',
+      tagline: 'Fast answers and a second opinion. Replies here with an xAI API key; otherwise opens grok.com.',
       description: ROUTING_GUIDANCE.grokbot,
       capabilities: ['Fast Answers', 'Brainstorming', 'Second Opinion'],
       availability: 'available',
@@ -860,14 +861,9 @@ export function subscribeToRunStream(handlers: {
   onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
   onRunUpdate: (run: TaskRunRecord) => void;
 }): () => void {
-  const source = new EventSource('/api/runs/stream');
-
-  source.addEventListener('snapshot', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        runs?: TaskRunRecord[];
-        providers?: ProviderStatusMap;
-      };
+  return openHubStream('runs', {
+    snapshot: (data) => {
+      const payload = (data ?? {}) as { runs?: TaskRunRecord[]; providers?: ProviderStatusMap };
       handlers.onSnapshot(
         Array.isArray(payload.runs) ? payload.runs : [],
         payload.providers ?? {
@@ -878,25 +874,12 @@ export function subscribeToRunStream(handlers: {
           ollama: false,
         },
       );
-    } catch {
-      // Ignore malformed SSE frame
-    }
+    },
+    run_update: (data) => {
+      const payload = data as { run?: TaskRunRecord };
+      if (payload?.run) handlers.onRunUpdate(payload.run);
+    },
   });
-
-  source.addEventListener('run_update', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
-      if (payload.run) {
-        handlers.onRunUpdate(payload.run);
-      }
-    } catch {
-      // Ignore malformed SSE frame
-    }
-  });
-
-  return () => {
-    source.close();
-  };
 }
 
 export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {

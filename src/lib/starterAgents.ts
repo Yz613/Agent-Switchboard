@@ -9,7 +9,7 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
   {
     slugId: 'grokbot',
     name: 'Grokbot',
-    tagline: 'Fast answers and a second opinion. Opens grok.com; nothing returns here.',
+    tagline: 'Fast answers and a second opinion. Replies here with an xAI API key; otherwise opens grok.com.',
     description: ROUTING_GUIDANCE.grokbot,
     capabilities: [
       'Fast Answers',
@@ -21,6 +21,8 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
     accentColor: 'blue',
     endpointUrl: 'https://grok.com/?q={{prompt}}',
     connectionType: 'web_launch',
+    provider: 'xai',
+    model: 'grok-3-mini',
   },
   {
     slugId: 'muse',

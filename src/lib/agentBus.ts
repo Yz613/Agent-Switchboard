@@ -1,6 +1,7 @@
 import type { AgentRecord, AgentTypingState, BusChannel, BusMessage } from '../types';
 import { readMcpToken, mcpTokenKey } from './mcpTokens';
 import { readProviderKeys, resolveApiKeyForAgent } from './agentKeys';
+import { openHubStream } from './hubStream';
 
 export const DEFAULT_CHANNEL: BusChannel = {
   id: 'general',
@@ -194,66 +195,52 @@ export function subscribeToBusStream(handlers: {
   }) => void;
   onTyping: (state: AgentTypingState) => void;
   onChannelCleared: (channelId: string) => void;
+  onWorkspaceUpdated?: (updatedAt: number) => void;
 }): () => void {
-  const source = new EventSource('/api/bus/stream');
-
-  source.addEventListener('snapshot', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        messages?: BusMessage[];
-        typing?: AgentTypingState[];
-      };
+  return openHubStream('bus', {
+    snapshot: (data) => {
+      const payload = (data ?? {}) as { messages?: BusMessage[]; typing?: AgentTypingState[] };
       handlers.onSnapshot(
         Array.isArray(payload.messages) ? payload.messages : [],
         Array.isArray(payload.typing) ? payload.typing : [],
       );
-    } catch {
-      // Ignore malformed SSE payload
-    }
+    },
+    message_upsert: (data) => {
+      const payload = data as { message?: BusMessage };
+      if (payload?.message) handlers.onMessageUpsert(payload.message);
+    },
+    message_delta: (data) => {
+      const payload = data as { channelId: string; messageId: string; delta: string; content: string };
+      if (payload?.messageId) handlers.onMessageDelta(payload);
+    },
+    agent_typing: (data) => {
+      const payload = data as AgentTypingState;
+      if (payload?.agentId) handlers.onTyping(payload);
+    },
+    channel_cleared: (data) => {
+      const payload = data as { channelId?: string };
+      if (payload?.channelId) handlers.onChannelCleared(payload.channelId);
+    },
+    workspace_updated: (data) => {
+      const payload = data as { updatedAt?: number };
+      if (typeof payload?.updatedAt === 'number') handlers.onWorkspaceUpdated?.(payload.updatedAt);
+    },
   });
+}
 
-  source.addEventListener('message_upsert', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as { message?: BusMessage };
-      if (payload.message) handlers.onMessageUpsert(payload.message);
-    } catch {
-      // Ignore
-    }
+export interface AgentReplyHook {
+  url: string;
+  token: string;
+}
+
+export async function fetchAgentReplyHook(agentId: string, rotate = false): Promise<AgentReplyHook> {
+  const response = await fetch(`/api/hub/agents/${encodeURIComponent(agentId)}/hook${rotate ? '/rotate' : ''}`, {
+    method: rotate ? 'POST' : 'GET',
+    credentials: 'include',
   });
-
-  source.addEventListener('message_delta', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        channelId: string;
-        messageId: string;
-        delta: string;
-        content: string;
-      };
-      if (payload.messageId) handlers.onMessageDelta(payload);
-    } catch {
-      // Ignore
-    }
-  });
-
-  source.addEventListener('agent_typing', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as AgentTypingState;
-      if (payload.agentId) handlers.onTyping(payload);
-    } catch {
-      // Ignore
-    }
-  });
-
-  source.addEventListener('channel_cleared', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as { channelId?: string };
-      if (payload.channelId) handlers.onChannelCleared(payload.channelId);
-    } catch {
-      // Ignore
-    }
-  });
-
-  return () => {
-    source.close();
-  };
+  const data = (await response.json().catch(() => ({}))) as Partial<AgentReplyHook> & { error?: string };
+  if (!response.ok || !data.url || !data.token) {
+    throw new Error(data.error || 'Could not load the reply URL for this agent.');
+  }
+  return { url: data.url, token: data.token };
 }

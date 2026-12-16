@@ -131,12 +131,17 @@ export function resolveExecutionMode(
     return { mode: 'gemini', apiKey: agent.apiKey || mergedKeys.gemini, model: agent.model };
   }
 
-  // Fallback to any configured autonomous AI provider
-  if (mergedKeys.gemini) return { mode: 'gemini', apiKey: mergedKeys.gemini, model: agent.model };
-  if (mergedKeys.openai) return { mode: 'openai', apiKey: mergedKeys.openai, model: agent.model };
-  if (mergedKeys.anthropic) return { mode: 'anthropic', apiKey: mergedKeys.anthropic, model: agent.model };
-  if (mergedKeys.xai) return { mode: 'xai', apiKey: mergedKeys.xai, model: agent.model };
-  if (mergedKeys.ollamaUrl) return { mode: 'ollama', endpointUrl: mergedKeys.ollamaUrl, model: agent.model };
+  // Only persona agents (no product, provider, or endpoint of their own) borrow whichever model
+  // is configured. A launch-link agent such as Muse must not be answered by another vendor's
+  // model under its name.
+  const isPersonaAgent = !agent.provider && (!agent.connectionType || agent.connectionType === 'none');
+  if (isPersonaAgent) {
+    if (mergedKeys.gemini) return { mode: 'gemini', apiKey: mergedKeys.gemini, model: agent.model };
+    if (mergedKeys.openai) return { mode: 'openai', apiKey: mergedKeys.openai, model: agent.model };
+    if (mergedKeys.anthropic) return { mode: 'anthropic', apiKey: mergedKeys.anthropic, model: agent.model };
+    if (mergedKeys.xai) return { mode: 'xai', apiKey: mergedKeys.xai, model: agent.model };
+    if (mergedKeys.ollamaUrl) return { mode: 'ollama', endpointUrl: mergedKeys.ollamaUrl, model: agent.model };
+  }
 
   if (agent.connectionType === 'web_launch' && agent.endpointUrl?.trim()) {
     return { mode: 'web_launch', endpointUrl: agent.endpointUrl.trim() };

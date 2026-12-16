@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -28,6 +28,7 @@ import {
   readProviderKeys,
   saveAgentApiKey,
 } from '../lib/agentKeys';
+import { fetchAgentReplyHook, type AgentReplyHook } from '../lib/agentBus';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
 import { InlineFeedback } from './InlineFeedback';
@@ -130,10 +131,36 @@ export function AgentDetailView({
   const tokenKey = mcpTokenKey(agent.name, agent.endpointUrl, uid);
   const hasSavedToken = tokenEpoch >= 0 && hasMcpToken(tokenKey);
   const hasSavedApiKey = apiKeyEpoch >= 0 && hasAgentApiKey(uid, agent.id);
-  const inboundUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/agents/${encodeURIComponent(agent.id)}/inbound`
-      : `/api/agents/${encodeURIComponent(agent.id)}/inbound`;
+  const [replyHook, setReplyHook] = useState<AgentReplyHook | null>(null);
+  const [replyHookError, setReplyHookError] = useState<string | null>(null);
+  const [showReplyToken, setShowReplyToken] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setReplyHook(null);
+    setReplyHookError(null);
+    setShowReplyToken(false);
+    fetchAgentReplyHook(agent.id)
+      .then((hook) => {
+        if (!cancelled) setReplyHook(hook);
+      })
+      .catch((err) => {
+        if (!cancelled) setReplyHookError(err instanceof Error ? err.message : 'Could not load the reply URL.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.id]);
+
+  const rotateReplyToken = async () => {
+    try {
+      setReplyHook(await fetchAgentReplyHook(agent.id, true));
+      setShowReplyToken(true);
+      onNotify(`New reply token for ${agent.name}. Update it in your bot; the old one no longer works.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not rotate the reply token.');
+    }
+  };
   const baseLaunchUrl = connectionType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
   const swatch = ACCENT_SWATCHES[agent.accentColor] || ACCENT_SWATCHES.blue;
   const statusMeta = AVAILABILITY_META[agent.availability];
@@ -498,23 +525,59 @@ export function AgentDetailView({
             </form>
           )}
 
-          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-            <div className="min-w-0">
-              <span className="font-semibold text-slate-700">Inbound feedback URL: </span>
-              <code className="font-mono text-[11px] text-slate-600 break-all">{inboundUrl}</code>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(inboundUrl);
-                setCopiedInbound(true);
-                window.setTimeout(() => setCopiedInbound(false), 1800);
-              }}
-              className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md shrink-0 cursor-pointer"
-            >
-              {copiedInbound ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-              <span>{copiedInbound ? 'Copied' : 'Copy URL'}</span>
-            </button>
+          <div className="mt-4 pt-3 border-t border-slate-100 space-y-2 text-xs">
+            <p className="text-slate-600">
+              <span className="font-semibold text-slate-700">Reply URL for this bot. </span>
+              Switchboard includes it with every webhook it sends. Your bot can also post here at any time with the token as a Bearer header; the reply shows up in the Live Hub.
+            </p>
+            {replyHookError && <p className="text-red-700">{replyHookError}</p>}
+            {replyHook && (
+              <div className="grid gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <code className="font-mono text-[11px] text-slate-600 break-all">{replyHook.url}</code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(replyHook.url);
+                      setCopiedInbound(true);
+                      window.setTimeout(() => setCopiedInbound(false), 1800);
+                    }}
+                    className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md shrink-0 cursor-pointer"
+                  >
+                    {copiedInbound ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedInbound ? 'Copied' : 'Copy URL'}</span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <code className="font-mono text-[11px] text-slate-600 break-all">
+                    Token: {showReplyToken ? replyHook.token : '••••••••••••'}
+                  </code>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowReplyToken((v) => !v)}
+                      className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      {showReplyToken ? 'Hide' : 'Show'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(replyHook.token)}
+                      className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      Copy token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void rotateReplyToken()}
+                      className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      Rotate
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {connectionType === 'mcp' && (

@@ -23,9 +23,13 @@ interface StoredWorkspace {
   agents: AgentRecord[];
   tasks: TaskRecord[];
   logs: RoutingLogRecord[];
+  updatedAt?: number;
 }
 
 const listenersByUid = new Map<string, Set<() => void>>();
+const pushTimers = new Map<string, number>();
+const PUSH_DEBOUNCE_MS = 800;
+let serverSyncAvailable = true;
 
 function storageKey(uid: string) {
   return `switchboard_workspace_v1_${uid}`;
@@ -47,6 +51,7 @@ function readWorkspace(uid: string): StoredWorkspace {
         agents: Array.isArray(parsed.agents) ? parsed.agents : [],
         tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
         logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
       };
     }
   } catch {
@@ -66,7 +71,7 @@ function readWorkspace(uid: string): StoredWorkspace {
   };
 }
 
-function writeWorkspace(uid: string, ws: StoredWorkspace) {
+function storeLocally(uid: string, ws: StoredWorkspace) {
   try {
     window.localStorage.setItem(storageKey(uid), JSON.stringify(ws));
   } catch {
@@ -75,6 +80,75 @@ function writeWorkspace(uid: string, ws: StoredWorkspace) {
   const listeners = listenersByUid.get(uid);
   if (listeners) {
     for (const fn of listeners) fn();
+  }
+}
+
+function writeWorkspace(uid: string, ws: StoredWorkspace) {
+  ws.updatedAt = Date.now();
+  storeLocally(uid, ws);
+  schedulePush(uid);
+}
+
+function schedulePush(uid: string) {
+  if (!serverSyncAvailable) return;
+  window.clearTimeout(pushTimers.get(uid));
+  pushTimers.set(
+    uid,
+    window.setTimeout(() => {
+      pushTimers.delete(uid);
+      void pushWorkspace(uid);
+    }, PUSH_DEBOUNCE_MS),
+  );
+}
+
+async function pushWorkspace(uid: string): Promise<void> {
+  const ws = readWorkspace(uid);
+  const { updatedAt, ...workspace } = ws;
+  try {
+    const res = await fetch('/api/workspace', {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, updatedAt: updatedAt ?? Date.now() }),
+    });
+    if (res.status === 409) await pullWorkspace(uid);
+    else if (res.status === 404 || res.status === 405) serverSyncAvailable = false;
+  } catch {
+    // Offline: the next local change pushes the latest copy again.
+  }
+}
+
+/**
+ * Brings this browser's copy in line with the server copy, newest edit wins, so agents and
+ * history follow the user across browsers and devices.
+ */
+export async function pullWorkspace(uid: string): Promise<void> {
+  if (!serverSyncAvailable) return;
+  let server: { workspace?: Partial<StoredWorkspace> | null; updatedAt?: number };
+  try {
+    const res = await fetch('/api/workspace', { credentials: 'include' });
+    const isJson = (res.headers.get('content-type') || '').includes('application/json');
+    if (!res.ok || !isJson) {
+      if (res.status === 404 || res.status === 405 || !isJson) serverSyncAvailable = false;
+      return;
+    }
+    server = (await res.json()) as typeof server;
+  } catch {
+    return;
+  }
+  const local = readWorkspace(uid);
+  const serverUpdatedAt = Number(server.updatedAt) || 0;
+  const localUpdatedAt = local.updatedAt ?? 0;
+  if (server.workspace && serverUpdatedAt > localUpdatedAt) {
+    storeLocally(uid, {
+      profile: server.workspace.profile ?? local.profile,
+      agents: Array.isArray(server.workspace.agents) ? server.workspace.agents : [],
+      tasks: Array.isArray(server.workspace.tasks) ? server.workspace.tasks : [],
+      logs: Array.isArray(server.workspace.logs) ? server.workspace.logs : [],
+      updatedAt: serverUpdatedAt,
+    });
+  } else if (localUpdatedAt > serverUpdatedAt) {
+    await pushWorkspace(uid);
   }
 }
 
@@ -96,6 +170,7 @@ function newId(prefix: string) {
 }
 
 export async function ensureUserProfile(user: CloudflareUser): Promise<UserProfile> {
+  await pullWorkspace(user.uid);
   const ws = readWorkspace(user.uid);
   ws.profile = {
     ...ws.profile,
