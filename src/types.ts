@@ -1,11 +1,16 @@
-import { Timestamp } from 'firebase/firestore';
-
 export type AvailabilityStatus = 'available' | 'busy' | 'offline';
 export type AgentAccentColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate';
 export type AgentConnectionType = 'none' | 'web_launch' | 'webhook' | 'mcp';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskStatus = 'queued' | 'in_progress' | 'completed';
 export type WorkspaceView = 'overview' | 'agents' | 'tasks' | 'history';
+
+export type TimestampLike =
+  | string
+  | number
+  | { toDate(): Date; toMillis?: () => number }
+  | null
+  | undefined;
 
 export interface MCPToolInfo {
   name: string;
@@ -27,8 +32,8 @@ export interface UserProfile {
   email: string;
   photoURL: string;
   starterSeeded: boolean;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface AgentRecord {
@@ -43,8 +48,8 @@ export interface AgentRecord {
   accentColor: AgentAccentColor;
   endpointUrl: string;
   connectionType?: AgentConnectionType;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface AgentFormValues {
@@ -70,8 +75,8 @@ export interface TaskRecord {
   assignedAgentName: string;
   matchScore: number;
   routingRationale: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface RoutingLogRecord {
@@ -86,7 +91,7 @@ export interface RoutingLogRecord {
   matchScore: number;
   rationale: string;
   wasOverridden: boolean;
-  createdAt?: Timestamp | null;
+  createdAt?: TimestampLike;
 }
 
 export interface RoutingAlternative {
@@ -104,6 +109,8 @@ export interface RoutingRecommendation {
   capabilityScore: number;
   availabilityScore: number;
   rationale: string;
+  engine?: 'gemini-decision-2' | 'hybrid-local';
+  confidence?: number;
   alternatives: RoutingAlternative[];
 }
 
@@ -119,6 +126,7 @@ export interface ProviderStatusMap {
 
 export interface TaskRunRecord {
   taskId: string;
+  ownerId?: string;
   agentId: string;
   agentName: string;
   taskTitle: string;
@@ -127,7 +135,7 @@ export interface TaskRunRecord {
   connectionType: AgentConnectionType;
   endpointUrl: string;
   status: RunExecutionStatus;
-  mode: 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'web_launch' | 'local';
+  mode: 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'mcp' | 'web_launch' | 'local';
   startedAt: string;
   completedAt?: string;
   durationMs?: number;

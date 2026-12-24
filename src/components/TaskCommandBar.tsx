@@ -1,11 +1,20 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, X } from 'lucide-react';
+import { ArrowRight, Sparkles, X } from 'lucide-react';
+import { buildLaunchUrl } from '../lib/agentConnectors';
+import type { OverrideHint } from '../lib/routingEngine';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
-import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
+import {
+  buildPlan,
+  rosterForRouting,
+  type PlannedSubtask,
+  type RoutePlan,
+} from '../lib/switchboardRouter';
 import type { AgentRecord, TaskPriority } from '../types';
 
 interface TaskCommandBarProps {
   agents: AgentRecord[];
+  activeTaskCountByAgent?: Record<string, number>;
+  overrideHints?: OverrideHint[];
   draftPrompt: string;
   draftPriority: TaskPriority;
   onDraftPromptChange: (value: string) => void;
@@ -15,6 +24,8 @@ interface TaskCommandBarProps {
 
 export function TaskCommandBar({
   agents,
+  activeTaskCountByAgent = {},
+  overrideHints = [],
   draftPrompt,
   draftPriority,
   onDraftPromptChange,
@@ -22,18 +33,27 @@ export function TaskCommandBar({
   onStart,
 }: TaskCommandBarProps) {
   const [plan, setPlan] = useState<RoutePlan | null>(null);
+  const [planningAi, setPlanningAi] = useState(false);
+  const [planEngine, setPlanEngine] = useState<'deterministic' | 'gemini-helium'>('deterministic');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
   const roster = useMemo(
-    () => rosterForRouting(agents.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      description: agent.description,
-      capabilities: agent.capabilities,
-      connectionType: agent.connectionType,
-      endpointUrl: agent.endpointUrl,
-      availability: agent.availability,
-    }))),
-    [agents],
+    () =>
+      rosterForRouting(
+        agents.map((agent) => ({
+          id: agent.id,
+          name: agent.name,
+          tagline: agent.tagline,
+          description: agent.description,
+          capabilities: agent.capabilities,
+          connectionType: agent.connectionType,
+          endpointUrl: agent.endpointUrl,
+          availability: agent.availability,
+          activeTaskCount: activeTaskCountByAgent[agent.id] || 0,
+          maxConcurrentTasks: agent.maxConcurrentTasks,
+        })),
+      ),
+    [agents, activeTaskCountByAgent],
   );
 
   const routePrompt = (prompt: string, priority: TaskPriority) => {
@@ -43,7 +63,8 @@ export function TaskCommandBar({
       setPlan(null);
       return;
     }
-    const next = buildPlan(trimmed, roster, priority);
+    const next = buildPlan(trimmed, roster, priority, overrideHints);
+    setPlanEngine('deterministic');
     setErrorMessage(null);
     if (next.needsConfirm) {
       setPlan(next);
@@ -52,6 +73,87 @@ export function TaskCommandBar({
     setPlan(null);
     onDraftPromptChange('');
     onStart(next);
+  };
+
+  const swapSubtaskAgent = (index: number, nextAgentId: string) => {
+    if (!plan) return;
+    const chosen = roster.find((a) => a.id === nextAgentId);
+    if (!chosen) return;
+    const nextSubtasks: PlannedSubtask[] = plan.subtasks.map((sub, i) => {
+      if (i !== index) return sub;
+      const mode =
+        chosen.connectionType === 'mcp'
+          ? 'mcp'
+          : chosen.connectionType === 'webhook'
+            ? 'webhook'
+            : chosen.connectionType === 'web_launch' && chosen.endpointUrl
+              ? 'launch'
+              : 'unassigned';
+      return {
+        ...sub,
+        assignment: {
+          agentId: chosen.id,
+          agentName: chosen.name,
+          connectionType: chosen.connectionType,
+          endpointUrl: chosen.endpointUrl,
+          authRequired: chosen.authRequired,
+          score: 100,
+          rationale: `Manually selected ${chosen.name} for this subtask.`,
+          mode,
+          launchUrl:
+            chosen.connectionType === 'web_launch'
+              ? buildLaunchUrl(chosen.endpointUrl, sub.instruction)
+              : null,
+        },
+      };
+    });
+    setPlan({ ...plan, subtasks: nextSubtasks });
+  };
+
+  const requestAiSplit = async () => {
+    const trimmed = draftPrompt.trim();
+    if (!trimmed) return;
+    setPlanningAi(true);
+    setErrorMessage(null);
+    try {
+      const res = await fetch('/api/plan-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          prompt: trimmed,
+          priority: draftPriority,
+          agents: agents.map((a) => ({
+            id: a.id,
+            name: a.name,
+            tagline: a.tagline,
+            description: a.description,
+            capabilities: a.capabilities,
+            availability: a.availability,
+            activeTaskCount: activeTaskCountByAgent[a.id] || 0,
+            maxConcurrentTasks: a.maxConcurrentTasks,
+            connectionType: a.connectionType,
+          })),
+          overrideHints,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        plan?: RoutePlan;
+        engine?: 'gemini-helium' | 'deterministic';
+        error?: string;
+      };
+      if (!res.ok || !data.plan) {
+        throw new Error(data.error || 'AI planning unavailable.');
+      }
+      setPlanEngine(data.engine || 'deterministic');
+      setPlan(data.plan);
+    } catch {
+      const fallback = buildPlan(trimmed, roster, draftPriority, overrideHints);
+      setPlanEngine('deterministic');
+      setPlan(fallback);
+    } finally {
+      setPlanningAi(false);
+    }
   };
 
   return (
@@ -77,17 +179,25 @@ export function TaskCommandBar({
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 p-2 sm:pl-4">
             <input
               type="text"
+              name="prompt"
+              enterKeyHint="send"
               value={draftPrompt}
-              onChange={(event) => onDraftPromptChange(event.target.value)}
+              onChange={(event) => {
+                onDraftPromptChange(event.target.value);
+                if (errorMessage) setErrorMessage(null);
+              }}
               maxLength={1000}
               placeholder="Find me a new job, monitor news about X, and order Y on Amazon"
               aria-label="Describe what you want done"
               className="w-full py-2 text-sm sm:text-base text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none"
             />
             <div className="flex items-center justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 shrink-0">
-              <label htmlFor="router-priority" className="sr-only">Task priority</label>
+              <label htmlFor="router-priority" className="sr-only">
+                Task priority
+              </label>
               <select
                 id="router-priority"
+                name="priority"
                 value={draftPriority}
                 onChange={(event) => onDraftPriorityChange(event.target.value as TaskPriority)}
                 className="h-10 px-3 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600 cursor-pointer"
@@ -97,6 +207,16 @@ export function TaskCommandBar({
                 <option value="high">High</option>
                 <option value="urgent">Urgent</option>
               </select>
+              <button
+                type="button"
+                disabled={!draftPrompt.trim() || planningAi}
+                onClick={() => void requestAiSplit()}
+                title="Preview & customize split with AI Planner"
+                className="h-10 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-xl hover:bg-blue-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{planningAi ? 'Planning...' : 'AI Plan'}</span>
+              </button>
               <button
                 type="submit"
                 disabled={!draftPrompt.trim()}
@@ -131,7 +251,9 @@ export function TaskCommandBar({
       )}
 
       {errorMessage && (
-        <p role="alert" className="mt-4 text-sm text-red-700">{errorMessage}</p>
+        <p role="alert" className="mt-4 text-sm text-red-700">
+          {errorMessage}
+        </p>
       )}
 
       {plan && (
@@ -140,8 +262,9 @@ export function TaskCommandBar({
             <div>
               <h2 className="text-base font-bold text-slate-950">Confirm this split</h2>
               <p className="mt-1 text-sm text-slate-600">
-                {plan.subtasks.length} {plan.subtasks.length === 1 ? 'subtask' : 'subtasks'}. One
-                approval covers the batch. Orders and messages still pause again before anything is sent.
+                {plan.subtasks.length} {plan.subtasks.length === 1 ? 'subtask' : 'subtasks'}. Swap
+                any agent below before approving. Orders and messages still pause again before
+                anything is sent.
               </p>
             </div>
             <button
@@ -153,19 +276,51 @@ export function TaskCommandBar({
               <X className="w-4 h-4" />
             </button>
           </div>
-          <ul className="mt-4 space-y-3">
-            {plan.confirmReasons.map((reason) => (
-              <li key={reason} className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                {reason}
-              </li>
-            ))}
-          </ul>
+          {plan.confirmReasons.length > 0 && (
+            <ul className="mt-4 space-y-2">
+              {plan.confirmReasons.map((reason) => (
+                <li
+                  key={reason}
+                  className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2"
+                >
+                  {reason}
+                </li>
+              ))}
+            </ul>
+          )}
           <ol className="mt-4 space-y-3">
             {plan.subtasks.map((subtask, index) => (
               <li key={`${subtask.title}-${index}`} className="border border-slate-200 rounded-xl p-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-bold text-slate-950">{subtask.title}</h3>
-                  <ConnectionBadge mode={subtask.assignment.mode} name={subtask.assignment.agentName} />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-slate-950">{subtask.title}</h3>
+                    <ConnectionBadge
+                      mode={subtask.assignment.mode}
+                      name={subtask.assignment.agentName}
+                    />
+                    {subtask.assignment.score > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                        {subtask.assignment.score}% fit
+                      </span>
+                    )}
+                    {planEngine === 'gemini-helium' && (
+                      <span className="text-[10px] font-semibold text-blue-700 bg-blue-50 rounded px-1.5 py-0.5">
+                        Gemini Helium
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    aria-label={`Change agent for ${subtask.title}`}
+                    value={subtask.assignment.agentId}
+                    onChange={(e) => swapSubtaskAgent(index, e.target.value)}
+                    className="h-8 px-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    {roster.map((candidate) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.name} ({candidate.connectionType})
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <p className="mt-1.5 text-xs text-slate-600">{subtask.assignment.rationale}</p>
                 <p className="mt-2 text-xs text-slate-500">Done when: {subtask.successCondition}</p>
@@ -200,12 +355,37 @@ export function TaskCommandBar({
   );
 }
 
-function ConnectionBadge({ mode, name }: { mode: RoutePlan['subtasks'][number]['assignment']['mode']; name: string }) {
+function ConnectionBadge({
+  mode,
+  name,
+}: {
+  mode: RoutePlan['subtasks'][number]['assignment']['mode'];
+  name: string;
+}) {
   if (mode === 'mcp') {
-    return <span className="text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-1.5 py-0.5">{name} · MCP</span>;
+    return (
+      <span className="text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-md px-1.5 py-0.5">
+        {name} · MCP
+      </span>
+    );
+  }
+  if (mode === 'webhook') {
+    return (
+      <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-1.5 py-0.5">
+        {name} · Webhook
+      </span>
+    );
   }
   if (mode === 'launch') {
-    return <span className="text-[11px] font-semibold text-violet-800 bg-violet-50 border border-violet-200 rounded-md px-1.5 py-0.5">Opens in {name}</span>;
+    return (
+      <span className="text-[11px] font-semibold text-violet-800 bg-violet-50 border border-violet-200 rounded-md px-1.5 py-0.5">
+        Opens in {name}
+      </span>
+    );
   }
-  return <span className="text-[11px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5">No MCP executor</span>;
+  return (
+    <span className="text-[11px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-1.5 py-0.5">
+      No MCP executor
+    </span>
+  );
 }

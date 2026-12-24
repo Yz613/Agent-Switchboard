@@ -82,9 +82,9 @@ export function TaskRunsView({
     let failed = 0;
     for (const task of tasks) {
       const run = runsByTaskId[task.id];
-      if (run?.status === 'failed') {
+      if (run?.status === 'failed' || run?.status === 'cancelled') {
         failed += 1;
-      } else if (run?.status === 'running' || task.status === 'in_progress') {
+      } else if (run?.status === 'running' || run?.status === 'launched' || task.status === 'in_progress') {
         running += 1;
       } else if (task.status === 'completed' || run?.status === 'completed') {
         completed += 1;
@@ -99,14 +99,31 @@ export function TaskRunsView({
     return tasks.filter((task) => {
       const run = runsByTaskId[task.id];
       if (filter === 'all') return true;
-      if (filter === 'failed') return run?.status === 'failed';
+      if (filter === 'failed') return run?.status === 'failed' || run?.status === 'cancelled';
       if (filter === 'running') {
-        return run?.status !== 'failed' && (run?.status === 'running' || task.status === 'in_progress');
+        return (
+          run?.status !== 'failed' &&
+          run?.status !== 'cancelled' &&
+          (run?.status === 'running' || run?.status === 'launched' || task.status === 'in_progress')
+        );
       }
       if (filter === 'completed') {
-        return run?.status !== 'failed' && (task.status === 'completed' || run?.status === 'completed');
+        return (
+          run?.status !== 'failed' &&
+          run?.status !== 'cancelled' &&
+          run?.status !== 'running' &&
+          run?.status !== 'launched' &&
+          (task.status === 'completed' || run?.status === 'completed')
+        );
       }
-      return task.status === 'queued' && !run;
+      return (
+        run?.status !== 'failed' &&
+        run?.status !== 'cancelled' &&
+        run?.status !== 'running' &&
+        run?.status !== 'launched' &&
+        task.status !== 'completed' &&
+        run?.status !== 'completed'
+      );
     });
   }, [tasks, runsByTaskId, filter]);
 
@@ -209,8 +226,13 @@ export function TaskRunsView({
             const isExpanded = expandedTaskId === task.id;
             const isRunning = run?.status === 'running' || startingTaskId === task.id;
             const isFailed = run?.status === 'failed';
+            const isCancelled = run?.status === 'cancelled';
             const isLaunched = run?.status === 'launched' && task.status !== 'completed';
-            const isCompleted = !isRunning && !isFailed && (task.status === 'completed' || run?.status === 'completed');
+            const isCompleted =
+              !isRunning &&
+              !isFailed &&
+              !isCancelled &&
+              (task.status === 'completed' || run?.status === 'completed');
             const swatch = agent ? ACCENT_SWATCHES[agent.accentColor] : ACCENT_SWATCHES.slate;
             const launchUrl =
               agent && resolveConnectionType(agent) === 'web_launch'
@@ -252,6 +274,11 @@ export function TaskRunsView({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-50 text-red-700 border border-red-200">
                             <AlertCircle className="w-3 h-3" />
                             Failed
+                          </span>
+                        ) : isCancelled ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-300">
+                            <Square className="w-2.5 h-2.5 fill-current" />
+                            Cancelled
                           </span>
                         ) : isLaunched ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">

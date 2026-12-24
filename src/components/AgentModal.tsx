@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Plus, Send, Trash2, X } from 'lucide-react';
 import {
   ONE_CLICK_CONNECTORS,
@@ -45,6 +45,8 @@ export function AgentModal({
   onSave,
   onDelete,
 }: AgentModalProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
   const [form, setForm] = useState<AgentFormValues>(DEFAULT_VALUES);
   const [capabilityInput, setCapabilityInput] = useState('');
   const [saving, setSaving] = useState(false);
@@ -53,6 +55,18 @@ export function AgentModal({
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [testNotice, setTestNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (isOpen) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -77,7 +91,15 @@ export function AgentModal({
     setError(null);
   }, [isOpen, editingAgent]);
 
-  if (!isOpen) return null;
+  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
+    const rect = dialog.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
 
   const addCapability = () => {
     const cleaned = capabilityInput.trim().slice(0, 40);
@@ -207,18 +229,38 @@ export function AgentModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialogRef}
+      {...({ closedby: 'any' } as Record<string, string>)}
       aria-labelledby="agent-modal-title"
+      onClose={() => {
+        if (dialogRef.current) dialogRef.current.returnValue = '';
+        if (isOpen) onClose();
+      }}
+      onPointerDown={(e) => {
+        if (dialogRef.current && !('closedBy' in HTMLDialogElement.prototype)) {
+          pressedOutsideRef.current = isPointerOutside(e, dialogRef.current);
+        }
+      }}
+      onPointerUp={(e) => {
+        if (
+          dialogRef.current &&
+          !('closedBy' in HTMLDialogElement.prototype) &&
+          pressedOutsideRef.current &&
+          isPointerOutside(e, dialogRef.current)
+        ) {
+          dialogRef.current.close();
+        }
+        pressedOutsideRef.current = false;
+      }}
+      className="m-auto p-0 bg-transparent border-0 max-w-xl w-[calc(100%-2rem)] overflow-visible"
     >
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl my-8 overflow-hidden shadow-lg">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full overflow-hidden shadow-lg">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
           <div>
-            <h2 id="agent-modal-title" className="text-lg font-bold text-slate-950">
+            <h1 id="agent-modal-title" className="text-lg font-bold text-slate-950">
               {editingAgent ? `Edit ${editingAgent.name}` : 'Connect Assistant Agent'}
-            </h2>
+            </h1>
             <p className="text-xs text-slate-500 mt-0.5">
               Pick a preset or configure a custom agent URL, webhook, and capabilities.
             </p>
@@ -345,7 +387,11 @@ export function AgentModal({
             <div className="flex items-center gap-2">
               <input
                 id="agent-url"
+                name="endpointUrl"
                 type="url"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 maxLength={300}
                 value={form.endpointUrl}
                 onChange={(e) =>
@@ -353,11 +399,9 @@ export function AgentModal({
                     ...prev,
                     endpointUrl: e.target.value,
                     connectionType:
-                      e.target.value.trim() === ''
-                        ? 'none'
-                        : prev.connectionType === 'webhook' || prev.connectionType === 'mcp'
-                          ? prev.connectionType
-                          : 'web_launch',
+                      prev.connectionType === 'none' && e.target.value.trim() !== ''
+                        ? 'web_launch'
+                        : prev.connectionType,
                   }))
                 }
                 placeholder={
@@ -434,7 +478,7 @@ export function AgentModal({
                 value={capabilityInput}
                 onChange={(e) => setCapabilityInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     addCapability();
                   }
@@ -579,6 +623,6 @@ export function AgentModal({
           </div>
         </form>
       </div>
-    </div>
+    </dialog>
   );
 }

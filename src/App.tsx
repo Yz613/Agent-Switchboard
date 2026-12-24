@@ -1,11 +1,13 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
+  Download,
   ExternalLink,
   Link2,
   LogOut,
   Plus,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -25,6 +27,9 @@ const RoutingHistoryView = lazy(() =>
 );
 const TaskRunsView = lazy(() =>
   import('./components/TaskRunsView').then((m) => ({ default: m.TaskRunsView })),
+);
+const AutomationHubView = lazy(() =>
+  import('./components/AutomationHubView').then((m) => ({ default: m.AutomationHubView })),
 );
 import {
   ConnectorPreset,
@@ -46,6 +51,8 @@ import {
   deleteRoutingLog,
   deleteTask,
   ensureUserProfile,
+  exportWorkspaceJson,
+  importWorkspaceJson,
   reassignTask,
   seedStarterRoster,
   subscribeToAgents,
@@ -56,6 +63,7 @@ import {
   updateAgentConnection,
   updateTaskStatus,
 } from './lib/workspaceStore';
+import { clearAllMcpTokens, mcpTokenKey, readMcpToken } from './lib/mcpTokens';
 import { usePromptRuns } from './hooks/usePromptRuns';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
 import {
@@ -71,7 +79,7 @@ import {
   TaskStatus,
 } from './types';
 
-type TopSection = 'dashboard' | 'runs' | 'connections' | 'history';
+type TopSection = 'dashboard' | 'runs' | 'automations' | 'connections' | 'history';
 type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 
 export default function App() {
@@ -109,6 +117,9 @@ export default function App() {
   const [seeding, setSeeding] = useState(false);
   const [quickConnectingId, setQuickConnectingId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string }>>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -140,6 +151,27 @@ export default function App() {
   }, []);
 
   const uid = user?.uid ?? null;
+  const effectiveWorkspaceId = activeWorkspaceId || (uid ? `ws_${uid}` : '');
+
+  useEffect(() => {
+    if (!uid) {
+      setWorkspaces([]);
+      setActiveWorkspaceId('');
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/workspaces', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { workspaces?: Array<{ id: string; name: string }>; activeWorkspaceId?: string } | null) => {
+        if (cancelled || !data?.workspaces) return;
+        setWorkspaces(data.workspaces);
+        setActiveWorkspaceId((prev) => prev || data.activeWorkspaceId || data.workspaces![0]?.id || `ws_${uid}`);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [uid]);
 
   const runs = usePromptRuns(
     uid,
@@ -250,6 +282,13 @@ export default function App() {
       onRunUpdate: (run) => {
         setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }));
       },
+      onRunChunk: (taskId, output) => {
+        setRunsByTaskId((prev) => {
+          const existing = prev[taskId];
+          if (!existing) return prev;
+          return { ...prev, [taskId]: { ...existing, output } };
+        });
+      },
     });
   }, [uid]);
 
@@ -351,16 +390,56 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    const wasAccess = user?.provider === 'cloudflare_access';
+    const currentUid = uid;
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    if (currentUid) {
+      clearAllMcpTokens(currentUid);
+    }
     setUser(null);
     setProfileReady(false);
     setAgents([]);
     setTasks([]);
     setLogs([]);
+    setRunsByTaskId({});
+    setDraftPrompt('');
+    setToastMessage(null);
+    setSyncError(null);
     setSelectedAgentId(null);
     setLoadingAgents(true);
     setLoadingTasks(true);
     setLoadingLogs(true);
+    if (wasAccess) {
+      window.location.assign('/cdn-cgi/access/logout');
+    }
+  };
+
+  const handleExportWorkspace = () => {
+    if (!uid) return;
+    const json = exportWorkspaceJson(uid);
+    const blob = new Blob([json], { type: 'application/json' });
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = `switchboard-workspace-${user?.email?.split('@')[0] || 'backup'}.json`;
+    a.click();
+    URL.revokeObjectURL(blobUrl);
+    showToast('Exported workspace backup.');
+  };
+
+  const handleImportWorkspaceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !uid) return;
+    try {
+      const text = await file.text();
+      const summary = importWorkspaceJson(uid, text);
+      showToast(
+        `Imported ${summary.agentsAdded} agents, ${summary.tasksAdded} tasks, ${summary.logsAdded} logs.`,
+      );
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Unable to import workspace backup.');
+    }
   };
 
   const handleSeedStarter = async () => {
@@ -451,6 +530,10 @@ export default function App() {
     if (task.status !== 'in_progress') {
       await updateTaskStatus(uid, task.id, 'in_progress');
     }
+    const mcpToken =
+      resolveConnectionType(agent) === 'mcp'
+        ? readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid) || undefined
+        : undefined;
     const run = await startTaskRun({
       taskId: task.id,
       taskTitle: task.title,
@@ -458,6 +541,7 @@ export default function App() {
       priority: task.priority,
       matchScore: task.matchScore,
       launchedInBrowser,
+      mcpToken,
       agent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [task.id]: run }));
@@ -496,59 +580,78 @@ export default function App() {
       rationale: `Chained from ${sourceTask.assignedAgentName}'s output.`,
       initialStatus: 'in_progress',
     });
+    const mcpToken =
+      resolveConnectionType(targetAgent) === 'mcp'
+        ? readMcpToken(mcpTokenKey(targetAgent.name, targetAgent.endpointUrl), uid) || undefined
+        : undefined;
     const run = await startTaskRun({
       taskId,
       taskTitle: chainedTitle,
       prompt: chainedPrompt,
       priority: sourceTask.priority,
       matchScore: 100,
+      mcpToken,
       agent: targetAgent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
     showToast(`Chained output to ${targetAgent.name} and started run.`);
   };
 
-  const handleAssignTask = async (params: {
-    title: string;
-    description: string;
+  const handleRunPipeline = async (params: {
+    prompt: string;
     priority: TaskPriority;
-    recommendedAgentId: string;
-    recommendedAgentName: string;
-    assignedAgentId: string;
-    assignedAgentName: string;
-    matchScore: number;
-    rationale: string;
-    autoRun?: boolean;
-    launchedInBrowser?: boolean;
+    steps: Array<{ taskId: string; taskTitle: string; agent: AgentRecord }>;
   }) => {
     if (!uid) return;
-    const { autoRun = true, launchedInBrowser, ...rest } = params;
-    const taskId = await assignRoutedTask({
-      uid,
-      ...rest,
-      initialStatus: autoRun ? 'in_progress' : 'queued',
+    const res = await fetch('/api/run-pipeline', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-switchboard-workspace': effectiveWorkspaceId,
+      },
+      credentials: 'include',
+      body: JSON.stringify({
+        prompt: params.prompt,
+        priority: params.priority,
+        steps: params.steps.map((s) => ({
+          taskId: s.taskId,
+          taskTitle: s.taskTitle,
+          agent: {
+            id: s.agent.id,
+            name: s.agent.name,
+            tagline: s.agent.tagline,
+            description: s.agent.description,
+            capabilities: s.agent.capabilities,
+            endpointUrl: s.agent.endpointUrl,
+            connectionType: resolveConnectionType(s.agent),
+            maxConcurrentTasks: s.agent.maxConcurrentTasks,
+          },
+        })),
+      }),
     });
-
-    if (autoRun) {
-      const targetAgent = agents.find((a) => a.id === rest.assignedAgentId);
-      if (targetAgent) {
-        const run = await startTaskRun({
-          taskId,
-          taskTitle: rest.title,
-          prompt: rest.description || rest.title,
-          priority: rest.priority,
-          matchScore: rest.matchScore,
-          launchedInBrowser,
-          agent: targetAgent,
-        });
-        setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
-        showToast(`Routed & running "${rest.title}" on ${targetAgent.name}.`);
-        return taskId;
-      }
+    if (!res.ok) {
+      showToast('Failed to start pipeline.');
+      return;
     }
+    setSection('runs');
+    showToast(`Pipeline started (${params.steps.length} steps).`);
+  };
 
-    showToast(`Assigned "${rest.title}" to ${rest.assignedAgentName}.`);
-    return taskId;
+  const handleCreateWorkspace = async () => {
+    const name = window.prompt('New workspace name (e.g., Work, Team, Personal):');
+    if (!name || !name.trim()) return;
+    const res = await fetch('/api/workspaces', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ name: name.trim() }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { workspace?: { id: string; name: string } };
+    if (res.ok && data.workspace) {
+      setWorkspaces((prev) => [...prev, data.workspace!]);
+      setActiveWorkspaceId(data.workspace.id);
+      showToast(`Switched to workspace "${data.workspace.name}".`);
+    }
   };
 
   const handleDirectAssignTask = async (params: {
@@ -670,6 +773,7 @@ export default function App() {
               [
                 { id: 'dashboard', label: 'Dashboard' },
                 { id: 'runs', label: 'Tasks & Runs' },
+                { id: 'automations', label: 'Automations & Vault' },
                 { id: 'connections', label: 'Connections' },
                 { id: 'history', label: 'History' },
               ] as const
@@ -695,8 +799,35 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Primary Action + Sign Out */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 3: Primary Action + Account Controls */}
+          <div className="flex items-center gap-2 shrink-0">
+            {workspaces.length > 0 && (
+              <select
+                aria-label="Active workspace"
+                value={effectiveWorkspaceId}
+                onChange={(e) => {
+                  if (e.target.value === '__new__') {
+                    void handleCreateWorkspace();
+                  } else {
+                    setActiveWorkspaceId(e.target.value);
+                  }
+                }}
+                className="hidden lg:block h-8 px-2 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-lg max-w-[150px] cursor-pointer"
+              >
+                {workspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name}
+                  </option>
+                ))}
+                <option value="__new__">+ New workspace...</option>
+              </select>
+            )}
+            <span
+              title={`${user.displayName} (${user.email})`}
+              className="hidden md:inline-flex items-center px-2.5 h-8 rounded-lg bg-slate-100 text-xs font-medium text-slate-700 max-w-[160px] truncate"
+            >
+              {user.email}
+            </span>
             <button
               type="button"
               onClick={openCreateModal}
@@ -707,9 +838,34 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={handleExportWorkspace}
+              aria-label="Export workspace backup"
+              title="Export workspace JSON"
+              className="h-9 w-9 inline-flex items-center justify-center text-slate-500 hover:text-slate-950 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              aria-label="Import workspace backup"
+              title="Import workspace JSON"
+              className="h-9 w-9 inline-flex items-center justify-center text-slate-500 hover:text-slate-950 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
+            >
+              <Upload className="w-4 h-4" />
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json"
+              onChange={(e) => void handleImportWorkspaceFile(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
               onClick={() => void handleSignOut()}
-              aria-label="Sign out"
-              title={`Sign out (${user.email || 'Account'})`}
+              aria-label="Sign out or switch account"
+              title={`Sign out / switch account (${user.email || 'Account'})`}
               className="h-9 w-9 inline-flex items-center justify-center text-slate-500 hover:text-slate-950 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
@@ -759,6 +915,8 @@ export default function App() {
         {section === 'dashboard' && selectedAgent && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading agent...</div>}>
             <AgentDetailView
+              key={selectedAgent.id}
+              uid={uid}
               agent={selectedAgent}
               allAgents={agents}
               tasks={tasks}
@@ -783,6 +941,8 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-2xl px-5 py-7 sm:px-10 sm:py-8">
               <TaskCommandBar
                 agents={agents}
+                activeTaskCountByAgent={activeTaskCountByAgent}
+                overrideHints={overrideHints}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}
@@ -792,12 +952,14 @@ export default function App() {
             </div>
 
             <PromptBoard
+              uid={uid}
               batches={runs.batches}
               now={runs.now}
               tokenEpoch={runs.tokenEpoch}
               onApprove={runs.approve}
               onReconfirm={runs.reconfirm}
               onOpenLaunch={runs.openLaunch}
+              onDispatchWebhook={(batchId, subtaskId) => void runs.dispatchWebhook(batchId, subtaskId)}
               onRetry={runs.retry}
               onContinue={runs.continueWithoutDependency}
               onDiscover={(batchId, subtaskId) => void runs.discover(batchId, subtaskId)}
@@ -1107,6 +1269,18 @@ export default function App() {
               )}
             </section>
           </>
+        )}
+
+        {/* AUTOMATIONS, 24/7 MONITORS & SECRET VAULT */}
+        {section === 'automations' && (
+          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading automations...</div>}>
+            <AutomationHubView
+              agents={agents}
+              workspaceId={effectiveWorkspaceId}
+              onRunPipeline={handleRunPipeline}
+              onNotify={showToast}
+            />
+          </Suspense>
         )}
 
         {/* CONNECTIONS HUB */}

@@ -6,8 +6,8 @@ import {
   ProviderStatusMap,
   TaskPriority,
   TaskRunRecord,
-} from '../types';
-import { ROUTING_GUIDANCE } from './routingGuidance';
+} from '../types.ts';
+import { ROUTING_GUIDANCE } from './routingGuidance.ts';
 
 export interface ConnectorPreset {
   id: string;
@@ -380,9 +380,14 @@ export async function dispatchToAgentWebhook(params: {
   const response = await fetch('/api/dispatch-webhook', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify(params),
   });
-  const data = (await response.json()) as { ok?: boolean; message?: string; error?: string };
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    message?: string;
+    error?: string;
+  };
   if (!response.ok || !data.ok) {
     throw new Error(data.error || 'Webhook delivery failed.');
   }
@@ -402,12 +407,13 @@ export async function inspectMcpServer(
   protocolVersion: string;
   tools: { name: string; description: string; inputSchema?: Record<string, unknown> }[];
 }> {
-  const response = await fetch('/api/mcp/inspect', {
+  const response = await fetch('/api/mcp/discover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ serverUrl, authToken: authToken || undefined }),
+    credentials: 'include',
+    body: JSON.stringify({ endpointUrl: serverUrl, token: authToken || undefined }),
   });
-  const data = (await response.json()) as {
+  const data = (await response.json().catch(() => ({}))) as {
     ok?: boolean;
     serverName?: string;
     serverVersion?: string;
@@ -436,20 +442,26 @@ export async function callMcpTool(params: {
   const response = await fetch('/api/mcp/call', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({
-      serverUrl: params.serverUrl,
+      endpointUrl: params.serverUrl,
       toolName: params.toolName,
-      toolArgs: params.toolArgs,
-      authToken: params.authToken || undefined,
+      arguments: params.toolArgs,
+      token: params.authToken || undefined,
     }),
   });
-  const data = (await response.json()) as { ok?: boolean; output?: string; error?: string };
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    output?: string;
+    text?: string;
+    error?: string;
+  };
   if (!response.ok) {
     throw new Error(data.error || 'MCP tool call failed.');
   }
   return {
     ok: Boolean(data.ok),
-    output: data.output || '',
+    output: data.output || data.text || '',
   };
 }
 
@@ -532,6 +544,7 @@ export async function startTaskRun(params: {
   priority: TaskPriority;
   matchScore?: number;
   launchedInBrowser?: boolean;
+  mcpToken?: string;
   agent: Pick<
     AgentRecord,
     'id' | 'name' | 'tagline' | 'description' | 'capabilities' | 'endpointUrl' | 'connectionType' | 'maxConcurrentTasks'
@@ -540,6 +553,7 @@ export async function startTaskRun(params: {
   const response = await fetch('/api/run-task', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({
       taskId: params.taskId,
       taskTitle: params.taskTitle,
@@ -547,6 +561,7 @@ export async function startTaskRun(params: {
       priority: params.priority,
       matchScore: params.matchScore,
       launchedInBrowser: params.launchedInBrowser,
+      mcpToken: params.mcpToken,
       agent: {
         id: params.agent.id,
         name: params.agent.name,
@@ -559,7 +574,7 @@ export async function startTaskRun(params: {
       },
     }),
   });
-  const data = (await response.json()) as { run?: TaskRunRecord; error?: string };
+  const data = (await response.json().catch(() => ({}))) as { run?: TaskRunRecord; error?: string };
   if (!response.ok || !data.run) {
     throw new Error(data.error || 'Failed to start agent run.');
   }
@@ -569,58 +584,148 @@ export async function startTaskRun(params: {
 export async function cancelTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
+    credentials: 'include',
   });
   if (!response.ok) return null;
-  const data = (await response.json()) as { run?: TaskRunRecord };
+  const data = (await response.json().catch(() => ({}))) as { run?: TaskRunRecord };
   return data.run ?? null;
 }
 
 export function subscribeToRunStream(handlers: {
   onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
   onRunUpdate: (run: TaskRunRecord) => void;
+  onRunChunk?: (taskId: string, output: string) => void;
 }): () => void {
-  const source = new EventSource('/api/runs/stream');
+  let source: EventSource | null = null;
+  let socket: WebSocket | null = null;
+  let closed = false;
 
-  source.addEventListener('snapshot', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as {
-        runs?: TaskRunRecord[];
-        providers?: ProviderStatusMap;
-      };
-      handlers.onSnapshot(
-        Array.isArray(payload.runs) ? payload.runs : [],
-        payload.providers ?? {
-          gemini: false,
-          openai: false,
-          anthropic: false,
-          xai: false,
-          ollama: false,
-        },
-      );
-    } catch {
-      // Ignore malformed SSE frame
-    }
-  });
-
-  source.addEventListener('run_update', (event) => {
-    try {
-      const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
-      if (payload.run) {
-        handlers.onRunUpdate(payload.run);
+  const connect = () => {
+    if (closed) return;
+    // Try Durable Object WebSocket for real-time token streaming & cross-tab push
+    if (!socket && typeof window !== 'undefined' && typeof WebSocket !== 'undefined') {
+      try {
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${wsProto}//${window.location.host}/api/live`);
+        socket = ws;
+        ws.addEventListener('message', (event) => {
+          try {
+            const msg = JSON.parse(String(event.data)) as { event?: string; data?: Record<string, unknown> };
+            if (msg.event === 'run_update' && msg.data?.run) {
+              handlers.onRunUpdate(msg.data.run as TaskRunRecord);
+            } else if (
+              msg.event === 'run_chunk' &&
+              typeof msg.data?.taskId === 'string' &&
+              typeof msg.data?.output === 'string'
+            ) {
+              handlers.onRunChunk?.(msg.data.taskId, msg.data.output);
+            }
+          } catch {
+            // Ignore malformed frame
+          }
+        });
+        ws.addEventListener('close', () => {
+          if (socket === ws) socket = null;
+        });
+        ws.addEventListener('error', () => {
+          ws.close();
+        });
+      } catch {
+        socket = null;
       }
-    } catch {
-      // Ignore malformed SSE frame
     }
-  });
+
+    if (source) return;
+    const next = new EventSource('/api/runs/stream', { withCredentials: true });
+    source = next;
+
+    next.addEventListener('snapshot', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          runs?: TaskRunRecord[];
+          providers?: ProviderStatusMap;
+        };
+        handlers.onSnapshot(
+          Array.isArray(payload.runs) ? payload.runs : [],
+          payload.providers ?? {
+            gemini: false,
+            openai: false,
+            anthropic: false,
+            xai: false,
+            ollama: false,
+          },
+        );
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    });
+
+    next.addEventListener('run_update', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
+        if (payload.run) {
+          handlers.onRunUpdate(payload.run);
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    });
+
+    next.addEventListener('run_chunk', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          taskId?: string;
+          output?: string;
+        };
+        if (payload.taskId && typeof payload.output === 'string') {
+          handlers.onRunChunk?.(payload.taskId, payload.output);
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    });
+  };
+
+  const disconnect = () => {
+    if (source) {
+      source.close();
+      source = null;
+    }
+    if (socket) {
+      socket.close();
+      socket = null;
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      disconnect();
+    } else {
+      connect();
+    }
+  };
+
+  connect();
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 
   return () => {
-    source.close();
+    closed = true;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    disconnect();
   };
 }
 
 export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {
-  const response = await fetch('/api/runs');
-  const data = (await response.json()) as { runs?: TaskRunRecord[]; hasGeminiKey?: boolean };
+  const response = await fetch('/api/runs', { credentials: 'include' });
+  const data = (await response.json().catch(() => ({}))) as {
+    runs?: TaskRunRecord[];
+    hasGeminiKey?: boolean;
+  };
   if (!response.ok) {
     throw new Error('Failed to fetch task runs.');
   }
@@ -633,9 +738,10 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
     method: 'POST',
+    credentials: 'include',
   });
   if (!response.ok) return null;
-  const data = (await response.json()) as { run?: TaskRunRecord };
+  const data = (await response.json().catch(() => ({}))) as { run?: TaskRunRecord };
   return data.run ?? null;
 }
 

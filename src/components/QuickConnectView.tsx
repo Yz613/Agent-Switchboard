@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, ExternalLink, Link2, Plus, Send, Zap } from 'lucide-react';
+import { Check, ExternalLink, Link2, Plus, Search, Send, Zap } from 'lucide-react';
 import {
   ConnectorPreset,
   ONE_CLICK_CONNECTORS,
@@ -8,6 +8,7 @@ import {
   dispatchToAgentWebhook,
   findMatchingAgentForPreset,
   getHostDisplay,
+  inspectMcpServer,
   resolveConnectionType,
 } from '../lib/agentConnectors';
 import { AgentConnectionType, AgentFormValues, AgentRecord } from '../types';
@@ -38,6 +39,8 @@ export function QuickConnectView({
   const [customMode, setCustomMode] = useState<'web_launch' | 'webhook' | 'mcp'>('web_launch');
   const [customSaving, setCustomSaving] = useState(false);
   const [testingCustom, setTestingCustom] = useState(false);
+  const [discoveringMcp, setDiscoveringMcp] = useState(false);
+  const [discoveredCapabilities, setDiscoveredCapabilities] = useState<string[]>([]);
   const [customFeedback, setCustomFeedback] = useState<{
     type: 'error' | 'success';
     text: string;
@@ -46,6 +49,7 @@ export function QuickConnectView({
   const [linkingAgentId, setLinkingAgentId] = useState<string | null>(null);
   const [inlineUrls, setInlineUrls] = useState<Record<string, string>>({});
   const [inlineModes, setInlineModes] = useState<Record<string, 'web_launch' | 'webhook' | 'mcp'>>({});
+  const [inlineErrors, setInlineErrors] = useState<Record<string, string>>({});
 
   const unlinkedAgents = agents.filter((a) => resolveConnectionType(a) === 'none');
 
@@ -55,6 +59,38 @@ export function QuickConnectView({
       await onQuickConnectPreset(preset);
     } finally {
       setConnectingId(null);
+    }
+  };
+
+  const handleDiscoverCustomMcp = async () => {
+    const trimmed = customUrl.trim();
+    if (!trimmed) {
+      setCustomFeedback({ type: 'error', text: 'Paste an HTTPS MCP server URL first.' });
+      return;
+    }
+    setDiscoveringMcp(true);
+    setCustomFeedback(null);
+    try {
+      const info = await inspectMcpServer(trimmed);
+      const caps = info.tools
+        .map((t) => t.name.replace(/[_-]+/g, ' ').trim().slice(0, 40))
+        .filter(Boolean)
+        .slice(0, 10);
+      setDiscoveredCapabilities(caps);
+      if (!customName.trim() && info.serverName) {
+        setCustomName(info.serverName.slice(0, 60));
+      }
+      setCustomFeedback({
+        type: 'success',
+        text: `Discovered ${info.tools.length} MCP tools on ${info.serverName}. Capabilities will be auto-imported when you connect.`,
+      });
+    } catch (err) {
+      setCustomFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to discover MCP tools.',
+      });
+    } finally {
+      setDiscoveringMcp(false);
     }
   };
 
@@ -125,10 +161,17 @@ export function QuickConnectView({
         name,
         tagline,
         description: `${name} is connected directly to Switchboard (${tagline}).`,
-        capabilities: [
-          name.slice(0, 40),
-          customMode === 'webhook' ? 'Webhook Automation' : customMode === 'mcp' ? 'MCP Executor' : 'Web Assistant',
-        ],
+        capabilities:
+          discoveredCapabilities.length > 0
+            ? discoveredCapabilities
+            : [
+                name.slice(0, 40),
+                customMode === 'webhook'
+                  ? 'Webhook Automation'
+                  : customMode === 'mcp'
+                    ? 'MCP Executor'
+                    : 'Web Assistant',
+              ],
         availability: 'available',
         maxConcurrentTasks: 5,
         accentColor: 'blue',
@@ -138,6 +181,7 @@ export function QuickConnectView({
       setCustomName('');
       setCustomTagline('');
       setCustomUrl('');
+      setDiscoveredCapabilities([]);
       setCustomFeedback({ type: 'success', text: `${name} connected and ready to receive tasks.` });
     } catch (err) {
       setCustomFeedback({
@@ -153,6 +197,32 @@ export function QuickConnectView({
     const url = (inlineUrls[agent.id] || '').trim();
     const mode = inlineModes[agent.id] || 'web_launch';
     if (!url) return;
+    try {
+      const parsed = new URL(url.replaceAll('{{prompt}}', 'test'));
+      if ((mode === 'webhook' || mode === 'mcp') && parsed.protocol !== 'https:') {
+        setInlineErrors((prev) => ({
+          ...prev,
+          [agent.id]: 'Webhooks and MCP servers must use https://.',
+        }));
+        return;
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        setInlineErrors((prev) => ({
+          ...prev,
+          [agent.id]: 'URL must start with https:// or http://.',
+        }));
+        return;
+      }
+    } catch {
+      setInlineErrors((prev) => ({ ...prev, [agent.id]: 'Enter a valid URL (e.g., https://...).' }));
+      return;
+    }
+
+    setInlineErrors((prev) => {
+      const next = { ...prev };
+      delete next[agent.id];
+      return next;
+    });
     setLinkingAgentId(agent.id);
     try {
       await onUpdateAgentConnection(agent.id, url, mode);
@@ -316,14 +386,26 @@ export function QuickConnectView({
                   </select>
                   <input
                     type="url"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={inlineUrls[agent.id] || ''}
-                    onChange={(e) =>
-                      setInlineUrls((prev) => ({ ...prev, [agent.id]: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      setInlineUrls((prev) => ({ ...prev, [agent.id]: e.target.value }));
+                      if (inlineErrors[agent.id]) {
+                        setInlineErrors((prev) => {
+                          const next = { ...prev };
+                          delete next[agent.id];
+                          return next;
+                        });
+                      }
+                    }}
                     placeholder={
                       (inlineModes[agent.id] || 'web_launch') === 'webhook'
                         ? 'https://hooks.example.com/agent'
-                        : 'https://your-agent.app/?q={{prompt}}'
+                        : (inlineModes[agent.id] || 'web_launch') === 'mcp'
+                          ? 'https://mcp.example.com/mcp'
+                          : 'https://your-agent.app/?q={{prompt}}'
                     }
                     className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
                   />
@@ -336,6 +418,11 @@ export function QuickConnectView({
                     {linkingAgentId === agent.id ? 'Linking...' : 'Save Connection'}
                   </button>
                 </div>
+                {inlineErrors[agent.id] && (
+                  <p role="alert" className="text-xs text-red-700">
+                    {inlineErrors[agent.id]}
+                  </p>
+                )}
               </div>
             ))}
           </div>
@@ -459,6 +546,17 @@ export function QuickConnectView({
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-2.5">
+            {customMode === 'mcp' && (
+              <button
+                type="button"
+                disabled={discoveringMcp || !customUrl.trim()}
+                onClick={() => void handleDiscoverCustomMcp()}
+                className="h-10 px-4 inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span>{discoveringMcp ? 'Discovering...' : 'Discover MCP Tools'}</span>
+              </button>
+            )}
             {customMode === 'webhook' && (
               <button
                 type="button"
