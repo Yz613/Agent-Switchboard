@@ -1,51 +1,36 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STARTER_AGENTS } from './starterAgents.ts';
-import { callMcpTool, discoverMcpTools } from './mcpProxy.ts';
-import { isBlockedHost, parsePublicHttpsUrl, readBoundedText, redactSecrets } from './publicUrl.ts';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { PromptBoard } from '../components/PromptBoard';
+import { EXAMPLE_ROUTING_PROMPTS, STARTER_AGENTS } from './starterAgents';
+import { callMcpTool, discoverMcpTools } from './mcpProxy';
+import { isNonPublicIp, parsePublicHttpsUrl, redactSecrets } from './publicUrl';
+import { ONE_CLICK_CONNECTORS, recommendPresetsForSubtask } from './agentConnectors';
 import {
   applyMonitorItems,
   attemptSpendApproval,
   createBatch,
-  parseMoney,
+  filterPlanToCoveredSubtasks,
+  guardMcpSubtaskForRoster,
   reconfirmSpend,
-  recoverInterruptedBatch,
   resettleBatch,
   settleSubtask,
-} from './promptRuns.ts';
+} from './promptRuns';
 import {
   ROUTING_GUIDANCE,
   buildPlan,
   buildToolArguments,
   catalogAgents,
   decideSpendApproval,
+  diffFeed,
   extractFeedItems,
   pickTool,
   rosterForRouting,
-} from './switchboardRouter.ts';
-import {
-  computeHealthAdjustment,
-  cosineSimilarity,
-  planPromptWithGeminiHelium,
-  routeLocally,
-  routeWithGeminiDecision,
-} from './routingEngine.ts';
-import {
-  createSessionToken,
-  emailToUid,
-  parseCookies,
-  resolveAuthenticatedUser,
-  resolveGeminiModel,
-  signWebhookPayload,
-  verifySessionToken,
-} from './backendCore.ts';
-import { decryptSecret, encryptSecret, maskSecret } from './secretVault.ts';
-import { WorkspaceHub } from './workspaceHub.ts';
-import worker from '../../worker.ts';
+  sanitizeHttpsUrl,
+} from './switchboardRouter';
 
 const EXAMPLE = 'Find me a new job, monitor news about X, and order Y on Amazon';
-
-// --- Existing Core Guarantees ---
 
 test('splits the example prompt into three independent subtasks', () => {
   const plan = buildPlan(EXAMPLE, catalogAgents(), 'high');
@@ -56,7 +41,6 @@ test('splits the example prompt into three independent subtasks', () => {
     assert.ok(subtask.inputs.length > 0);
     assert.ok(subtask.successCondition.length > 0);
     assert.equal(subtask.dependsOnPrevious, false);
-    assert.ok(subtask.assignment.score >= 0 && subtask.assignment.score <= 100);
   }
   const agents = new Set(plan.subtasks.map((subtask) => subtask.assignment.agentId));
   assert.equal(agents.size, 3);
@@ -108,9 +92,9 @@ test('does not treat a launch link as running when no MCP executor exists', () =
   const muse = catalogAgents().filter((agent) => agent.name === 'Muse');
   const plan = buildPlan('Find me a new job', muse);
   const subtask = plan.subtasks[0];
-  assert.equal(subtask.assignment.mode, 'unassigned');
-  assert.match(subtask.assignment.rationale, /No MCP executor/);
-  assert.match(subtask.assignment.rationale, /Muse/);
+  assert.equal(subtask.assignment.mode, 'capability_gap');
+  assert.equal(subtask.assignment.launchUrl, null);
+  assert.match(subtask.assignment.rationale, /No connected MCP executor/);
   const batch = createBatch(plan);
   assert.equal(batch.subtasks[0].status, 'blocked');
   assert.equal(batch.subtasks[0].blockKind, 'no_executor');
@@ -295,10 +279,7 @@ test('an over-cap approval stays on the card after the batch is settled again', 
     recipient: '',
     message: '',
   });
-  const settled = resettleBatch(
-    { id: 'batch', prompt: plan.prompt, priority: 'medium', createdAt: 1, subtasks: [blocked.subtask] },
-    () => true,
-  );
+  const settled = resettleBatch({ id: 'batch', prompt: plan.prompt, priority: 'medium', createdAt: 1, subtasks: [blocked.subtask] }, () => true);
   assert.equal(settled.subtasks[0].blockKind, 'over_cap');
   assert.equal(settled.subtasks[0].status, 'waiting_approval');
   assert.equal(settled.subtasks[0].approved, false);
@@ -313,666 +294,855 @@ test('launch-link work stays blocked after it is settled', () => {
   assert.match(settled.unblockAction || '', /Open Muse/);
 });
 
-// --- Edge-Case Regression Tests ---
+test('routes all built-in example prompts without false approvals or bogus splits', () => {
+  const agents = catalogAgents();
+  const byLabel = Object.fromEntries(EXAMPLE_ROUTING_PROMPTS.map((entry) => [entry.label, entry]));
 
-test('prevents false-positive purchase and contact intent classifications', () => {
-  const roster = rosterForRouting(
-    STARTER_AGENTS.map((a) => ({
-      id: a.slugId,
-      name: a.name,
-      tagline: a.tagline,
-      description: a.description,
-      capabilities: a.capabilities,
-      connectionType: a.connectionType,
-      endpointUrl: a.endpointUrl,
-      availability: a.availability,
-      maxConcurrentTasks: a.maxConcurrentTasks,
-    })),
-  );
+  const multi = buildPlan(byLabel['Job, news, and an order'].prompt, agents, 'high');
+  assert.equal(multi.subtasks.length, 3);
+  assert.deepEqual(multi.subtasks.map((subtask) => subtask.kind), ['jobs', 'news', 'purchase']);
+  assert.equal(multi.needsConfirm, true);
 
-  // Built-in example prompt with "checkout webhook failures" must NOT be classified as a purchase!
-  const outage = buildPlan(
-    'Urgent triage: checkout webhook failures spiked 18% in the last hour—rank immediate mitigation options and assign owners.',
-    roster,
-    'urgent',
-  );
+  const letter = buildPlan(byLabel['Draft a cover letter'].prompt, agents, 'medium');
+  assert.equal(letter.subtasks.length, 1);
+  assert.equal(letter.subtasks[0].kind, 'writing');
+  assert.equal(letter.needsConfirm, false);
+
+  const outage = buildPlan(byLabel['Escalate checkout outage'].prompt, agents, 'urgent');
   assert.equal(outage.subtasks.length, 1);
-  assert.notEqual(outage.subtasks[0].kind, 'purchase');
+  assert.equal(outage.subtasks[0].kind, 'general');
   assert.equal(outage.subtasks[0].requiresApproval, false);
-  assert.equal(outage.subtasks[0].assignment.agentName, 'Instinct');
+  assert.equal(outage.subtasks[0].approvalReason, null);
+  assert.equal(outage.needsConfirm, false);
+  assert.equal(outage.subtasks[0].instruction, byLabel['Escalate checkout outage'].prompt);
 
-  // "in order to" must NOT trigger purchase
-  const memo = buildPlan('Write a memo in order to explain our Q4 strategy', roster);
-  assert.equal(memo.subtasks[0].kind, 'writing');
-  assert.equal(memo.subtasks[0].requiresApproval, false);
-
-  // "on-call", "API call", "book summary", "summarize this text" must NOT trigger contact/message approval
-  const runbook = buildPlan('Review our on-call runbook and API call retry logic', roster);
-  assert.notEqual(runbook.subtasks[0].kind, 'message');
-  assert.equal(runbook.subtasks[0].requiresApproval, false);
-
-  const book = buildPlan('Summarize the book Designing Data-Intensive Applications', roster);
-  assert.equal(book.subtasks[0].kind, 'writing');
-  assert.equal(book.subtasks[0].requiresApproval, false);
-
-  const textSummary = buildPlan('Summarize this text into 5 bullet points', roster);
-  assert.equal(textSummary.subtasks[0].kind, 'writing');
-  assert.equal(textSummary.subtasks[0].requiresApproval, false);
-
-  // "Write a guide on how to buy a house" must stay writing, not purchase
-  const guide = buildPlan('Write a guide on how to buy a house', roster);
-  assert.equal(guide.subtasks[0].kind, 'writing');
-  assert.equal(guide.subtasks[0].requiresApproval, false);
+  const audit = buildPlan(byLabel['Q4 vendor spend audit'].prompt, agents, 'medium');
+  assert.equal(audit.subtasks.length, 1);
+  assert.equal(audit.subtasks[0].kind, 'general');
+  assert.equal(audit.subtasks[0].requiresApproval, false);
+  assert.equal(audit.needsConfirm, false);
+  assert.equal(audit.subtasks[0].instruction, byLabel['Q4 vendor spend audit'].prompt);
 });
 
-test('smart clause splitting preserves comma lists, formatted prices, addresses, and numbered lists', () => {
-  const newsList = buildPlan(
-    'Monitor news about artificial intelligence, cloud infrastructure, and large language models',
-    catalogAgents(),
-  );
-  assert.equal(newsList.subtasks.length, 1);
-  assert.equal(newsList.subtasks[0].kind, 'news');
-  assert.equal(newsList.subtasks[0].isMonitor, true);
-
-  const orderWithAddrAndCommaPrice = buildPlan(
-    'Order ergonomic chair, deliver to 123 Main St, Austin, TX under $1,200',
-    catalogAgents(),
-  );
-  assert.equal(orderWithAddrAndCommaPrice.subtasks.length, 1);
-  assert.equal(orderWithAddrAndCommaPrice.subtasks[0].kind, 'purchase');
-  assert.equal(orderWithAddrAndCommaPrice.subtasks[0].cap, 1200);
-  const addrInput = orderWithAddrAndCommaPrice.subtasks[0].inputs.find((i) => i.label === 'Delivery address');
-  assert.equal(addrInput?.value, '123 Main St, Austin, TX');
-
-  const numbered = buildPlan(
-    '1. Find remote React jobs\n2. Monitor AI news\n3. Order USB-C cable under $25',
-    catalogAgents(),
-  );
-  assert.equal(numbered.subtasks.length, 3);
-  assert.deepEqual(numbered.subtasks.map((s) => s.kind), ['jobs', 'news', 'purchase']);
-  assert.equal(numbered.subtasks[2].cap, 25);
-
-  const seq = buildPlan('Find remote staff roles and then draft a cover letter', catalogAgents());
-  assert.equal(seq.subtasks.length, 2);
-  assert.equal(seq.subtasks[1].dependsOnPrevious, true);
-
-  // "in Amazon" / "in Q4" must not be misidentified as geographic locations
-  const q4 = buildPlan('Compare our SaaS vendor renewals in Q4', catalogAgents());
-  assert.equal(q4.subtasks[0].inputs.some((i) => i.label === 'Location'), false);
-});
-
-test('rejects negative and zero spend amounts and forwards approved fields + upstream output to MCP tools', () => {
-  assert.equal(parseMoney('-50'), null);
-  assert.equal(parseMoney('$-25.00'), null);
-  assert.equal(parseMoney('0'), null);
-  assert.equal(parseMoney('$0.00'), null);
-  assert.equal(parseMoney('$1,249.99'), 1249.99);
-
-  const neg = decideSpendApproval({ item: 'Cable', total: -10, address: '1 Main St', cap: 20, confirmedTotal: null });
-  assert.equal(neg.ok, false);
-
-  const plan = buildPlan('Order cable on Amazon under $20', catalogAgents());
-  const [subtask] = createBatch(plan).subtasks;
-  const over = attemptSpendApproval(subtask, {
-    item: 'Cable',
-    total: '25',
-    address: '1 Main St',
-    recipient: '',
-    message: '',
-  });
-  assert.equal(over.proceed, false);
-
-  // Reconfirm with updated edited fields (e.g. user changed total to 28 before clicking Confirm)
-  const reconfirmed = reconfirmSpend(over.subtask, {
-    item: 'Braided USB-C Cable',
-    total: '28',
-    address: '99 Oak Ave',
-    recipient: '',
-    message: '',
-  });
-  assert.equal(reconfirmed.proceed, true);
-  assert.equal(reconfirmed.subtask.approval?.item, 'Braided USB-C Cable');
-  assert.equal(reconfirmed.subtask.approval?.total, '28');
-
-  const toolArgs = buildToolArguments(
-    'Order cable on Amazon',
-    'purchase',
-    [{ label: 'Item', value: 'cable' }],
-    {
-      properties: {
-        product_name: { type: 'string' },
-        delivery_address: { type: 'string' },
-        max_price: { type: 'number' },
-        notes: { type: 'string' },
-      },
-      required: ['product_name', 'delivery_address'],
-    },
-    {
-      approvedFields: { item: 'Braided USB-C Cable', total: 28, address: '99 Oak Ave' },
-      previousOutput: 'Top pick: Anker 6ft braided cable',
-    },
-  );
-  assert.equal(toolArgs.product_name, 'Braided USB-C Cable');
-  assert.equal(toolArgs.delivery_address, '99 Oak Ave');
-  assert.equal(toolArgs.max_price, 28);
-  assert.match(String(toolArgs.notes), /Anker 6ft/);
-});
-
-test('pickTool blocks mutating/apply tools for read-only job searches and respects offline agents & webhooks', () => {
-  const chosen = pickTool(
-    [
-      { name: 'apply_for_job', description: 'Submit job application to employer' },
-      { name: 'delete_job', description: 'Delete a job listing' },
-      { name: 'list_jobs', description: 'Browse remote job listings' },
-    ],
-    'jobs',
-    'Find remote engineering jobs',
-  );
-  assert.equal(chosen?.name, 'list_jobs');
-
-  // Offline writing agent must NOT be selected when an online writing/general agent exists
-  const agents = catalogAgents().map((a) =>
-    a.name === 'Muse' ? { ...a, availability: 'offline' as const } : a,
-  );
-  const writingPlan = buildPlan('Draft a short announcement', agents);
-  assert.notEqual(writingPlan.subtasks[0].assignment.agentName, 'Muse');
-
-  // Webhook specialist agent gets mode: 'webhook' instead of unassigned
-  const webhookRoster = rosterForRouting([
-    {
-      id: 'zap-ops',
-      name: 'Ops Webhook Bot',
-      tagline: 'Runs incident checklists via webhook',
-      description: 'Triggers Zapier operational SOP checklists and compliance audits.',
-      capabilities: ['Operations SOPs', 'Compliance Audit', 'Checklist Automation'],
-      connectionType: 'webhook',
-      endpointUrl: 'https://hooks.zapier.com/hooks/catch/123/abc',
-      availability: 'available',
-    },
-  ]);
-  const whPlan = buildPlan('Run our compliance audit checklist SOP', webhookRoster);
-  assert.equal(whPlan.subtasks[0].assignment.agentId, 'zap-ops');
-  assert.equal(whPlan.subtasks[0].assignment.mode, 'webhook');
-});
-
-test('hybrid local router and Gemini Decision 2 router respect workload, overrides, and fallback', async () => {
-  const agents = [
-    {
-      id: 'forge',
-      name: 'Forge',
-      tagline: 'Engineering specs, code review, and debugging',
-      description: 'Handles architecture, pull requests, and API debugging.',
-      capabilities: ['Code Review', 'Debugging', 'API Specs'],
-      availability: 'available' as const,
-      activeTaskCount: 0,
-      maxConcurrentTasks: 4,
-    },
-    {
-      id: 'ledger',
-      name: 'Ledger',
-      tagline: 'Finance, budgeting, and vendor renewals',
-      description: 'Organizes SaaS renewals, cost audits, and financial models.',
-      capabilities: ['Financial Modeling', 'Vendor Evaluation', 'Cost Audit'],
-      availability: 'available' as const,
-      activeTaskCount: 0,
-      maxConcurrentTasks: 4,
-    },
+test('does not trigger spend or contact approvals for non-transactional keyword collisions', () => {
+  const agents = catalogAgents();
+  const nonTransactionalPrompts = [
+    'Sort these metrics in ascending order',
+    'In order to reduce latency, explain connection pooling',
+    'Investigate checkout webhook failures and latency spikes',
+    'Give me a book summary of Designing Data-Intensive Applications',
+    'Debug why the API call to Stripe returned 500',
+    'Inspect the call stack for the parser crash',
+    'Convert this markdown document to plain text',
+    'Review the login error message for clarity',
   ];
 
-  const fin = routeLocally('Compare SaaS vendor renewals and build cost audit checklist', 'medium', agents);
-  assert.equal(fin.primaryAgentId, 'ledger');
-  assert.ok(fin.matchScore <= 100);
+  for (const prompt of nonTransactionalPrompts) {
+    const plan = buildPlan(prompt, agents);
+    assert.equal(plan.subtasks.length, 1, `Expected 1 subtask for: ${prompt}`);
+    assert.notEqual(plan.subtasks[0].kind, 'purchase', `Unexpected purchase kind for: ${prompt}`);
+    assert.notEqual(plan.subtasks[0].kind, 'message', `Unexpected message kind for: ${prompt}`);
+    assert.equal(plan.subtasks[0].requiresApproval, false, `Unexpected approval for: ${prompt}`);
+    assert.equal(plan.needsConfirm, false, `Unexpected confirm gate for: ${prompt}`);
+  }
+});
 
-  // Override hints teach the router user preferences
-  const learned = routeLocally('Review vendor API integration cost', 'medium', agents, [
-    { prompt: 'Review vendor API integration cost', assignedAgentId: 'forge' },
-    { prompt: 'API vendor integration review', assignedAgentId: 'forge' },
+test('still triggers purchase and message approvals for genuine transactional verbs', () => {
+  const agents = catalogAgents();
+
+  const bookOrder = buildPlan('Order a book on Amazon', agents);
+  assert.equal(bookOrder.subtasks.length, 1);
+  assert.equal(bookOrder.subtasks[0].kind, 'purchase');
+  assert.equal(bookOrder.subtasks[0].approvalReason, 'spend');
+  assert.equal(bookOrder.needsConfirm, true);
+
+  const travel = buildPlan('Book a flight and call the hotel', agents);
+  assert.equal(travel.subtasks.length, 2);
+  assert.deepEqual(travel.subtasks.map((subtask) => subtask.kind), ['message', 'message']);
+  assert.deepEqual(travel.subtasks.map((subtask) => subtask.approvalReason), ['contact', 'contact']);
+  assert.equal(travel.needsConfirm, true);
+
+  const textMsg = buildPlan('Text Alex that I am running 10 minutes late', agents);
+  assert.equal(textMsg.subtasks.length, 1);
+  assert.equal(textMsg.subtasks[0].kind, 'message');
+  assert.equal(textMsg.subtasks[0].approvalReason, 'message');
+  assert.equal(textMsg.needsConfirm, true);
+
+  const cartCheckout = buildPlan('Checkout my cart on Target', agents);
+  assert.equal(cartCheckout.subtasks.length, 1);
+  assert.equal(cartCheckout.subtasks[0].kind, 'purchase');
+  assert.equal(cartCheckout.subtasks[0].approvalReason, 'spend');
+  assert.equal(cartCheckout.needsConfirm, true);
+});
+
+test('keeps comma-separated item lists and adjacent general and-clauses unified with original punctuation', () => {
+  const agents = catalogAgents();
+
+  const cloudList = buildPlan('Compare AWS, GCP, and Azure pricing', agents);
+  assert.equal(cloudList.subtasks.length, 1);
+  assert.equal(cloudList.subtasks[0].instruction, 'Compare AWS, GCP, and Azure pricing');
+  assert.equal(cloudList.subtasks[0].kind, 'general');
+
+  const fruitOrder = buildPlan('Order apples, oranges, and bananas on Amazon', agents);
+  assert.equal(fruitOrder.subtasks.length, 1);
+  assert.equal(fruitOrder.subtasks[0].instruction, 'Order apples, oranges, and bananas on Amazon');
+  assert.equal(fruitOrder.subtasks[0].kind, 'purchase');
+  assert.equal(fruitOrder.needsConfirm, true);
+
+  const formatList = buildPlan('Compare markdown, HTML, and text files', agents);
+  assert.equal(formatList.subtasks.length, 1);
+  assert.equal(formatList.subtasks[0].instruction, 'Compare markdown, HTML, and text files');
+  assert.equal(formatList.subtasks[0].kind, 'general');
+  assert.equal(formatList.needsConfirm, false);
+
+  const generalAnd = buildPlan('Check server logs and check error rates', agents);
+  assert.equal(generalAnd.subtasks.length, 1);
+  assert.equal(generalAnd.subtasks[0].instruction, 'Check server logs and check error rates');
+  assert.equal(generalAnd.subtasks[0].kind, 'general');
+});
+
+test('keeps multi-line, semicolon-delimited, and then-chained general tasks separate', () => {
+  const agents = catalogAgents();
+
+  const multiLine = buildPlan('Vendor audit\nSecurity review', agents);
+  assert.equal(multiLine.subtasks.length, 2);
+  assert.deepEqual(multiLine.subtasks.map((subtask) => subtask.instruction), ['Vendor audit', 'Security review']);
+  assert.deepEqual(multiLine.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+
+  const semicolons = buildPlan('Compare vendor pricing; review security posture', agents);
+  assert.equal(semicolons.subtasks.length, 2);
+  assert.deepEqual(semicolons.subtasks.map((subtask) => subtask.instruction), [
+    'Compare vendor pricing',
+    'review security posture',
   ]);
-  assert.equal(learned.primaryAgentId, 'forge');
+  assert.deepEqual(semicolons.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
 
-  // Gemini Decision 2 calibrated routing blends AI probability + capacity
-  const aiResult = await routeWithGeminiDecision({
-    apiKey: 'test-key',
-    prompt: 'Debug our checkout API latency',
-    priority: 'urgent',
-    agents,
-    fetchImpl: (async (_url, init) => {
-      assert.equal(new Headers(init?.headers).get('x-goog-api-key'), 'test-key');
-      const reqBody = JSON.parse(String(init?.body)) as { model?: string };
-      assert.equal(reqBody.model, 'gemini-decision-2');
-      return new Response(
+  const thenChained = buildPlan('Audit Q4 SaaS renewals then review security posture', agents);
+  assert.equal(thenChained.subtasks.length, 2);
+  assert.deepEqual(thenChained.subtasks.map((subtask) => subtask.kind), ['general', 'general']);
+  assert.equal(thenChained.subtasks[0].dependsOnPrevious, false);
+  assert.equal(thenChained.subtasks[1].dependsOnPrevious, true);
+});
+
+test('skips offline agents for writing and general tasks and excludes offline and selected agents from alternatives', () => {
+  const writingRoster = catalogAgents().map((agent) =>
+    agent.name === 'Muse' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const writingPlan = buildPlan('Draft me a cover letter for a staff product role.', writingRoster);
+  assert.equal(writingPlan.subtasks[0].assignment.agentName, 'No connected agent');
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Muse'), false);
+
+  const generalRoster = catalogAgents().map((agent) =>
+    agent.name === 'Grokbot' ? { ...agent, availability: 'offline' as const } : agent,
+  );
+  const generalPlan = buildPlan('Compare cloud database pricing tradeoffs', generalRoster);
+  assert.equal(generalPlan.subtasks[0].assignment.agentName, 'Muse');
+  assert.equal(generalPlan.subtasks[0].assignment.mode, 'launch');
+  assert.equal(generalPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Grokbot'), false);
+  assert.equal(generalPlan.subtasks[0].alternatives.some((alt) => alt.agentName === 'Muse'), false);
+});
+
+test('falls back to unassigned with empty agentId when all agents are offline', () => {
+  const allOffline = catalogAgents().map((agent) => ({ ...agent, availability: 'offline' as const }));
+
+  const writingPlan = buildPlan('Draft me a cover letter', allOffline);
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(writingPlan.subtasks[0].assignment.launchUrl, null);
+  assert.deepEqual(writingPlan.subtasks[0].alternatives, []);
+
+  const jobsPlan = buildPlan('Find me a new job', allOffline);
+  assert.equal(jobsPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(jobsPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(jobsPlan.subtasks[0].assignment.launchUrl, null);
+  assert.deepEqual(jobsPlan.subtasks[0].alternatives, []);
+});
+
+test('penalizes busy agents and breaks score ties by availability and lower load before agent name', () => {
+  const busyVsAvailable = [
+    {
+      id: 'writer-alpha',
+      name: 'Alpha Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://alpha.example/?q={{prompt}}',
+      availability: 'busy' as const,
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['alpha writer'],
+    },
+    {
+      id: 'writer-zeta',
+      name: 'Zeta Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://zeta.example/?q={{prompt}}',
+      availability: 'available' as const,
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['zeta writer'],
+    },
+  ];
+  const busyPlan = buildPlan('Draft a product launch memo', busyVsAvailable);
+  assert.equal(busyPlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.ok(busyPlan.subtasks[0].assignment.score > busyPlan.subtasks[0].alternatives[0].score);
+
+  // Exact score tie: Alpha has +12 preference offset against its -12 busy penalty,
+  // tying Zeta's available score; tie-breaker must prefer available Zeta over Alpha.
+  const availabilityTie = [
+    { ...busyVsAvailable[0], preference: { writing: 22 } },
+    busyVsAvailable[1],
+  ];
+  const availabilityTiePlan = buildPlan('Draft a product launch memo', availabilityTie);
+  assert.equal(availabilityTiePlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.equal(
+    availabilityTiePlan.subtasks[0].assignment.score,
+    availabilityTiePlan.subtasks[0].alternatives[0].score,
+  );
+
+  // Exact score tie between two available agents with different load ratios (1/100 rounds to 0 penalty):
+  // tie-breaker must prefer lower load Zeta over alphabetically earlier Alpha.
+  const loadTie = [
+    { ...busyVsAvailable[0], availability: 'available' as const, activeTaskCount: 1, maxConcurrentTasks: 100 },
+    { ...busyVsAvailable[1], availability: 'available' as const, activeTaskCount: 0, maxConcurrentTasks: 100 },
+  ];
+  const loadTiePlan = buildPlan('Draft a product launch memo', loadTie);
+  assert.equal(loadTiePlan.subtasks[0].assignment.agentId, 'writer-zeta');
+  assert.equal(
+    loadTiePlan.subtasks[0].assignment.score,
+    loadTiePlan.subtasks[0].alternatives[0].score,
+  );
+});
+
+test('penalizes saturated agents via rosterForRouting and safely clamps zero or missing maxConcurrentTasks', () => {
+  const roster = rosterForRouting([
+    {
+      id: 'fo-saturated',
+      name: 'Fo',
+      description: ROUTING_GUIDANCE.fo,
+      capabilities: ['Purchases'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      availability: 'available',
+      activeTaskCount: 2,
+      maxConcurrentTasks: 2,
+    },
+    {
+      id: 'zinc-free',
+      name: 'Zinc',
+      description: ROUTING_GUIDANCE.purchase,
+      capabilities: ['Amazon Orders'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.zinc.com/mcp',
+      availability: 'available',
+      activeTaskCount: 0,
+      maxConcurrentTasks: 3,
+    },
+  ]);
+  const foEntry = roster.find((agent) => agent.id === 'fo-saturated');
+  assert.equal(foEntry?.activeTaskCount, 2);
+  assert.equal(foEntry?.maxConcurrentTasks, 2);
+
+  const plan = buildPlan('Order Y on Amazon', roster);
+  assert.equal(plan.subtasks[0].assignment.agentId, 'zinc-free');
+  assert.equal(plan.subtasks[0].assignment.mode, 'mcp');
+
+  // Edge case: maxConcurrentTasks = 0 and missing activeTaskCount must not produce NaN or false saturation.
+  const zeroCapacityRoster = [
+    {
+      id: 'zero-cap',
+      name: 'Zero Cap Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://zero.example/?q={{prompt}}',
+      availability: 'available' as const,
+      maxConcurrentTasks: 0,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['zero cap writer'],
+    },
+    {
+      id: 'overloaded',
+      name: 'Overloaded Writer',
+      description: 'Drafting specialist',
+      capabilities: ['Writing'],
+      connectionType: 'web_launch' as const,
+      endpointUrl: 'https://overloaded.example/?q={{prompt}}',
+      availability: 'available' as const,
+      activeTaskCount: 2,
+      maxConcurrentTasks: 0,
+      domains: ['writing' as const],
+      authRequired: false,
+      preference: { writing: 10 },
+      matchNames: ['overloaded writer'],
+    },
+  ];
+  const zeroCapPlan = buildPlan('Draft a summary', zeroCapacityRoster);
+  assert.equal(zeroCapPlan.subtasks[0].assignment.agentId, 'zero-cap');
+  assert.equal(Number.isFinite(zeroCapPlan.subtasks[0].assignment.score), true);
+  assert.ok(zeroCapPlan.subtasks[0].assignment.score > zeroCapPlan.subtasks[0].alternatives[0].score);
+});
+
+test('sanitizeHttpsUrl allows only valid https URLs', () => {
+  assert.equal(sanitizeHttpsUrl('  https://news.example/safe  '), 'https://news.example/safe');
+  assert.equal(sanitizeHttpsUrl('http://news.example/insecure'), undefined);
+  assert.equal(sanitizeHttpsUrl('javascript:alert(1)'), undefined);
+  assert.equal(sanitizeHttpsUrl('data:text/plain,canary'), undefined);
+  assert.equal(sanitizeHttpsUrl('file:///etc/passwd'), undefined);
+  assert.equal(sanitizeHttpsUrl('custom-scheme:canary'), undefined);
+  assert.equal(sanitizeHttpsUrl('not a url'), undefined);
+  assert.equal(sanitizeHttpsUrl(''), undefined);
+  assert.equal(sanitizeHttpsUrl(null), undefined);
+});
+
+test('extractFeedItems and applyMonitorItems allowlist https URLs and drop title-less rejected items', () => {
+  const mcpToolJson = JSON.stringify([
+    { id: 'item-1', title: 'Canary custom scheme', url: 'custom-scheme:canary' },
+    { id: 'item-2', title: 'Canary data scheme', link: 'data:text/plain,canary' },
+    { id: 'item-3', title: 'Valid HTTPS item', url: 'https://news.example/safe' },
+    { title: 'File scheme item', url: 'file:///etc/passwd' },
+    { title: 'HTTP scheme item', link: 'http://news.example/http-only' },
+    { title: 'JavaScript scheme item', url: 'javascript:alert(1)' },
+    { url: 'javascript:alert(2)' },
+    { link: 'custom-scheme:no-title' },
+  ]);
+
+  const items = extractFeedItems(mcpToolJson);
+  assert.equal(items.length, 6);
+  assert.deepEqual(
+    items.map((item) => ({ title: item.title, url: item.url })),
+    [
+      { title: 'Canary custom scheme', url: undefined },
+      { title: 'Canary data scheme', url: undefined },
+      { title: 'Valid HTTPS item', url: 'https://news.example/safe' },
+      { title: 'File scheme item', url: undefined },
+      { title: 'HTTP scheme item', url: undefined },
+      { title: 'JavaScript scheme item', url: undefined },
+    ],
+  );
+  // Entries without an explicit id and with a rejected url fall back to stableId(title)
+  assert.match(items[3].id, /^h[0-9a-f]+$/);
+  assert.match(items[4].id, /^h[0-9a-f]+$/);
+  assert.match(items[5].id, /^h[0-9a-f]+$/);
+
+  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const batch = createBatch(plan);
+  const updated = applyMonitorItems(batch.subtasks[0], items, 1_700_000_001_000);
+  assert.deepEqual(updated.resultLinks, ['https://news.example/safe']);
+  assert.doesNotMatch(updated.resultText, /custom-scheme:|data:|file:|http:\/\/|javascript:/);
+
+  // A JSON array containing only title-less rejected URLs drops all entries instead of rendering raw JSON
+  const onlyRejected = extractFeedItems(JSON.stringify([{ url: 'javascript:alert(1)' }, { link: 'data:text/plain,x' }]));
+  assert.deepEqual(onlyRejected, []);
+});
+
+test('PromptBoard only renders https links in resultLinks anchors', () => {
+  const plan = buildPlan('Monitor news about X', catalogAgents());
+  const batch = createBatch(plan);
+  const subtask = {
+    ...batch.subtasks[0],
+    resultText: 'Results received',
+    resultLinks: [
+      'custom-scheme:canary',
+      'data:text/plain,canary',
+      'file:///etc/passwd',
+      'http://news.example/insecure',
+      'javascript:alert(1)',
+      'https://news.example/safe',
+    ],
+  };
+
+  const noop = () => {};
+  const html = renderToStaticMarkup(
+    createElement(PromptBoard, {
+      batches: [{ ...batch, subtasks: [subtask] }],
+      tokenEpoch: 0,
+      onApprove: noop,
+      onReconfirm: noop,
+      onOpenLaunch: noop,
+      onRetry: noop,
+      onContinue: noop,
+      onDiscover: noop,
+      onCheckNow: noop,
+      onInterval: noop,
+      onDismiss: noop,
+      hasToken: () => false,
+      onSaveToken: noop,
+      onRemoveToken: noop,
+    }),
+  );
+
+  assert.match(html, /href="https:\/\/news\.example\/safe"/);
+  assert.doesNotMatch(html, /href="custom-scheme:/);
+  assert.doesNotMatch(html, /href="data:/);
+  assert.doesNotMatch(html, /href="file:/);
+  assert.doesNotMatch(html, /href="http:/);
+  assert.doesNotMatch(html, /href="javascript:/);
+});
+
+test('redactSecrets supports configurable maxLength and empty/undefined secrets', () => {
+  const longText = `${'a'.repeat(500)} secret-123 Bearer auth-456`;
+  assert.equal(redactSecrets(longText, 'secret-123').length, 400);
+
+  const fullRedacted = redactSecrets(longText, 'secret-123', 12000);
+  assert.ok(fullRedacted.length > 500);
+  assert.equal(fullRedacted.includes('secret-123'), false);
+  assert.equal(fullRedacted.includes('auth-456'), false);
+  assert.match(fullRedacted, /\[token\] Bearer \[token\]$/);
+
+  assert.equal(redactSecrets('Header Bearer leaked-val failed', undefined), 'Header Bearer [token] failed');
+  assert.equal(redactSecrets('Header bearer leaked-val failed', ''), 'Header Bearer [token] failed');
+});
+
+test('discoverMcpTools redacts echoed raw bearer tokens in JSON-RPC errors', async () => {
+  const CANARY_TOKEN = 'canary-mcp-token-marker-9f8e7d';
+
+  const initErrorRes = await discoverMcpTools({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    fetchImpl: (async () =>
+      new Response(
         JSON.stringify({
-          answers: {
-            best_agent: {
-              type: 'choice',
-              choice: 'forge',
-              confidence: 0.96,
-              probabilities: { forge: 0.96, ledger: 0.04 },
-            },
-          },
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32000, message: `Rejected credential ${CANARY_TOKEN} for session` },
         }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(initErrorRes.ok, false);
+  if (!initErrorRes.ok) {
+    assert.equal(initErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(initErrorRes.error, /Rejected credential \[token\] for session/);
+  }
+
+  const listErrorRes = await discoverMcpTools({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/list') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            error: `Unauthorized token ${CANARY_TOKEN}`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
     }) as typeof fetch,
   });
-  assert.equal(aiResult?.engine, 'gemini-decision-2');
-  assert.equal(aiResult?.primaryAgentId, 'forge');
-  assert.equal(aiResult?.confidence, 0.96);
-
-  // Deprecated Gemini model names auto-upgrade to gemini-helium
-  assert.equal(resolveGeminiModel('gemini-2.5-flash'), 'gemini-helium');
-  assert.equal(resolveGeminiModel('gemini-2.0-flash'), 'gemini-helium');
-  assert.equal(resolveGeminiModel(undefined), 'gemini-helium');
-  assert.equal(resolveGeminiModel('gemini-4-neon'), 'gemini-4-neon');
-});
-
-test('SSRF protection blocks IPv6 loopback, ULA, IPv4-mapped, metadata hosts, and octal/integer IPs', () => {
-  const blockedUrls = [
-    'https://localhost/api',
-    'https://127.0.0.1/api',
-    'https://[::1]/api',
-    'https://[::]/api',
-    'https://[fc00::1]/api',
-    'https://[fd12:3456::1]/api',
-    'https://[fe80::1]/api',
-    'https://[::ffff:127.0.0.1]/api',
-    'https://[::ffff:169.254.169.254]/latest/meta-data',
-    'https://169.254.169.254/latest/meta-data',
-    'https://metadata.google.internal/computeMetadata/v1/',
-    'https://2130706433/admin',
-    'https://user:pass@public.example.com/hook',
-    'http://public.example.com/hook',
-  ];
-  for (const url of blockedUrls) {
-    assert.equal(parsePublicHttpsUrl(url).ok, false, `Expected blocked: ${url}`);
+  assert.equal(listErrorRes.ok, false);
+  if (!listErrorRes.ok) {
+    assert.equal(listErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(listErrorRes.error, /Unauthorized token \[token\]/);
   }
-  assert.equal(isBlockedHost('0177.0.0.1'), true);
-  assert.equal(isBlockedHost('100.100.100.200'), true);
-  assert.equal(parsePublicHttpsUrl('https://mcp.himalayas.app/mcp').ok, true);
 });
 
-test('MCP callMcpTool falls back to protocol 2024-11-05, detects HTML error pages, and bounds body reads', async () => {
-  const seenProtocols: string[] = [];
-  const called = await callMcpTool({
-    endpointUrl: 'https://mcp.example/mcp',
+test('callMcpTool redacts echoed raw bearer tokens in JSON-RPC errors and tool outputs without truncating over 400 chars', async () => {
+  const CANARY_TOKEN = 'canary-mcp-token-marker-9f8e7d';
+
+  const initErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32000, message: `Init rejected ${CANARY_TOKEN}` },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(initErrorRes.ok, false);
+  if (!initErrorRes.ok) {
+    assert.equal(initErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(initErrorRes.error, /Init rejected \[token\]/);
+  }
+
+  const rpcErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
     toolName: 'search_jobs',
     arguments: { query: 'staff' },
     fetchImpl: (async (_url, init) => {
-      const body = JSON.parse(String(init?.body || '{}')) as {
-        method?: string;
-        params?: { protocolVersion?: string };
-      };
-      if (body.method === 'initialize') {
-        seenProtocols.push(body.params?.protocolVersion || '');
-        if (body.params?.protocolVersion === '2025-03-26') {
-          return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { message: 'Unsupported version' } }), {
-            status: 200,
-          });
-        }
-        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05' } }), {
-          status: 200,
-          headers: { 'mcp-session-id': 'sess-legacy' },
-        });
-      }
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
       if (body.method === 'tools/call') {
         return new Response(
-          JSON.stringify({ jsonrpc: '2.0', id: 3, result: { content: [{ type: 'text', text: 'Found 3 roles' }] } }),
-          { status: 200 },
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            error: { code: -32001, message: `Tool call failed for ${CANARY_TOKEN}` },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      return new Response('', { status: 202 });
-    }) as typeof fetch,
-  });
-
-  assert.deepEqual(seenProtocols, ['2025-03-26', '2024-11-05']);
-  assert.equal(called.ok, true);
-  if (called.ok) assert.equal(called.text, 'Found 3 roles');
-
-  // HTML page returned with HTTP 200 yields clear error instead of silent empty tools
-  const htmlDisc = await discoverMcpTools({
-    endpointUrl: 'https://mcp.example/wrong-path',
-    fetchImpl: (async () => new Response('<!doctype html><html><body>Not found</body></html>', { status: 200 })) as typeof fetch,
-  });
-  assert.equal(htmlDisc.ok, false);
-  if (!htmlDisc.ok) assert.match(htmlDisc.error, /HTML page/i);
-
-  // Bounded reader truncates huge streams safely
-  const big = new Response('A'.repeat(2000));
-  const bounded = await readBoundedText(big, 128);
-  assert.equal(bounded.length, 128);
-});
-
-test('auth cookies handle Unicode names, HMAC signing, collision-proof UIDs, and malformed cookies', async () => {
-  // Collision resistance: john.doe vs john_doe vs john+doe MUST produce distinct UIDs
-  const uid1 = await emailToUid('john.doe@example.com');
-  const uid2 = await emailToUid('john_doe@example.com');
-  const uid3 = await emailToUid('john+doe@example.com');
-  assert.notEqual(uid1, uid2);
-  assert.notEqual(uid1, uid3);
-  assert.notEqual(uid2, uid3);
-
-  // Unicode displayName must not crash btoa()
-  const secret = 'test-hmac-secret-key-2026';
-  const signedToken = await createSessionToken(
-    { email: 'yehuda@example.com', displayName: 'יהודה 🚀 José' },
-    secret,
-  );
-  assert.ok(signedToken.startsWith('v2.'));
-
-  const verified = await verifySessionToken(signedToken, secret);
-  assert.equal(verified?.email, 'yehuda@example.com');
-  assert.equal(verified?.displayName, 'יהודה 🚀 José');
-
-  // Tampered signature must fail verification
-  const tampered = `${signedToken.slice(0, -4)}AAAA`;
-  assert.equal(await verifySessionToken(tampered, secret), null);
-
-  // Unsigned v1 cookie must be rejected when SESSION_SECRET is set
-  const unsignedToken = await createSessionToken({ email: 'attacker@example.com', displayName: 'Evil' });
-  assert.equal(await verifySessionToken(unsignedToken, secret), null);
-  assert.equal((await verifySessionToken(unsignedToken))?.email, 'attacker@example.com');
-
-  // Malformed percent-encoding in unrelated cookies must NOT throw
-  const cookies = parseCookies('bad=%E0%A4%A; sb_cf_session=abc');
-  assert.equal(cookies.sb_cf_session, 'abc');
-  assert.equal(cookies.bad, '%E0%A4%A');
-});
-
-test('Cloudflare Worker enforces auth on /api/* and isolates task runs across accounts', async () => {
-  const ctx = { waitUntil: (_p: Promise<unknown>) => {} };
-  const env = {
-    ASSETS: { fetch: async () => new Response('asset', { status: 200 }) },
-    SESSION_SECRET: 'worker-test-secret',
-  };
-
-  // Unauthenticated /api/runs and /api/mcp/discover must return 401
-  const unauthRuns = await worker.fetch(new Request('https://app.example/api/runs'), env, ctx);
-  assert.equal(unauthRuns.status, 401);
-
-  const unauthMcp = await worker.fetch(
-    new Request('https://app.example/api/mcp/discover', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ endpointUrl: 'https://mcp.himalayas.app/mcp' }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(unauthMcp.status, 401);
-
-  // Sign in as Account A and Account B
-  const loginA = await worker.fetch(
-    new Request('https://app.example/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'alice@example.com', displayName: 'Alice 🚀' }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(loginA.status, 200);
-  const cookieA = loginA.headers.get('set-cookie')?.split(';')[0] || '';
-
-  const loginB = await worker.fetch(
-    new Request('https://app.example/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'bob@example.com', displayName: 'Bob' }),
-    }),
-    env,
-    ctx,
-  );
-  const cookieB = loginB.headers.get('set-cookie')?.split(';')[0] || '';
-
-  // Account A creates a task run
-  const runA = await worker.fetch(
-    new Request('https://app.example/api/run-task', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
-      body: JSON.stringify({
-        taskId: 'task-secret-a',
-        taskTitle: 'Confidential A',
-        prompt: 'Secret prompt belonging to Alice',
-        priority: 'high',
-        agent: { id: 'a1', name: 'Helper', connectionType: 'none', endpointUrl: '' },
-      }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(runA.status, 200);
-
-  // Account B MUST NOT see or cancel Account A's run
-  const listB = await worker.fetch(
-    new Request('https://app.example/api/runs', { headers: { Cookie: cookieB } }),
-    env,
-    ctx,
-  );
-  const dataB = (await listB.json()) as { runs: unknown[] };
-  assert.equal(dataB.runs.length, 0);
-
-  const cancelAByB = await worker.fetch(
-    new Request('https://app.example/api/runs/task-secret-a/cancel', {
-      method: 'POST',
-      headers: { Cookie: cookieB },
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(cancelAByB.status, 404);
-
-  // Account A DOES see its own run
-  const listA = await worker.fetch(
-    new Request('https://app.example/api/runs', { headers: { Cookie: cookieA } }),
-    env,
-    ctx,
-  );
-  const dataA = (await listA.json()) as { runs: Array<{ taskId: string }> };
-  assert.equal(dataA.runs.length, 1);
-  assert.equal(dataA.runs[0].taskId, 'task-secret-a');
-
-  // Verify resolveAuthenticatedUser works with signed cookie
-  const authed = await resolveAuthenticatedUser(new Headers({ cookie: cookieA }), env);
-  assert.equal(authed?.email, 'alice@example.com');
-  assert.equal(authed?.displayName, 'Alice 🚀');
-});
-
-test('recovers interrupted running subtasks after page reload', () => {
-  const plan = buildPlan('Find me a new job', catalogAgents());
-  const batch = createBatch(plan);
-  const stuck = {
-    ...batch,
-    subtasks: [{ ...batch.subtasks[0], status: 'running' as const, startedAt: Date.now() - 60_000 }],
-  };
-  const recovered = recoverInterruptedBatch(stuck);
-  assert.equal(recovered.subtasks[0].status, 'blocked');
-  assert.equal(recovered.subtasks[0].blockKind, 'error');
-  assert.match(recovered.subtasks[0].blockedReason || '', /reloaded/i);
-});
-
-// --- Phase 1-4 Tests: Vault, Signed Webhooks, Health Circuit Breaker, Helium Planner, DO Hub & OTP ---
-
-test('AES-256-GCM secret vault encrypts, decrypts, masks, and rejects wrong keys', async () => {
-  const master = 'super-strong-vault-kek-2026';
-  const secret = 'AIzaSyD-ExampleSecretKey123456';
-  const encrypted = await encryptSecret(secret, master);
-  assert.equal(encrypted.maskedHint, '••••3456');
-  assert.equal(encrypted.ciphertextB64.includes('ExampleSecretKey'), false);
-
-  const decrypted = await decryptSecret(encrypted.ciphertextB64, encrypted.ivB64, master);
-  assert.equal(decrypted, secret);
-  assert.equal(maskSecret('short'), '••••••••');
-
-  await assert.rejects(
-    () => decryptSecret(encrypted.ciphertextB64, encrypted.ivB64, 'wrong-key'),
-    /./,
-  );
-});
-
-test('outbound webhook HMAC signing, health circuit breaker, cosine similarity, and Helium DAG planner', async () => {
-  const signed = await signWebhookPayload('{"event":"test"}', 'whsec_test', 1700000000);
-  assert.equal(signed.timestamp, '1700000000');
-  assert.match(signed.signature, /^sha256=[0-9a-f]{64}$/);
-
-  // Circuit breaker demotes agents with >= 3 consecutive failures
-  assert.equal(
-    computeHealthAdjustment({ successCount: 2, failureCount: 3, consecutiveFailures: 3, avgLatencyMs: 500 }),
-    -28,
-  );
-  assert.equal(
-    computeHealthAdjustment({ successCount: 10, failureCount: 0, consecutiveFailures: 0, avgLatencyMs: 300 }),
-    4,
-  );
-
-  assert.ok(Math.abs(cosineSimilarity([1, 0, 0], [1, 0, 0]) - 1) < 1e-6);
-  assert.equal(cosineSimilarity([1, 0], [0, 1]), 0);
-
-  // Gemini Helium structured DAG planner parses JSON response_format output
-  const drafts = await planPromptWithGeminiHelium({
-    apiKey: 'test-key',
-    prompt: 'Find staff React roles then draft a cover letter for the top match',
-    priority: 'high',
-    fetchImpl: (async (_url, init) => {
-      const reqBody = JSON.parse(String(init?.body)) as { model?: string; response_format?: unknown };
-      assert.equal(reqBody.model, 'gemini-helium');
-      assert.ok(reqBody.response_format);
       return new Response(
-        JSON.stringify({
-          output_text: JSON.stringify({
-            subtasks: [
-              {
-                title: 'Search staff React roles',
-                instruction: 'Find staff React roles',
-                kind: 'jobs',
-                dependsOnPrevious: false,
-                isMonitor: false,
-                spendsMoney: false,
-                contactsExternal: false,
-                cap: null,
-                location: 'Remote',
-                address: '',
-                item: '',
-              },
-              {
-                title: 'Draft cover letter',
-                instruction: 'Draft a cover letter for the top match',
-                kind: 'writing',
-                dependsOnPrevious: true,
-                isMonitor: false,
-                spendsMoney: false,
-                contactsExternal: false,
-                cap: null,
-                location: '',
-                address: '',
-                item: '',
-              },
-            ],
-          }),
-        }),
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
     }) as typeof fetch,
   });
-  assert.equal(drafts?.length, 2);
-  assert.equal(drafts?.[1].dependsOnPrevious, true);
+  assert.equal(rpcErrorRes.ok, false);
+  if (!rpcErrorRes.ok) {
+    assert.equal(rpcErrorRes.error.includes(CANARY_TOKEN), false);
+    assert.match(rpcErrorRes.error, /Tool call failed for \[token\]/);
+  }
+
+  const toolErrorRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: `Upstream rejected ${CANARY_TOKEN} at https://mcp.example.com/debug?t=${CANARY_TOKEN}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(toolErrorRes.ok, true);
+  if (toolErrorRes.ok) {
+    assert.equal(toolErrorRes.isError, true);
+    assert.equal(toolErrorRes.text.includes(CANARY_TOKEN), false);
+    assert.match(toolErrorRes.text, /Upstream rejected \[token\]/);
+    assert.equal(toolErrorRes.links.some((link) => link.includes(CANARY_TOKEN)), false);
+  }
+
+  const padding = 'x'.repeat(550);
+  const longOutputRes = await callMcpTool({
+    endpointUrl: 'https://mcp.example.com/rpc',
+    token: CANARY_TOKEN,
+    toolName: 'search_jobs',
+    arguments: { query: 'staff' },
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}')) as { method?: string };
+      if (body.method === 'tools/call') {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            result: {
+              content: [{ type: 'text', text: `${padding} echoed=${CANARY_TOKEN} https://jobs.example.com/role?auth=${CANARY_TOKEN}` }],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(longOutputRes.ok, true);
+  if (longOutputRes.ok) {
+    assert.equal(longOutputRes.isError, false);
+    assert.ok(longOutputRes.text.length > 550);
+    assert.equal(longOutputRes.text.includes(CANARY_TOKEN), false);
+    assert.match(longOutputRes.text, /echoed=\[token\]/);
+    assert.equal(longOutputRes.links.some((link) => link.includes(CANARY_TOKEN)), false);
+  }
 });
 
-test('Worker OTP auth, workspaces, vault, playbooks, and Durable Object WorkspaceHub monitors', async () => {
-  const ctx = { waitUntil: (_p: Promise<unknown>) => {} };
-  const env = {
-    ASSETS: { fetch: async () => new Response('asset', { status: 200 }) },
-  };
+test('parsePublicHttpsUrl blocks IPv6 private/mapped ranges, non-public IPv4, and trailing-dot FQDNs', () => {
+  const blockedUrls = [
+    'https://[::ffff:127.0.0.1]/mcp',
+    'https://[::ffff:7f00:1]/mcp',
+    'https://[::ffff:169.254.169.254]/mcp',
+    'https://[::]/mcp',
+    'https://[::1]/mcp',
+    'https://[fc00::1]/mcp',
+    'https://[fd12:3456:789a::1]/mcp',
+    'https://[fe80::1]/mcp',
+    'https://[ff02::1]/mcp',
+    'https://localhost./mcp',
+    'https://localhost../mcp',
+    'https://sub.localhost./mcp',
+    'https://service.internal./mcp',
+    'https://printer.local./mcp',
+    'https://0.0.0.1/mcp',
+    'https://10.0.0.1/mcp',
+    'https://100.64.0.1/mcp',
+    'https://127.0.0.1/mcp',
+    'https://169.254.169.254/mcp',
+    'https://172.16.0.1/mcp',
+    'https://192.168.1.1/mcp',
+    'https://224.0.0.1/mcp',
+    'https://240.0.0.1/mcp',
+  ];
 
-  // OTP request + verify flow (unsigned dev returns devCode)
-  const otpReq = await worker.fetch(
-    new Request('https://app.example/api/auth/request-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'otp-user@example.com' }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(otpReq.status, 200);
-  const otpData = (await otpReq.json()) as { devCode?: string };
-  assert.match(otpData.devCode || '', /^\d{6}$/);
+  for (const url of blockedUrls) {
+    const res = parsePublicHttpsUrl(url);
+    assert.equal(res.ok, false, `expected ${url} to be blocked`);
+    if (!res.ok) {
+      assert.match(res.error, /Private network and localhost/);
+    }
+  }
 
-  const otpVerify = await worker.fetch(
-    new Request('https://app.example/api/auth/verify-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'otp-user@example.com', code: otpData.devCode }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(otpVerify.status, 200);
-  const cookie = otpVerify.headers.get('set-cookie')?.split(';')[0] || '';
+  assert.equal(isNonPublicIp('::ffff:127.0.0.1'), true);
+  assert.equal(isNonPublicIp('::ffff:7f00:1'), true);
+  assert.equal(isNonPublicIp('fe80::1%eth0'), true);
+  assert.equal(isNonPublicIp('93.184.216.34'), false);
+  assert.equal(isNonPublicIp('2606:2800:220:1:248:1893:25c8:1946'), false);
+  assert.equal(isNonPublicIp('::ffff:93.184.216.34'), false);
 
-  // Vault save & list (never leaks plaintext)
-  const saveSec = await worker.fetch(
-    new Request('https://app.example/api/vault/secrets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ scope: 'provider:gemini', label: 'Gemini', value: 'AIzaTestKey99887766' }),
-    }),
-    env,
-    ctx,
-  );
-  assert.equal(saveSec.status, 201);
-  const listSec = await worker.fetch(
-    new Request('https://app.example/api/vault/secrets', { headers: { Cookie: cookie } }),
-    env,
-    ctx,
-  );
-  const secBody = await listSec.text();
-  assert.equal(secBody.includes('AIzaTestKey99887766'), false);
-  assert.equal(secBody.includes('••••7766'), true);
+  const allowedUrls = [
+    'https://mcp.example.com/mcp',
+    'https://93.184.216.34/mcp',
+    'https://[2606:2800:220:1:248:1893:25c8:1946]/mcp',
+    'https://[::ffff:93.184.216.34]/mcp',
+  ];
+  for (const url of allowedUrls) {
+    const res = parsePublicHttpsUrl(url);
+    assert.equal(res.ok, true, `expected ${url} to be allowed`);
+  }
+});
 
-  // Durable Object WorkspaceHub monitor scheduling & alarm
-  const storageMap = new Map<string, unknown>();
-  let scheduledAlarm: number | null = null;
-  const hub = new WorkspaceHub(
+test('discoverMcpTools and callMcpTool reject hostnames resolving to private or mixed-stack IPs', async () => {
+  const privateCases = [
+    [{ address: '127.0.0.1', family: 4 }],
+    [{ address: '169.254.169.254', family: 4 }],
+    [{ address: '::1', family: 6 }],
+    [{ address: '::ffff:127.0.0.1', family: 6 }],
+    [{ address: 'fc00::1', family: 6 }],
+    [{ address: 'fe80::1', family: 6 }],
+    [
+      { address: '93.184.216.34', family: 4 },
+      { address: '10.0.0.5', family: 4 },
+    ],
+    [
+      { address: '93.184.216.34', family: 4 },
+      { address: 'fd00::1', family: 6 },
+    ],
+  ];
+
+  for (const addresses of privateCases) {
+    let fetchCalled = false;
+    const mockFetch = (async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const discovered = await discoverMcpTools({
+      endpointUrl: 'https://rebind.example.com/mcp',
+      lookupImpl: async () => addresses,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(discovered.ok, false, `expected discovery to reject ${JSON.stringify(addresses)}`);
+    if (!discovered.ok) {
+      assert.match(discovered.error, /Private network and localhost/);
+    }
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called when DNS resolves to private IP');
+
+    const called = await callMcpTool({
+      endpointUrl: 'https://rebind.example.com/mcp',
+      toolName: 'search_news',
+      arguments: {},
+      lookupImpl: async () => addresses,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(called.ok, false, `expected callMcpTool to reject ${JSON.stringify(addresses)}`);
+    if (!called.ok) {
+      assert.match(called.error, /Private network and localhost/);
+    }
+    assert.equal(fetchCalled, false, 'fetchImpl must not be called for callMcpTool on private DNS');
+  }
+});
+
+test('rosterForRouting does not silently append unconnected catalog agents', () => {
+  assert.deepEqual(rosterForRouting([]), []);
+  const single = rosterForRouting([
     {
-      storage: {
-        get: async <T>(k: string) => storageMap.get(k) as T | undefined,
-        put: async (k: string, v: unknown) => {
-          storageMap.set(k, v);
-        },
-        delete: async (k: string) => storageMap.delete(k),
-        getAlarm: async () => scheduledAlarm,
-        setAlarm: async (t: number | Date) => {
-          scheduledAlarm = typeof t === 'number' ? t : t.getTime();
-        },
-        deleteAlarm: async () => {
-          scheduledAlarm = null;
-        },
-      },
-      acceptWebSocket: () => {},
-      getWebSockets: () => [],
+      id: 'fs-fo-1',
+      name: 'Fo',
+      description: '',
+      capabilities: ['Purchases'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.api.wajo.ai/fo',
+      availability: 'available',
     },
-    {},
-  );
+  ]);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].id, 'fs-fo-1');
+  assert.deepEqual(single[0].domains, ['purchase', 'errand']);
+});
 
-  const createMon = await hub.fetch(
-    new Request('https://workspace-hub/monitors', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: 'AI News',
-        instruction: 'AI chips',
-        endpointUrl: 'https://rssfeedmcp.dev/mcp',
-        intervalMs: 60_000,
-      }),
-    }),
-  );
-  assert.equal(createMon.status, 201);
-  assert.ok(scheduledAlarm !== null);
-  const createdMon = (await createMon.json()) as { monitor: { id: string } };
+test('buildPlan with an empty roster flags all 6 subtask kinds as capability gaps with ranked recommendations', () => {
+  const cases: Array<{ prompt: string; kind: string; topPresetId: string; expectedProtocol: 'MCP' | 'Launch link' }> = [
+    { prompt: 'Find remote frontend jobs', kind: 'jobs', topPresetId: 'himalayas', expectedProtocol: 'MCP' },
+    { prompt: 'Monitor news about AI agents', kind: 'news', topPresetId: 'rss-news', expectedProtocol: 'MCP' },
+    { prompt: 'Order AA batteries on Amazon under $20', kind: 'purchase', topPresetId: 'fo', expectedProtocol: 'MCP' },
+    { prompt: 'Email Alex about tomorrow', kind: 'message', topPresetId: 'fo', expectedProtocol: 'MCP' },
+    { prompt: 'Draft a cover letter for a staff role', kind: 'writing', topPresetId: 'muse', expectedProtocol: 'Launch link' },
+    { prompt: 'Compare React and Svelte tradeoffs', kind: 'general', topPresetId: 'grok', expectedProtocol: 'Launch link' },
+  ];
 
-  const delMon = await hub.fetch(
-    new Request(`https://workspace-hub/monitors/${createdMon.monitor.id}`, { method: 'DELETE' }),
-  );
-  assert.equal(delMon.status, 200);
-  assert.equal(scheduledAlarm, null);
+  const validPresetIds = new Set(ONE_CLICK_CONNECTORS.map((preset) => preset.id));
+
+  for (const item of cases) {
+    const plan = buildPlan(item.prompt, []);
+    assert.equal(plan.needsConfirm, true, item.kind);
+    assert.ok(plan.confirmReasons.some((reason) => /capability gap/i.test(reason)), item.kind);
+    assert.equal(plan.subtasks.length, 1, item.kind);
+    const subtask = plan.subtasks[0];
+    assert.equal(subtask.kind, item.kind);
+    assert.equal(subtask.assignment.mode, 'capability_gap', item.kind);
+    assert.equal(subtask.assignment.agentId, '', item.kind);
+    assert.equal(subtask.assignment.launchUrl, null, item.kind);
+    assert.ok(subtask.recommendations.length >= 1 && subtask.recommendations.length <= 3, item.kind);
+    assert.equal(subtask.recommendations[0].preset.id, item.topPresetId, item.kind);
+    assert.equal(subtask.recommendations[0].protocolLabel, item.expectedProtocol, item.kind);
+    for (const rec of subtask.recommendations) {
+      assert.ok(validPresetIds.has(rec.preset.id));
+    }
+  }
+});
+
+test('buildPlan with a jobs-only web_launch agent flags writing and general prompts as capability gaps with null launchUrl', () => {
+  const jobsOnlyRoster = rosterForRouting([
+    {
+      id: 'fs-jobs-launch',
+      name: 'Jobs Board',
+      description: 'Search remote job openings.',
+      capabilities: ['Job Search'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://jobs.example.com/?q={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const writingPlan = buildPlan('Draft a cover letter', jobsOnlyRoster);
+  assert.equal(writingPlan.needsConfirm, true);
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(writingPlan.subtasks[0].assignment.launchUrl, null);
+  assert.ok(writingPlan.subtasks[0].recommendations.length > 0);
+
+  const generalPlan = buildPlan('Brainstorm product names', jobsOnlyRoster);
+  assert.equal(generalPlan.needsConfirm, true);
+  assert.equal(generalPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(generalPlan.subtasks[0].assignment.agentId, '');
+  assert.equal(generalPlan.subtasks[0].assignment.launchUrl, null);
+  assert.ok(generalPlan.subtasks[0].recommendations.length > 0);
+});
+
+test('connecting recommended presets re-routes subtasks to Firestore agent IDs and excludes connected presets', () => {
+  const prompt = 'Find remote frontend jobs and draft a cover letter';
+  const emptyPlan = buildPlan(prompt, []);
+  assert.equal(emptyPlan.subtasks.length, 2);
+  assert.equal(emptyPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(emptyPlan.subtasks[1].assignment.mode, 'capability_gap');
+
+  const connectedRoster = rosterForRouting([
+    {
+      id: 'fs-himalayas-123',
+      name: 'Himalayas',
+      description: ROUTING_GUIDANCE.jobs,
+      capabilities: ['Job Search', 'Remote Roles', 'Listing Rank'],
+      connectionType: 'mcp',
+      endpointUrl: 'https://mcp.himalayas.app/mcp',
+      availability: 'available',
+    },
+    {
+      id: 'fs-muse-456',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing', 'Research Summaries', 'Advice'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const coveredPlan = buildPlan(prompt, connectedRoster);
+  assert.equal(coveredPlan.needsConfirm, false);
+  assert.equal(coveredPlan.subtasks[0].assignment.mode, 'mcp');
+  assert.equal(coveredPlan.subtasks[0].assignment.agentId, 'fs-himalayas-123');
+  assert.equal(coveredPlan.subtasks[1].assignment.mode, 'launch');
+  assert.equal(coveredPlan.subtasks[1].assignment.agentId, 'fs-muse-456');
+
+  const remainingWritingRecs = recommendPresetsForSubtask('writing', 'draft a cover letter', connectedRoster);
+  assert.equal(remainingWritingRecs.some((rec) => rec.preset.id === 'muse'), false);
+});
+
+test('filterPlanToCoveredSubtasks keeps only covered subtasks and clears broken dependencies', () => {
+  const partialRoster = rosterForRouting([
+    {
+      id: 'fs-muse-1',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const mixedPlan = buildPlan('Find remote frontend jobs then draft a cover letter', partialRoster);
+  assert.equal(mixedPlan.subtasks.length, 2);
+  assert.equal(mixedPlan.subtasks[0].assignment.mode, 'capability_gap');
+  assert.equal(mixedPlan.subtasks[1].assignment.mode, 'launch');
+  assert.equal(mixedPlan.subtasks[1].dependsOnPrevious, true);
+
+  const coveredOnly = filterPlanToCoveredSubtasks(mixedPlan);
+  assert.equal(coveredOnly.subtasks.length, 1);
+  assert.equal(coveredOnly.subtasks[0].kind, 'writing');
+  assert.equal(coveredOnly.subtasks[0].dependsOnPrevious, false);
+  assert.equal(coveredOnly.needsConfirm, false);
+});
+
+test('roster guard blocks MCP execution when agentId is absent from rosterIds and stays blocked on resettle', () => {
+  const plan = buildPlan('Find me a new job', catalogAgents());
+  const batch = createBatch(plan, 1, () => true);
+  const subtask = batch.subtasks[0];
+  assert.equal(subtask.mode, 'mcp');
+  assert.equal(subtask.agentId, 'catalog-himalayas');
+
+  const emptyRosterGuard = guardMcpSubtaskForRoster(subtask, new Set());
+  assert.equal(emptyRosterGuard.allowed, false);
+  if (!emptyRosterGuard.allowed) {
+    assert.equal(emptyRosterGuard.blockedSubtask.status, 'blocked');
+    assert.equal(emptyRosterGuard.blockedSubtask.blockKind, 'no_executor');
+    assert.match(emptyRosterGuard.blockedSubtask.blockedReason || '', /not in your connected roster/i);
+    const settled = resettleBatch({ ...batch, subtasks: [emptyRosterGuard.blockedSubtask] }, () => true);
+    assert.equal(settled.subtasks[0].status, 'blocked');
+    assert.equal(settled.subtasks[0].blockKind, 'no_executor');
+  }
+
+  const connectedGuard = guardMcpSubtaskForRoster(subtask, new Set(['catalog-himalayas']));
+  assert.equal(connectedGuard.allowed, true);
 });

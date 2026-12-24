@@ -9,7 +9,7 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
   {
     slugId: 'grokbot',
     name: 'Grokbot',
-    tagline: 'Fast answers and a second opinion. Opens grok.com; nothing returns here.',
+    tagline: 'Fast answers and a second opinion. Replies here with an xAI API key; otherwise opens grok.com.',
     description: ROUTING_GUIDANCE.grokbot,
     capabilities: [
       'Fast Answers',
@@ -21,6 +21,8 @@ export const STARTER_AGENTS: StarterAgentTemplate[] = [
     accentColor: 'blue',
     endpointUrl: 'https://grok.com/?q={{prompt}}',
     connectionType: 'web_launch',
+    provider: 'xai',
+    model: 'grok-3-mini',
   },
   {
     slugId: 'muse',
@@ -223,13 +225,18 @@ export function sanitizeAgentForm(values: AgentFormValues): AgentFormValues {
 
   const cleanUrl = values.endpointUrl.trim().slice(0, 300);
   const resolvedType =
-    !cleanUrl
-      ? 'none'
-      : values.connectionType === 'webhook'
-        ? 'webhook'
-        : values.connectionType === 'mcp'
-          ? 'mcp'
-          : 'web_launch';
+    values.connectionType === 'api'
+      ? 'api'
+      : !cleanUrl
+        ? 'none'
+        : values.connectionType === 'webhook'
+          ? 'webhook'
+          : values.connectionType === 'mcp'
+            ? 'mcp'
+            : 'web_launch';
+
+  const model = values.model?.trim().slice(0, 120) || '';
+  const systemPrompt = values.systemPrompt?.trim().slice(0, 2000) || '';
 
   return {
     name: values.name.trim().slice(0, 60),
@@ -241,5 +248,8 @@ export function sanitizeAgentForm(values: AgentFormValues): AgentFormValues {
     accentColor: values.accentColor,
     endpointUrl: cleanUrl,
     connectionType: resolvedType,
+    ...(values.provider ? { provider: values.provider } : {}),
+    ...(model ? { model } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
   };
 }

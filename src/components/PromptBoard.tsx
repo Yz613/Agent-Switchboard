@@ -1,31 +1,26 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, Send, X } from 'lucide-react';
-import { hasMcpToken, mcpTokenKey } from '../lib/mcpTokens';
+import { ExternalLink, X } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import { MONITOR_INTERVALS, statusLabel, type LiveSubtask, type PromptBatch } from '../lib/promptRuns';
-
-interface ApprovalFields {
-  item: string;
-  total: string;
-  address: string;
-  recipient: string;
-  message: string;
-}
+import { sanitizeHttpsUrl } from '../lib/switchboardRouter';
 
 interface PromptBoardProps {
-  uid: string | null;
   batches: PromptBatch[];
-  now: number;
   tokenEpoch: number;
-  onApprove: (batchId: string, subtaskId: string, fields: ApprovalFields) => void;
-  onReconfirm: (batchId: string, subtaskId: string, latestFields?: ApprovalFields) => void;
+  onApprove: (
+    batchId: string,
+    subtaskId: string,
+    fields: { item: string; total: string; address: string; recipient: string; message: string },
+  ) => void;
+  onReconfirm: (batchId: string, subtaskId: string) => void;
   onOpenLaunch: (batchId: string, subtaskId: string) => void;
-  onDispatchWebhook: (batchId: string, subtaskId: string) => void;
   onRetry: (batchId: string, subtaskId: string) => void;
   onContinue: (batchId: string, subtaskId: string) => void;
   onDiscover: (batchId: string, subtaskId: string) => void;
   onCheckNow: (batchId: string, subtaskId: string) => void;
   onInterval: (batchId: string, subtaskId: string, intervalMs: number) => void;
   onDismiss: (batchId: string) => void;
+  hasToken: (agentName: string, endpointUrl: string) => boolean;
   onSaveToken: (agentName: string, endpointUrl: string, token: string) => void;
   onRemoveToken: (agentName: string, endpointUrl: string) => void;
 }
@@ -41,10 +36,7 @@ export function PromptBoard(props: PromptBoardProps) {
         </p>
       </div>
       {props.batches.map((batch) => (
-        <article
-          key={batch.id}
-          className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3"
-        >
+        <article key={batch.id} className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <p className="text-sm font-semibold text-slate-950">{batch.prompt}</p>
             <button
@@ -67,31 +59,72 @@ export function PromptBoard(props: PromptBoardProps) {
   );
 }
 
+export function ElapsedTime({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNow(Date.now());
+    let timer: number | null = null;
+
+    const start = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(() => {
+        setNow(Date.now());
+      }, 1000);
+    };
+
+    const stop = () => {
+      if (timer === null) return;
+      window.clearInterval(timer);
+      timer = null;
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNow(Date.now());
+        start();
+      }
+    };
+
+    start();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [startedAt]);
+
+  return <>{formatElapsed(now - startedAt)}</>;
+}
+
 function SubtaskCard({
-  uid,
   batchId,
   subtask,
-  now,
   tokenEpoch,
   onApprove,
   onReconfirm,
   onOpenLaunch,
-  onDispatchWebhook,
   onRetry,
   onContinue,
   onDiscover,
   onCheckNow,
   onInterval,
+  hasToken,
   onSaveToken,
   onRemoveToken,
 }: PromptBoardProps & { batchId: string; subtask: LiveSubtask }) {
   const label = statusLabel(subtask);
-  const elapsed =
-    subtask.startedAt && subtask.status === 'running' ? formatElapsed(now - subtask.startedAt) : null;
-  const savedToken =
-    tokenEpoch >= 0 && hasMcpToken(mcpTokenKey(subtask.agentName, subtask.endpointUrl), uid);
-  const waitingOnDependency =
-    subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
+  const savedToken = tokenEpoch >= 0 && hasToken(subtask.agentName, subtask.endpointUrl);
+  const waitingOnLaunch = subtask.status === 'queued' && subtask.lastStep.startsWith('Waiting for');
+  const safeResultLinks = Array.from(
+    new Set(
+      subtask.resultLinks
+        .map((link) => sanitizeHttpsUrl(link))
+        .filter((link): link is string => Boolean(link)),
+    ),
+  );
 
   return (
     <div className="border border-slate-200 rounded-xl p-4">
@@ -103,17 +136,16 @@ function SubtaskCard({
       </div>
       <p className="mt-1 text-xs text-slate-600">
         {subtask.agentName}
-        {subtask.mode === 'mcp'
-          ? ' · MCP executor'
-          : subtask.mode === 'webhook'
-            ? ' · Webhook'
-            : subtask.mode === 'launch'
-              ? ' · Launch link'
-              : ''}
+        {subtask.mode === 'mcp' ? ' · MCP executor' : subtask.mode === 'launch' ? ' · Launch link' : ''}
       </p>
       <p className="mt-1 text-xs text-slate-500">{subtask.rationale}</p>
       <p className="mt-2 text-xs text-slate-700">
-        {elapsed ? `${elapsed} · ` : ''}
+        {subtask.startedAt != null && subtask.status === 'running' && (
+          <>
+            <ElapsedTime startedAt={subtask.startedAt} />
+            {' · '}
+          </>
+        )}
         {subtask.lastStep}
       </p>
 
@@ -132,12 +164,11 @@ function SubtaskCard({
         <ApprovalForm
           subtask={subtask}
           onApprove={(fields) => onApprove(batchId, subtask.id, fields)}
-          onReconfirm={(fields) => onReconfirm(batchId, subtask.id, fields)}
+          onReconfirm={() => onReconfirm(batchId, subtask.id)}
         />
       )}
 
-      {(subtask.blockKind === 'missing_token' ||
-        (subtask.authRequired && subtask.status === 'waiting_approval')) && (
+      {(subtask.blockKind === 'missing_token' || (subtask.authRequired && subtask.status === 'waiting_approval')) && (
         <TokenEditor
           agentName={subtask.agentName}
           endpointUrl={subtask.endpointUrl}
@@ -152,25 +183,14 @@ function SubtaskCard({
       )}
 
       <div className="mt-3 flex flex-wrap gap-2">
-        {subtask.launchUrl &&
-          (subtask.blockKind === 'launch' || subtask.blockKind === 'no_executor') && (
-            <button
-              type="button"
-              onClick={() => onOpenLaunch(batchId, subtask.id)}
-              className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer"
-            >
-              <span>{subtask.unblockAction || 'Open it for me'}</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </button>
-          )}
-        {subtask.blockKind === 'webhook' && subtask.endpointUrl && (
+        {subtask.launchUrl && (subtask.blockKind === 'launch' || subtask.blockKind === 'no_executor') && (
           <button
             type="button"
-            onClick={() => onDispatchWebhook(batchId, subtask.id)}
-            className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
+            onClick={() => onOpenLaunch(batchId, subtask.id)}
+            className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer"
           >
-            <Send className="w-3.5 h-3.5" />
-            <span>{subtask.unblockAction || `Send to ${subtask.agentName}`}</span>
+            <span>{subtask.unblockAction || 'Open it for me'}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
           </button>
         )}
         {subtask.blockKind === 'error' && (
@@ -182,7 +202,7 @@ function SubtaskCard({
             Try again
           </button>
         )}
-        {waitingOnDependency && (
+        {waitingOnLaunch && (
           <button
             type="button"
             onClick={() => onContinue(batchId, subtask.id)}
@@ -232,9 +252,7 @@ function SubtaskCard({
             className="h-8 px-2 bg-white border border-slate-300 rounded-lg"
           >
             {MONITOR_INTERVALS.map((interval) => (
-              <option key={interval.ms} value={interval.ms}>
-                {interval.label}
-              </option>
+              <option key={interval.ms} value={interval.ms}>{interval.label}</option>
             ))}
           </select>
           <span>
@@ -248,19 +266,12 @@ function SubtaskCard({
       {subtask.resultText && (
         <div className="mt-3 rounded-lg bg-slate-50 border border-slate-200 p-3">
           <p className="text-xs font-semibold text-slate-500">Result</p>
-          <p className="mt-1 text-sm text-slate-900 whitespace-pre-wrap break-words">
-            {subtask.resultText}
-          </p>
-          {subtask.resultLinks.length > 0 && (
+          <p className="mt-1 text-sm text-slate-900 whitespace-pre-wrap break-words">{subtask.resultText}</p>
+          {safeResultLinks.length > 0 && (
             <ul className="mt-2 space-y-1">
-              {subtask.resultLinks.map((link) => (
+              {safeResultLinks.map((link) => (
                 <li key={link}>
-                  <a
-                    href={link}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-xs font-medium text-blue-700 hover:text-blue-800 break-all"
-                  >
+                  <a href={link} target="_blank" rel="noopener noreferrer" className="text-xs font-medium text-blue-700 hover:text-blue-800 break-all">
                     {link}
                   </a>
                 </li>
@@ -280,8 +291,8 @@ function ApprovalForm({
   onReconfirm,
 }: {
   subtask: LiveSubtask;
-  onApprove: (fields: ApprovalFields) => void;
-  onReconfirm: (fields: ApprovalFields) => void;
+  onApprove: (fields: { item: string; total: string; address: string; recipient: string; message: string }) => void;
+  onReconfirm: () => void;
 }) {
   const approval = subtask.approval;
   const [item, setItem] = useState(approval?.item || '');
@@ -289,25 +300,15 @@ function ApprovalForm({
   const [address, setAddress] = useState(approval?.address || '');
   const [recipient, setRecipient] = useState(approval?.recipient || '');
   const [message, setMessage] = useState(approval?.message || subtask.instruction);
-
-  useEffect(() => {
-    setItem(approval?.item || '');
-    setTotal(approval?.total || '');
-    setAddress(approval?.address || '');
-    setRecipient(approval?.recipient || '');
-    setMessage(approval?.message || subtask.instruction);
-  }, [subtask.id]);
-
   if (!approval) return null;
   const spend = subtask.approvalReason === 'spend';
-  const currentFields = (): ApprovalFields => ({ item, total, address, recipient, message });
 
   return (
     <form
       className="mt-3 grid gap-2"
       onSubmit={(event) => {
         event.preventDefault();
-        onApprove(currentFields());
+        onApprove({ item, total, address, recipient, message });
       }}
     >
       <p className="text-xs font-semibold text-amber-800">
@@ -317,31 +318,19 @@ function ApprovalForm({
       </p>
       {spend ? (
         <>
-          <Field label="Item" name="item" value={item} onChange={setItem} />
-          <Field
-            label="Total price"
-            name="total"
-            inputMode="decimal"
-            value={total}
-            onChange={setTotal}
-            placeholder="25.00"
-          />
-          <Field
-            label="Delivery address"
-            name="address"
-            autoComplete="street-address"
-            value={address}
-            onChange={setAddress}
-          />
-          {approval.cap != null && <p className="text-xs text-slate-600">Price cap ${approval.cap}</p>}
+          <Field label="Item" value={item} onChange={setItem} />
+          <Field label="Total price" value={total} onChange={setTotal} placeholder="25.00" />
+          <Field label="Delivery address" value={address} onChange={setAddress} />
+          {approval.cap != null && (
+            <p className="text-xs text-slate-600">Price cap ${approval.cap}</p>
+          )}
         </>
       ) : (
         <>
-          <Field label="Recipient" name="recipient" value={recipient} onChange={setRecipient} />
+          <Field label="Recipient" value={recipient} onChange={setRecipient} />
           <label className="text-xs font-semibold text-slate-700">
             Message
             <textarea
-              name="message"
               value={message}
               onChange={(event) => setMessage(event.target.value)}
               rows={3}
@@ -350,22 +339,15 @@ function ApprovalForm({
           </label>
         </>
       )}
-      {approval.notice && (
-        <p role="alert" className="text-xs text-red-700">
-          {approval.notice}
-        </p>
-      )}
+      <InlineFeedback variant="error" layout="text" message={approval.notice} />
       <div className="flex flex-wrap gap-2">
-        <button
-          type="submit"
-          className="h-8 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer"
-        >
+        <button type="submit" className="h-8 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer">
           Approve
         </button>
         {subtask.blockKind === 'over_cap' && (
           <button
             type="button"
-            onClick={() => onReconfirm(currentFields())}
+            onClick={onReconfirm}
             className="h-8 px-3 text-xs font-semibold text-white bg-amber-700 rounded-lg cursor-pointer"
           >
             Confirm the new total
@@ -390,17 +372,11 @@ function TokenEditor({
   onRemove: (agentName: string, endpointUrl: string) => void;
 }) {
   const [draft, setDraft] = useState('');
-  const [tokenError, setTokenError] = useState<string | null>(null);
   return (
     <form
       className="mt-3 grid gap-2"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!draft.trim()) {
-          setTokenError('Paste a non-empty Bearer token before saving.');
-          return;
-        }
-        setTokenError(null);
         onSave(agentName, endpointUrl, draft);
         setDraft('');
       }}
@@ -409,27 +385,15 @@ function TokenEditor({
         {agentName} bearer token
         <input
           type="password"
-          name="mcp_token"
           autoComplete="off"
           value={draft}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            if (tokenError) setTokenError(null);
-          }}
+          onChange={(event) => setDraft(event.target.value)}
           placeholder={saved ? 'Replace the saved token' : 'Paste the token here'}
           className="mt-1 w-full h-9 px-3 text-sm font-normal border border-slate-300 rounded-lg"
         />
       </label>
-      {tokenError && (
-        <p role="alert" className="text-xs text-red-700">
-          {tokenError}
-        </p>
-      )}
       <div className="flex items-end gap-2">
-        <button
-          type="submit"
-          className="h-9 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer"
-        >
+        <button type="submit" className="h-9 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer">
           Save token
         </button>
         {saved && (
@@ -443,9 +407,7 @@ function TokenEditor({
         )}
       </div>
       <p className="text-[11px] text-slate-500 sm:col-span-2">
-        {saved
-          ? 'A token is saved for this account session and is not shown again.'
-          : 'Used for discovery and calls only. It is never shown again after you save it.'}
+        {saved ? 'A token is saved for this session and is not shown again.' : 'Used for discovery and calls only. It is never shown again after you save it.'}
       </p>
     </form>
   );
@@ -453,28 +415,19 @@ function TokenEditor({
 
 function Field({
   label,
-  name,
   value,
   onChange,
   placeholder,
-  inputMode,
-  autoComplete,
 }: {
   label: string;
-  name: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
-  inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
-  autoComplete?: string;
 }) {
   return (
     <label className="text-xs font-semibold text-slate-700">
       {label}
       <input
-        name={name}
-        inputMode={inputMode}
-        autoComplete={autoComplete}
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
@@ -486,7 +439,6 @@ function Field({
 
 function chipClass(subtask: LiveSubtask): string {
   if (subtask.blockKind === 'launch') return 'text-violet-800 bg-violet-50';
-  if (subtask.blockKind === 'webhook') return 'text-emerald-800 bg-emerald-50';
   if (subtask.status === 'done') return 'text-emerald-800 bg-emerald-50';
   if (subtask.status === 'running' || subtask.status === 'monitoring') return 'text-blue-800 bg-blue-50';
   if (subtask.status === 'waiting_approval') return 'text-amber-800 bg-amber-50';

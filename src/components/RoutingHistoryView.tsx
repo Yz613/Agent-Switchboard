@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
-import { formatRecordTime } from '../lib/workspaceStore';
 import { RoutingLogRecord, TaskPriority } from '../types';
 
 interface RoutingHistoryViewProps {
@@ -11,8 +10,17 @@ interface RoutingHistoryViewProps {
   onGoToRouter: () => void;
 }
 
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 function formatLogTime(log: RoutingLogRecord): string {
-  return formatRecordTime(log.createdAt);
+  const date = log.createdAt?.toDate();
+  if (!date) return 'Just now';
+  return LOG_TIME_FORMATTER.format(date);
 }
 
 export function RoutingHistoryView({

@@ -1,13 +1,15 @@
 import {
   AgentAccentColor,
+  AgentConnectionTestResult,
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
   ProviderStatusMap,
   TaskPriority,
   TaskRunRecord,
-} from '../types.ts';
-import { ROUTING_GUIDANCE } from './routingGuidance.ts';
+} from '../types';
+import { openHubStream } from './hubStream';
+import { ROUTING_GUIDANCE } from './routingGuidance';
 
 export interface ConnectorPreset {
   id: string;
@@ -117,7 +119,7 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
     category: 'assistant',
     agent: {
       name: 'Grokbot',
-      tagline: 'Fast answers and a second opinion. Opens grok.com; nothing returns here.',
+      tagline: 'Fast answers and a second opinion. Replies here with an xAI API key; otherwise opens grok.com.',
       description: ROUTING_GUIDANCE.grokbot,
       capabilities: ['Fast Answers', 'Brainstorming', 'Second Opinion'],
       availability: 'available',
@@ -125,6 +127,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'slate',
       endpointUrl: 'https://grok.com/?q={{prompt}}',
       connectionType: 'web_launch',
+      provider: 'xai',
+      model: 'grok-3-mini',
     },
   },
   {
@@ -150,6 +154,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'emerald',
       endpointUrl: 'https://chatgpt.com/?q={{prompt}}',
       connectionType: 'web_launch',
+      provider: 'openai',
+      model: 'gpt-4o-mini',
     },
   },
   {
@@ -175,6 +181,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'amber',
       endpointUrl: 'https://claude.ai/new?q={{prompt}}',
       connectionType: 'web_launch',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-20250514',
     },
   },
   {
@@ -200,6 +208,8 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
       accentColor: 'blue',
       endpointUrl: 'https://gemini.google.com/app',
       connectionType: 'web_launch',
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
     },
   },
   {
@@ -307,6 +317,9 @@ export const ONE_CLICK_CONNECTORS: ConnectorPreset[] = [
 export function resolveConnectionType(
   agent: Pick<AgentRecord, 'endpointUrl' | 'connectionType'>,
 ): AgentConnectionType {
+  if (agent.connectionType === 'api') {
+    return 'api';
+  }
   if (!agent.endpointUrl || !agent.endpointUrl.trim()) {
     return 'none';
   }
@@ -380,14 +393,9 @@ export async function dispatchToAgentWebhook(params: {
   const response = await fetch('/api/dispatch-webhook', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
     body: JSON.stringify(params),
   });
-  const data = (await response.json().catch(() => ({}))) as {
-    ok?: boolean;
-    message?: string;
-    error?: string;
-  };
+  const data = (await response.json()) as { ok?: boolean; message?: string; error?: string };
   if (!response.ok || !data.ok) {
     throw new Error(data.error || 'Webhook delivery failed.');
   }
@@ -410,10 +418,9 @@ export async function inspectMcpServer(
   const response = await fetch('/api/mcp/discover', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
     body: JSON.stringify({ endpointUrl: serverUrl, token: authToken || undefined }),
   });
-  const data = (await response.json().catch(() => ({}))) as {
+  const data = (await response.json()) as {
     ok?: boolean;
     serverName?: string;
     serverVersion?: string;
@@ -442,7 +449,6 @@ export async function callMcpTool(params: {
   const response = await fetch('/api/mcp/call', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
     body: JSON.stringify({
       endpointUrl: params.serverUrl,
       toolName: params.toolName,
@@ -450,18 +456,56 @@ export async function callMcpTool(params: {
       token: params.authToken || undefined,
     }),
   });
-  const data = (await response.json().catch(() => ({}))) as {
-    ok?: boolean;
-    output?: string;
-    text?: string;
-    error?: string;
-  };
-  if (!response.ok) {
+  const data = (await response.json()) as { ok?: boolean; text?: string; output?: string; error?: string };
+  if (!response.ok || !data.ok) {
     throw new Error(data.error || 'MCP tool call failed.');
   }
   return {
     ok: Boolean(data.ok),
-    output: data.output || data.text || '',
+    output: data.text || data.output || '',
+  };
+}
+
+export async function testAgentConnection(params: {
+  agent: Pick<AgentRecord, 'id' | 'name' | 'endpointUrl' | 'connectionType' | 'provider' | 'model'>;
+  apiKey?: string;
+  mcpToken?: string;
+  providerKeys?: {
+    gemini?: string;
+    openai?: string;
+    anthropic?: string;
+    xai?: string;
+    ollamaUrl?: string;
+  };
+}): Promise<AgentConnectionTestResult> {
+  const response = await fetch('/api/agents/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent: {
+        id: params.agent.id,
+        name: params.agent.name,
+        endpointUrl: params.agent.endpointUrl,
+        connectionType: resolveConnectionType(params.agent),
+        provider: params.agent.provider,
+        model: params.agent.model,
+      },
+      apiKey: params.apiKey,
+      mcpToken: params.mcpToken,
+      providerKeys: params.providerKeys,
+    }),
+  });
+  const data = (await response.json().catch(() => ({}))) as Partial<AgentConnectionTestResult> & {
+    error?: string;
+  };
+  return {
+    ok: Boolean(response.ok && data.ok),
+    connectionType: data.connectionType ?? resolveConnectionType(params.agent),
+    provider: data.provider,
+    model: data.model,
+    latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : 0,
+    message: data.message || data.error || (response.ok ? 'Connection verified.' : 'Connection test failed.'),
+    tools: Array.isArray(data.tools) ? data.tools : undefined,
   };
 }
 
@@ -522,10 +566,121 @@ export function parseMcpConfigSnippet(
   }
 }
 
-export function findMatchingAgentForPreset(
+export type RecommendationSubtaskKind =
+  | 'jobs'
+  | 'news'
+  | 'purchase'
+  | 'message'
+  | 'writing'
+  | 'general';
+
+export interface PresetRecommendation {
+  preset: ConnectorPreset;
+  score: number;
+  matchedCapabilities: string[];
+  protocolLabel: 'MCP' | 'Launch link';
+  host: string;
+  reason: string;
+}
+
+type RecommendationDomain =
+  | 'jobs'
+  | 'news'
+  | 'purchase'
+  | 'errand'
+  | 'writing'
+  | 'research'
+  | 'general';
+
+interface PresetRoutingProfile {
+  domains: RecommendationDomain[];
+  secondaryKinds?: RecommendationSubtaskKind[];
+  preference?: Partial<Record<RecommendationSubtaskKind, number>>;
+}
+
+const PRESET_ROUTING_PROFILES: Record<string, PresetRoutingProfile> = {
+  fo: {
+    domains: ['purchase', 'errand'],
+    preference: { purchase: 30, message: 30 },
+  },
+  himalayas: {
+    domains: ['jobs'],
+    preference: { jobs: 25 },
+  },
+  'rss-news': {
+    domains: ['news'],
+    preference: { news: 25 },
+  },
+  zinc: {
+    domains: ['purchase'],
+    preference: { purchase: 10 },
+  },
+  muse: {
+    domains: ['writing', 'research'],
+    secondaryKinds: ['message'],
+    preference: { writing: 25, general: 5 },
+  },
+  grok: {
+    domains: ['research', 'general'],
+    secondaryKinds: ['news'],
+    preference: { general: 20, writing: 5 },
+  },
+  chatgpt: {
+    domains: ['general', 'writing', 'research'],
+    secondaryKinds: ['message', 'jobs'],
+    preference: { general: 16, writing: 10 },
+  },
+  claude: {
+    domains: ['writing', 'research', 'general'],
+    secondaryKinds: ['message'],
+    preference: { writing: 18, general: 8 },
+  },
+  gemini: {
+    domains: ['research', 'general'],
+    secondaryKinds: ['news'],
+    preference: { general: 12 },
+  },
+  perplexity: {
+    domains: ['research', 'general'],
+    secondaryKinds: ['jobs', 'news', 'purchase'],
+    preference: { jobs: 10, news: 12, purchase: 6, general: 10 },
+  },
+  copilot: {
+    domains: ['general'],
+    preference: { general: 4 },
+  },
+  notion: {
+    domains: ['writing', 'general'],
+    preference: { writing: 6, general: 4 },
+  },
+  linear: {
+    domains: ['general'],
+    preference: { general: 2 },
+  },
+};
+
+const RECOMMENDATION_KIND_DOMAIN: Record<RecommendationSubtaskKind, RecommendationDomain> = {
+  jobs: 'jobs',
+  news: 'news',
+  purchase: 'purchase',
+  message: 'errand',
+  writing: 'writing',
+  general: 'general',
+};
+
+const CAPABILITY_KIND_PATTERNS: Record<RecommendationSubtaskKind, RegExp> = {
+  jobs: /job|remote|role|listing|career|research|discovery/i,
+  news: /news|rss|feed|research|summary|fact/i,
+  purchase: /purchase|order|amazon|price|cap|vendor|comparison/i,
+  message: /email|phone|call|book|errand|draft/i,
+  writing: /writ|draft|editorial|doc|synth|memo|advice|summary/i,
+  general: /reason|answer|brainstorm|research|analysis|plan|second opinion/i,
+};
+
+export function findMatchingAgentForPreset<T extends Pick<AgentRecord, 'id' | 'name'>>(
   preset: ConnectorPreset,
-  agents: AgentRecord[],
-): AgentRecord | undefined {
+  agents: T[],
+): T | undefined {
   return agents.find((agent) => {
     const lowerName = agent.name.trim().toLowerCase();
     const lowerId = agent.id.trim().toLowerCase();
@@ -537,6 +692,96 @@ export function findMatchingAgentForPreset(
   });
 }
 
+export function recommendPresetsForSubtask(
+  kind: RecommendationSubtaskKind,
+  instruction: string,
+  connectedAgents: Array<{
+    id: string;
+    name: string;
+    endpointUrl?: string;
+    connectionType?: AgentConnectionType;
+  }>,
+  limit = 3,
+): PresetRecommendation[] {
+  const domain = RECOMMENDATION_KIND_DOMAIN[kind];
+  const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
+  const instructionTokens = instruction
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3);
+
+  const scored: PresetRecommendation[] = [];
+
+  for (const preset of ONE_CLICK_CONNECTORS) {
+    const existing = findMatchingAgentForPreset(preset, connectedAgents);
+    if (
+      existing &&
+      resolveConnectionType({
+        endpointUrl: existing.endpointUrl || '',
+        connectionType: existing.connectionType,
+      }) !== 'none'
+    ) {
+      continue;
+    }
+
+    const profile = PRESET_ROUTING_PROFILES[preset.id] ?? { domains: ['general'] };
+    const directDomainHit =
+      profile.domains.includes(domain) ||
+      (kind === 'general' && (profile.domains.includes('general') || profile.domains.includes('research')));
+    const secondaryHit = Boolean(profile.secondaryKinds?.includes(kind));
+
+    if (!directDomainHit && !secondaryHit) {
+      continue;
+    }
+
+    let score = directDomainHit ? 60 : 20;
+    const isMcp = preset.agent.connectionType === 'mcp';
+    const isLaunch = preset.agent.connectionType === 'web_launch';
+
+    if (toolKind) {
+      if (isMcp) score += 30;
+      else if (!directDomainHit) score -= 5;
+    } else {
+      if (isLaunch) score += 20;
+    }
+
+    score += profile.preference?.[kind] ?? 0;
+
+    const searchable = `${preset.agent.name} ${preset.agent.tagline} ${preset.agent.description} ${preset.agent.capabilities.join(' ')}`.toLowerCase();
+    let keywordBonus = 0;
+    for (const token of instructionTokens) {
+      if (searchable.includes(token)) {
+        keywordBonus += 2;
+        if (keywordBonus >= 8) break;
+      }
+    }
+    score += keywordBonus;
+
+    if (score <= 0) continue;
+
+    const pattern = CAPABILITY_KIND_PATTERNS[kind];
+    const matched = preset.agent.capabilities.filter((cap) => pattern.test(cap));
+    const matchedCapabilities = (matched.length > 0 ? matched : preset.agent.capabilities).slice(0, 2);
+
+    scored.push({
+      preset,
+      score,
+      matchedCapabilities,
+      protocolLabel: isMcp ? 'MCP' : 'Launch link',
+      host: getHostDisplay(preset.agent.endpointUrl),
+      reason: directDomainHit
+        ? isMcp
+          ? `Runs ${kind} subtasks directly via MCP.`
+          : `Covers ${kind} subtasks via launch link.`
+        : `Helpful fallback for ${kind} discovery.`,
+    });
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || a.preset.agent.name.localeCompare(b.preset.agent.name))
+    .slice(0, limit);
+}
+
 export async function startTaskRun(params: {
   taskId: string;
   taskTitle: string;
@@ -544,16 +789,33 @@ export async function startTaskRun(params: {
   priority: TaskPriority;
   matchScore?: number;
   launchedInBrowser?: boolean;
+  apiKey?: string;
   mcpToken?: string;
+  providerKeys?: {
+    gemini?: string;
+    openai?: string;
+    anthropic?: string;
+    xai?: string;
+    ollamaUrl?: string;
+  };
   agent: Pick<
     AgentRecord,
-    'id' | 'name' | 'tagline' | 'description' | 'capabilities' | 'endpointUrl' | 'connectionType' | 'maxConcurrentTasks'
+    | 'id'
+    | 'name'
+    | 'tagline'
+    | 'description'
+    | 'capabilities'
+    | 'endpointUrl'
+    | 'connectionType'
+    | 'maxConcurrentTasks'
+    | 'provider'
+    | 'model'
+    | 'systemPrompt'
   >;
 }): Promise<TaskRunRecord> {
   const response = await fetch('/api/run-task', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
     body: JSON.stringify({
       taskId: params.taskId,
       taskTitle: params.taskTitle,
@@ -561,7 +823,9 @@ export async function startTaskRun(params: {
       priority: params.priority,
       matchScore: params.matchScore,
       launchedInBrowser: params.launchedInBrowser,
+      apiKey: params.apiKey,
       mcpToken: params.mcpToken,
+      providerKeys: params.providerKeys,
       agent: {
         id: params.agent.id,
         name: params.agent.name,
@@ -571,10 +835,13 @@ export async function startTaskRun(params: {
         endpointUrl: params.agent.endpointUrl,
         connectionType: resolveConnectionType(params.agent),
         maxConcurrentTasks: params.agent.maxConcurrentTasks,
+        provider: params.agent.provider,
+        model: params.agent.model,
+        systemPrompt: params.agent.systemPrompt,
       },
     }),
   });
-  const data = (await response.json().catch(() => ({}))) as { run?: TaskRunRecord; error?: string };
+  const data = (await response.json()) as { run?: TaskRunRecord; error?: string };
   if (!response.ok || !data.run) {
     throw new Error(data.error || 'Failed to start agent run.');
   }
@@ -584,148 +851,40 @@ export async function startTaskRun(params: {
 export async function cancelTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
-    credentials: 'include',
   });
   if (!response.ok) return null;
-  const data = (await response.json().catch(() => ({}))) as { run?: TaskRunRecord };
+  const data = (await response.json()) as { run?: TaskRunRecord };
   return data.run ?? null;
 }
 
 export function subscribeToRunStream(handlers: {
   onSnapshot: (runs: TaskRunRecord[], providers: ProviderStatusMap) => void;
   onRunUpdate: (run: TaskRunRecord) => void;
-  onRunChunk?: (taskId: string, output: string) => void;
 }): () => void {
-  let source: EventSource | null = null;
-  let socket: WebSocket | null = null;
-  let closed = false;
-
-  const connect = () => {
-    if (closed) return;
-    // Try Durable Object WebSocket for real-time token streaming & cross-tab push
-    if (!socket && typeof window !== 'undefined' && typeof WebSocket !== 'undefined') {
-      try {
-        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${wsProto}//${window.location.host}/api/live`);
-        socket = ws;
-        ws.addEventListener('message', (event) => {
-          try {
-            const msg = JSON.parse(String(event.data)) as { event?: string; data?: Record<string, unknown> };
-            if (msg.event === 'run_update' && msg.data?.run) {
-              handlers.onRunUpdate(msg.data.run as TaskRunRecord);
-            } else if (
-              msg.event === 'run_chunk' &&
-              typeof msg.data?.taskId === 'string' &&
-              typeof msg.data?.output === 'string'
-            ) {
-              handlers.onRunChunk?.(msg.data.taskId, msg.data.output);
-            }
-          } catch {
-            // Ignore malformed frame
-          }
-        });
-        ws.addEventListener('close', () => {
-          if (socket === ws) socket = null;
-        });
-        ws.addEventListener('error', () => {
-          ws.close();
-        });
-      } catch {
-        socket = null;
-      }
-    }
-
-    if (source) return;
-    const next = new EventSource('/api/runs/stream', { withCredentials: true });
-    source = next;
-
-    next.addEventListener('snapshot', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent).data) as {
-          runs?: TaskRunRecord[];
-          providers?: ProviderStatusMap;
-        };
-        handlers.onSnapshot(
-          Array.isArray(payload.runs) ? payload.runs : [],
-          payload.providers ?? {
-            gemini: false,
-            openai: false,
-            anthropic: false,
-            xai: false,
-            ollama: false,
-          },
-        );
-      } catch {
-        // Ignore malformed SSE frame
-      }
-    });
-
-    next.addEventListener('run_update', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent).data) as { run?: TaskRunRecord };
-        if (payload.run) {
-          handlers.onRunUpdate(payload.run);
-        }
-      } catch {
-        // Ignore malformed SSE frame
-      }
-    });
-
-    next.addEventListener('run_chunk', (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent).data) as {
-          taskId?: string;
-          output?: string;
-        };
-        if (payload.taskId && typeof payload.output === 'string') {
-          handlers.onRunChunk?.(payload.taskId, payload.output);
-        }
-      } catch {
-        // Ignore malformed SSE frame
-      }
-    });
-  };
-
-  const disconnect = () => {
-    if (source) {
-      source.close();
-      source = null;
-    }
-    if (socket) {
-      socket.close();
-      socket = null;
-    }
-  };
-
-  const onVisibilityChange = () => {
-    if (typeof document === 'undefined') return;
-    if (document.visibilityState === 'hidden') {
-      disconnect();
-    } else {
-      connect();
-    }
-  };
-
-  connect();
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onVisibilityChange);
-  }
-
-  return () => {
-    closed = true;
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    }
-    disconnect();
-  };
+  return openHubStream('runs', {
+    snapshot: (data) => {
+      const payload = (data ?? {}) as { runs?: TaskRunRecord[]; providers?: ProviderStatusMap };
+      handlers.onSnapshot(
+        Array.isArray(payload.runs) ? payload.runs : [],
+        payload.providers ?? {
+          gemini: false,
+          openai: false,
+          anthropic: false,
+          xai: false,
+          ollama: false,
+        },
+      );
+    },
+    run_update: (data) => {
+      const payload = data as { run?: TaskRunRecord };
+      if (payload?.run) handlers.onRunUpdate(payload.run);
+    },
+  });
 }
 
 export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {
-  const response = await fetch('/api/runs', { credentials: 'include' });
-  const data = (await response.json().catch(() => ({}))) as {
-    runs?: TaskRunRecord[];
-    hasGeminiKey?: boolean;
-  };
+  const response = await fetch('/api/runs');
+  const data = (await response.json()) as { runs?: TaskRunRecord[]; hasGeminiKey?: boolean };
   if (!response.ok) {
     throw new Error('Failed to fetch task runs.');
   }
@@ -735,13 +894,24 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
   };
 }
 
+export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
+  if (response.status === 404) {
+    return null;
+  }
+  const data = (await response.json()) as { run?: TaskRunRecord; error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || 'Failed to fetch task run details.');
+  }
+  return data.run ?? null;
+}
+
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
     method: 'POST',
-    credentials: 'include',
   });
   if (!response.ok) return null;
-  const data = (await response.json().catch(() => ({}))) as { run?: TaskRunRecord };
+  const data = (await response.json()) as { run?: TaskRunRecord };
   return data.run ?? null;
 }
 

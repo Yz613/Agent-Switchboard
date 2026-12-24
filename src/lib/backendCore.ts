@@ -1,8 +1,90 @@
-import { parsePublicHttpsUrl, readBoundedText, redactSecrets } from './publicUrl.ts';
 import type { AgentRoutingInput, OverrideHint } from './routingEngine.ts';
 import { routeLocally, routeWithGeminiDecision } from './routingEngine.ts';
-import { callMcpTool, discoverMcpTools } from './mcpProxy.ts';
-import { buildToolArguments, pickTool } from './switchboardRouter.ts';
+
+const BLOCKED_HOSTS = new Set([
+  'localhost',
+  'localhost.localdomain',
+  '0.0.0.0',
+  '::',
+  '::1',
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+  '169.254.169.254',
+  '100.100.100.200',
+]);
+
+function isPrivateIpv4(a: number, b: number, c: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+export function parsePublicHttpsUrlEdge(
+  raw: string,
+): { ok: true; url: URL } | { ok: false; error: string } {
+  const value = raw.trim();
+  if (!value || value.length > 500) {
+    return { ok: false, error: 'A public https URL is required.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return { ok: false, error: 'That URL is not valid.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only public https endpoints can be called from Switchboard.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Put credentials in the token field, not in the URL.' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (
+    !host ||
+    BLOCKED_HOSTS.has(host) ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    /^\d+$/.test(host) ||
+    /^0x[0-9a-f]+$/.test(host)
+  ) {
+    return { ok: false, error: 'Private network and localhost targets are not reachable from Switchboard.' };
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number);
+    if (a > 255 || b > 255 || c > 255 || d > 255 || isPrivateIpv4(a, b, c)) {
+      return { ok: false, error: 'Private network and localhost targets are not reachable from Switchboard.' };
+    }
+  }
+  if (host.includes(':')) {
+    const clean = host.split('%')[0];
+    if (
+      clean === '::1' ||
+      clean === '::' ||
+      /^f[cd][0-9a-f]{2}:/.test(clean) ||
+      /^fe[89ab][0-9a-f]:/.test(clean) ||
+      clean.startsWith('::ffff:')
+    ) {
+      return { ok: false, error: 'Private network and localhost targets are not reachable from Switchboard.' };
+    }
+  }
+  return { ok: true, url: parsed };
+}
+
+function redactSecrets(message: string, secret?: string): string {
+  let out = message;
+  if (secret && secret.length > 0) out = out.split(secret).join('[token]');
+  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, 400);
+}
 
 export const SESSION_COOKIE = 'sb_cf_session';
 export const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
@@ -88,6 +170,38 @@ const MAX_WEBHOOK_RESPONSE_BYTES = 32 * 1024;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const jwksCache = new Map<string, { fetchedAt: number; keys: JsonWebKey[] }>();
+
+async function readBoundedText(response: Response, maxBytes = 512 * 1024): Promise<string> {
+  if (!response.body) {
+    const text = await response.text();
+    return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let result = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        const remaining = Math.max(0, maxBytes - totalBytes);
+        if (remaining > 0) {
+          result += decoder.decode(value.subarray(0, remaining), { stream: false });
+        }
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      totalBytes += value.byteLength;
+      result += decoder.decode(value, { stream: true });
+    }
+    result += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+  return result;
+}
 
 // --- UTF-8 safe Base64URL helpers ---
 
@@ -892,8 +1006,8 @@ export async function dispatchWebhookSafe(params: {
   signal?: AbortSignal;
   onRetry?: (attempt: number, status: number) => void;
 }): Promise<{ ok: true; statusCode: number; message: string; responseBody: string } | { ok: false; status: number; error: string }> {
-  const checked = parsePublicHttpsUrl(params.endpointUrl);
-  if (!checked.ok) {
+  const checked = parsePublicHttpsUrlEdge(params.endpointUrl);
+  if ('error' in checked) {
     return { ok: false, status: 400, error: checked.error };
   }
 
@@ -970,40 +1084,6 @@ export async function dispatchWebhookSafe(params: {
     const msg = err instanceof Error ? err.message : 'Unable to reach webhook endpoint.';
     return { ok: false, status: 502, error: `Webhook delivery failed: ${msg}` };
   }
-}
-
-// --- MCP Execution inside /api/run-task ---
-
-export async function executeMcpRun(params: {
-  endpointUrl: string;
-  token?: string;
-  prompt: string;
-  agentName: string;
-  onLog?: (msg: string) => void;
-}): Promise<string> {
-  params.onLog?.(`Discovering MCP tools on ${params.agentName}...`);
-  const discovered = await discoverMcpTools({
-    endpointUrl: params.endpointUrl,
-    token: params.token,
-  });
-  if (!discovered.ok) {
-    throw new Error(discovered.error);
-  }
-  const tool = pickTool(discovered.tools, 'general', params.prompt);
-  if (!tool) {
-    throw new Error(`${params.agentName} did not advertise any callable MCP tools.`);
-  }
-  params.onLog?.(`Calling MCP tool ${tool.name}...`);
-  const args = buildToolArguments(params.prompt, 'general', [{ label: 'Request', value: params.prompt }], tool.inputSchema);
-  const called = await callMcpTool({
-    endpointUrl: params.endpointUrl,
-    token: params.token,
-    toolName: tool.name,
-    arguments: args,
-  });
-  if (!called.ok) throw new Error(called.error);
-  if (called.isError) throw new Error(called.text || 'MCP tool reported an error.');
-  return called.text || `MCP tool ${tool.name} completed without text output.`;
 }
 
 // --- Shared Request Sanitization & Hybrid Routing ---

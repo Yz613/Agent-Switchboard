@@ -1,20 +1,29 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { Check, Plus, Send, Trash2, X } from 'lucide-react';
+import { InlineFeedback } from './InlineFeedback';
 import {
   ONE_CLICK_CONNECTORS,
-  dispatchToAgentWebhook,
   resolveConnectionType,
+  testAgentConnection,
 } from '../lib/agentConnectors';
+import {
+  DEFAULT_PROVIDER_ENDPOINTS,
+  DEFAULT_PROVIDER_MODELS,
+  readProviderKeys,
+} from '../lib/agentKeys';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
 import {
   AgentAccentColor,
+  AgentApiProvider,
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
   AvailabilityStatus,
 } from '../types';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 interface AgentModalProps {
+  uid?: string;
   isOpen: boolean;
   editingAgent: AgentRecord | null;
   activeTaskCount: number;
@@ -33,11 +42,15 @@ const DEFAULT_VALUES: AgentFormValues = {
   accentColor: 'blue',
   endpointUrl: '',
   connectionType: 'none',
+  provider: undefined,
+  model: '',
+  systemPrompt: '',
 };
 
 const COLOR_OPTIONS: AgentAccentColor[] = ['blue', 'emerald', 'amber', 'violet', 'rose', 'slate'];
 
 export function AgentModal({
+  uid = '',
   isOpen,
   editingAgent,
   activeTaskCount,
@@ -45,28 +58,15 @@ export function AgentModal({
   onSave,
   onDelete,
 }: AgentModalProps) {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const pressedOutsideRef = useRef(false);
+  const monogramLabelId = useId();
   const [form, setForm] = useState<AgentFormValues>(DEFAULT_VALUES);
   const [capabilityInput, setCapabilityInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
   const [testNotice, setTestNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (isOpen) {
-      if (!dialog.open) {
-        dialog.showModal();
-      }
-    } else if (dialog.open) {
-      dialog.close();
-    }
-  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -81,6 +81,9 @@ export function AgentModal({
         accentColor: editingAgent.accentColor,
         endpointUrl: editingAgent.endpointUrl || '',
         connectionType: resolveConnectionType(editingAgent),
+        provider: editingAgent.provider,
+        model: editingAgent.model || '',
+        systemPrompt: editingAgent.systemPrompt || '',
       });
     } else {
       setForm(DEFAULT_VALUES);
@@ -91,15 +94,7 @@ export function AgentModal({
     setError(null);
   }, [isOpen, editingAgent]);
 
-  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement) => {
-    const rect = dialog.getBoundingClientRect();
-    return (
-      e.clientX < rect.left ||
-      e.clientX > rect.right ||
-      e.clientY < rect.top ||
-      e.clientY > rect.bottom
-    );
-  };
+  if (!isOpen) return null;
 
   const addCapability = () => {
     const cleaned = capabilityInput.trim().slice(0, 40);
@@ -122,26 +117,35 @@ export function AgentModal({
     }));
   };
 
-  const handleTestWebhook = async () => {
-    const trimmed = form.endpointUrl.trim();
-    if (!trimmed) {
-      setError('Enter an HTTPS webhook URL to test.');
-      return;
-    }
-    setTestingWebhook(true);
+  const handleTestConnection = async () => {
+    setTestingConn(true);
     setError(null);
     setTestNotice(null);
     try {
-      const res = await dispatchToAgentWebhook({
-        endpointUrl: trimmed,
-        agentName: form.name.trim() || 'Assistant Agent',
-        isTest: true,
+      const provider = form.provider || 'openai';
+      const res = await testAgentConnection({
+        agent: {
+          id: editingAgent?.id || 'modal_test',
+          name: form.name.trim() || 'Assistant Agent',
+          endpointUrl:
+            form.connectionType === 'api'
+              ? form.endpointUrl.trim() || DEFAULT_PROVIDER_ENDPOINTS[provider]
+              : form.endpointUrl.trim(),
+          connectionType: form.connectionType === 'none' ? 'api' : form.connectionType,
+          provider: form.connectionType === 'api' ? provider : undefined,
+          model: form.connectionType === 'api' ? form.model?.trim() || DEFAULT_PROVIDER_MODELS[provider] : undefined,
+        },
+        providerKeys: uid ? readProviderKeys(uid) : undefined,
       });
-      setTestNotice(res.message);
+      if (res.ok) {
+        setTestNotice(`${res.message}${res.latencyMs ? ` (${res.latencyMs}ms)` : ''}`);
+      } else {
+        setError(res.message);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Webhook test failed.');
+      setError(err instanceof Error ? err.message : 'Connection test failed.');
     } finally {
-      setTestingWebhook(false);
+      setTestingConn(false);
     }
   };
 
@@ -171,7 +175,36 @@ export function AgentModal({
     }
 
     const cleanUrl = form.endpointUrl.trim();
-    let resolvedType: AgentConnectionType = 'none';
+    let resolvedType: AgentConnectionType = form.connectionType;
+
+    if (resolvedType === 'api') {
+      const provider = form.provider || 'openai';
+      const fallbackUrl = cleanUrl || DEFAULT_PROVIDER_ENDPOINTS[provider];
+      setSaving(true);
+      setError(null);
+      try {
+        await onSave(
+          {
+            ...form,
+            capabilities: mergedCaps,
+            endpointUrl: fallbackUrl,
+            connectionType: 'api',
+            provider,
+            model: form.model?.trim() || DEFAULT_PROVIDER_MODELS[provider],
+            systemPrompt: form.systemPrompt?.trim() || undefined,
+          },
+          editingAgent?.id,
+        );
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save agent.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    resolvedType = 'none';
     if (cleanUrl) {
       try {
         const parsed = new URL(cleanUrl.replaceAll('{{prompt}}', 'test'));
@@ -183,11 +216,12 @@ export function AgentModal({
           setError('Agent URL must start with https:// or http://.');
           return;
         }
-        resolvedType = form.connectionType === 'webhook'
-          ? 'webhook'
-          : form.connectionType === 'mcp'
-            ? 'mcp'
-            : 'web_launch';
+        resolvedType =
+          form.connectionType === 'webhook'
+            ? 'webhook'
+            : form.connectionType === 'mcp'
+              ? 'mcp'
+              : 'web_launch';
       } catch {
         setError('Enter a valid URL (e.g., https://grok.com/?q={{prompt}}) or leave it blank.');
         return;
@@ -203,6 +237,7 @@ export function AgentModal({
           capabilities: mergedCaps,
           endpointUrl: cleanUrl,
           connectionType: resolvedType,
+          systemPrompt: form.systemPrompt?.trim() || undefined,
         },
         editingAgent?.id,
       );
@@ -228,41 +263,23 @@ export function AgentModal({
     }
   };
 
+  const activeConnTab = form.connectionType === 'none' ? 'api' : form.connectionType;
+
   return (
-    <dialog
-      ref={dialogRef}
-      {...({ closedby: 'any' } as Record<string, string>)}
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
       aria-labelledby="agent-modal-title"
-      onClose={() => {
-        if (dialogRef.current) dialogRef.current.returnValue = '';
-        if (isOpen) onClose();
-      }}
-      onPointerDown={(e) => {
-        if (dialogRef.current && !('closedBy' in HTMLDialogElement.prototype)) {
-          pressedOutsideRef.current = isPointerOutside(e, dialogRef.current);
-        }
-      }}
-      onPointerUp={(e) => {
-        if (
-          dialogRef.current &&
-          !('closedBy' in HTMLDialogElement.prototype) &&
-          pressedOutsideRef.current &&
-          isPointerOutside(e, dialogRef.current)
-        ) {
-          dialogRef.current.close();
-        }
-        pressedOutsideRef.current = false;
-      }}
-      className="m-auto p-0 bg-transparent border-0 max-w-xl w-[calc(100%-2rem)] overflow-visible"
     >
-      <div className="bg-white border border-slate-200 rounded-2xl w-full overflow-hidden shadow-lg">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl my-8 overflow-hidden shadow-lg">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
           <div>
-            <h1 id="agent-modal-title" className="text-lg font-bold text-slate-950">
+            <h2 id="agent-modal-title" className="text-lg font-bold text-slate-950">
               {editingAgent ? `Edit ${editingAgent.name}` : 'Connect Assistant Agent'}
-            </h1>
+            </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Pick a preset or configure a custom agent URL, webhook, and capabilities.
+              Connect via live AI API, MCP server, webhook, or web launch link.
             </p>
           </div>
           <button
@@ -300,21 +317,14 @@ export function AgentModal({
             </div>
           )}
 
-          {error && (
-            <div role="alert" className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">
-              {error}
-            </div>
-          )}
+          <InlineFeedback variant="error" layout="banner" message={error} />
 
-          {testNotice && (
-            <div
-              role="status"
-              className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-xs text-emerald-800 flex items-center gap-2"
-            >
-              <Check className="w-3.5 h-3.5 shrink-0" />
-              <span>{testNotice}</span>
-            </div>
-          )}
+          <InlineFeedback
+            variant="status"
+            layout="banner"
+            message={testNotice}
+            icon={<Check className="w-3.5 h-3.5 shrink-0" />}
+          />
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -328,8 +338,8 @@ export function AgentModal({
                 maxLength={60}
                 value={form.name}
                 onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder="e.g., Grokbot, Muse, Instinct"
-                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                placeholder="e.g., Grokbot, Claude, Ops Bot"
+                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
             </div>
 
@@ -346,7 +356,7 @@ export function AgentModal({
                     availability: e.target.value as AvailabilityStatus,
                   }))
                 }
-                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               >
                 <option value="available">Available</option>
                 <option value="busy">Busy</option>
@@ -356,42 +366,76 @@ export function AgentModal({
           </div>
 
           <div className="space-y-2.5 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="agent-url" className="text-xs font-semibold text-slate-700">
-                Direct connection
+                Connection mode
               </label>
-              <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
-                {(
+              <SegmentedControl
+                ariaLabel="Direct connection type"
+                variant="compact"
+                value={activeConnTab}
+                onChange={(type) =>
+                  setForm((prev) => ({
+                    ...prev,
+                    connectionType: type,
+                    provider: type === 'api' ? prev.provider || 'openai' : prev.provider,
+                    model:
+                      type === 'api'
+                        ? prev.model || DEFAULT_PROVIDER_MODELS[prev.provider || 'openai']
+                        : prev.model,
+                  }))
+                }
+                options={
                   [
-                    ['web_launch', 'Launch link'],
-                    ['mcp', 'MCP'],
-                    ['webhook', 'Webhook'],
+                    { id: 'api', label: 'AI API' },
+                    { id: 'mcp', label: 'MCP' },
+                    { id: 'webhook', label: 'Webhook' },
+                    { id: 'web_launch', label: 'Launch' },
                   ] as const
-                ).map(([type, label]) => (
-                  <button
-                    key={type}
-                    type="button"
-                    onClick={() => setForm((prev) => ({ ...prev, connectionType: type }))}
-                    className={`px-2 py-1 text-xs font-medium rounded cursor-pointer ${
-                      (form.connectionType === 'none' ? 'web_launch' : form.connectionType) === type
-                        ? 'bg-white text-slate-950 shadow-2xs'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+                }
+              />
             </div>
+
+            {activeConnTab === 'api' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <select
+                  aria-label="AI Provider"
+                  value={form.provider || 'openai'}
+                  onChange={(e) => {
+                    const next = e.target.value as AgentApiProvider;
+                    setForm((prev) => ({
+                      ...prev,
+                      connectionType: 'api',
+                      provider: next,
+                      model: DEFAULT_PROVIDER_MODELS[next],
+                    }));
+                  }}
+                  className="px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                >
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic (Claude)</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="xai">xAI (Grok)</option>
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="openai_compatible">OpenAI-Compatible</option>
+                </select>
+                <input
+                  type="text"
+                  aria-label="Model ID"
+                  value={form.model || ''}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, connectionType: 'api', model: e.target.value }))
+                  }
+                  placeholder={DEFAULT_PROVIDER_MODELS[form.provider || 'openai']}
+                  className="px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+                />
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <input
                 id="agent-url"
-                name="endpointUrl"
                 type="url"
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
                 maxLength={300}
                 value={form.endpointUrl}
                 onChange={(e) =>
@@ -399,38 +443,58 @@ export function AgentModal({
                     ...prev,
                     endpointUrl: e.target.value,
                     connectionType:
-                      prev.connectionType === 'none' && e.target.value.trim() !== ''
-                        ? 'web_launch'
-                        : prev.connectionType,
+                      prev.connectionType === 'api'
+                        ? 'api'
+                        : e.target.value.trim() === ''
+                          ? 'none'
+                          : prev.connectionType === 'webhook' || prev.connectionType === 'mcp'
+                            ? prev.connectionType
+                            : 'web_launch',
                   }))
                 }
                 placeholder={
-                  form.connectionType === 'webhook'
-                    ? 'https://hooks.zapier.com/hooks/catch/...'
-                    : form.connectionType === 'mcp'
-                      ? 'https://mcp.example.com/mcp'
-                      : 'https://grok.com/?q={{prompt}}'
+                  activeConnTab === 'api'
+                    ? `Optional custom endpoint (${DEFAULT_PROVIDER_ENDPOINTS[form.provider || 'openai']})`
+                    : activeConnTab === 'webhook'
+                      ? 'https://hooks.zapier.com/hooks/catch/...'
+                      : activeConnTab === 'mcp'
+                        ? 'https://mcp.example.com/mcp'
+                        : 'https://grok.com/?q={{prompt}}'
                 }
-                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
-              {form.connectionType === 'webhook' && (
+              {activeConnTab !== 'web_launch' && (
                 <button
                   type="button"
-                  disabled={testingWebhook || !form.endpointUrl.trim()}
-                  onClick={() => void handleTestWebhook()}
+                  disabled={testingConn || (activeConnTab !== 'api' && !form.endpointUrl.trim())}
+                  onClick={() => void handleTestConnection()}
                   className="px-3 py-2 inline-flex items-center gap-1 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>{testingWebhook ? 'Testing...' : 'Test'}</span>
+                  <span>{testingConn ? 'Testing...' : 'Test'}</span>
                 </button>
               )}
             </div>
+
+            {activeConnTab === 'api' && (
+              <input
+                type="text"
+                maxLength={800}
+                value={form.systemPrompt || ''}
+                onChange={(e) => setForm((prev) => ({ ...prev, systemPrompt: e.target.value }))}
+                placeholder="Optional custom system prompt / persona for this agent"
+                className="w-full px-3 py-2 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
+              />
+            )}
+
             <p className="text-[11px] text-slate-500">
-              {form.connectionType === 'webhook'
-                ? 'A webhook is not auto-run. Switchboard only posts to it when you send the task.'
-                : form.connectionType === 'mcp'
-                  ? 'Switchboard calls this server and shows the result here. Launch links are never treated as running.'
-                  : 'Include {{prompt}} so the task is prefilled. The result does not return to Switchboard.'}
+              {activeConnTab === 'api'
+                ? 'Streams live responses directly inside Switchboard using your session or .env API key, and can @mention peer agents.'
+                : activeConnTab === 'webhook'
+                  ? 'Posts tasks/messages to your HTTPS webhook and displays any returned reply in Switchboard.'
+                  : activeConnTab === 'mcp'
+                    ? 'Switchboard discovers and calls tools on this MCP server and returns results live.'
+                    : 'Include {{prompt}} so the task is prefilled when opened in a new tab.'}
             </p>
           </div>
 
@@ -446,7 +510,7 @@ export function AgentModal({
               value={form.tagline}
               onChange={(e) => setForm((prev) => ({ ...prev, tagline: e.target.value }))}
               placeholder="e.g., Real-time research, technical synthesis, and market intelligence"
-              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
             />
           </div>
 
@@ -462,7 +526,7 @@ export function AgentModal({
               value={form.description}
               onChange={(e) => setForm((prev) => ({ ...prev, description: e.target.value }))}
               placeholder="Explain when this agent should own a task."
-              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 resize-none"
+              className="mt-1.5 w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600 resize-none"
             />
           </div>
 
@@ -478,13 +542,13 @@ export function AgentModal({
                 value={capabilityInput}
                 onChange={(e) => setCapabilityInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter') {
                     e.preventDefault();
                     addCapability();
                   }
                 }}
                 placeholder="Type a skill (e.g., Copywriting, SQL, Triage) and press Add"
-                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                className="flex-1 px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
               />
               <button
                 type="button"
@@ -541,8 +605,14 @@ export function AgentModal({
             </div>
 
             <div>
-              <span className="block text-xs font-semibold text-slate-700">Monogram tone</span>
-              <div className="mt-2 flex items-center gap-2">
+              <span id={monogramLabelId} className="block text-xs font-semibold text-slate-700">
+                Monogram tone
+              </span>
+              <div
+                role="group"
+                aria-labelledby={monogramLabelId}
+                className="mt-2 flex items-center gap-2"
+              >
                 {COLOR_OPTIONS.map((color) => {
                   const swatch = ACCENT_SWATCHES[color];
                   const selected = form.accentColor === color;
@@ -550,6 +620,7 @@ export function AgentModal({
                     <button
                       key={color}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => setForm((prev) => ({ ...prev, accentColor: color }))}
                       aria-label={`Select ${swatch.label} tone`}
                       className={`w-7 h-7 rounded-lg border text-xs font-bold flex items-center justify-center transition-all cursor-pointer ${swatch.monogramBg} ${swatch.monogramText} ${
@@ -623,6 +694,6 @@ export function AgentModal({
           </div>
         </form>
       </div>
-    </dialog>
+    </div>
   );
 }

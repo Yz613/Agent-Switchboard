@@ -1,16 +1,18 @@
+import { Timestamp } from 'firebase/firestore';
+
 export type AvailabilityStatus = 'available' | 'busy' | 'offline';
 export type AgentAccentColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate';
-export type AgentConnectionType = 'none' | 'web_launch' | 'webhook' | 'mcp';
+export type AgentConnectionType = 'none' | 'web_launch' | 'webhook' | 'mcp' | 'api';
+export type AgentApiProvider =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'xai'
+  | 'ollama'
+  | 'openai_compatible';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskStatus = 'queued' | 'in_progress' | 'completed';
 export type WorkspaceView = 'overview' | 'agents' | 'tasks' | 'history';
-
-export type TimestampLike =
-  | string
-  | number
-  | { toDate(): Date; toMillis?: () => number }
-  | null
-  | undefined;
 
 export interface MCPToolInfo {
   name: string;
@@ -32,8 +34,8 @@ export interface UserProfile {
   email: string;
   photoURL: string;
   starterSeeded: boolean;
-  createdAt?: TimestampLike;
-  updatedAt?: TimestampLike;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export interface AgentRecord {
@@ -48,8 +50,11 @@ export interface AgentRecord {
   accentColor: AgentAccentColor;
   endpointUrl: string;
   connectionType?: AgentConnectionType;
-  createdAt?: TimestampLike;
-  updatedAt?: TimestampLike;
+  provider?: AgentApiProvider;
+  model?: string;
+  systemPrompt?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export interface AgentFormValues {
@@ -62,6 +67,9 @@ export interface AgentFormValues {
   accentColor: AgentAccentColor;
   endpointUrl: string;
   connectionType: AgentConnectionType;
+  provider?: AgentApiProvider;
+  model?: string;
+  systemPrompt?: string;
 }
 
 export interface TaskRecord {
@@ -75,8 +83,8 @@ export interface TaskRecord {
   assignedAgentName: string;
   matchScore: number;
   routingRationale: string;
-  createdAt?: TimestampLike;
-  updatedAt?: TimestampLike;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
 }
 
 export interface RoutingLogRecord {
@@ -91,7 +99,7 @@ export interface RoutingLogRecord {
   matchScore: number;
   rationale: string;
   wasOverridden: boolean;
-  createdAt?: TimestampLike;
+  createdAt?: Timestamp | null;
 }
 
 export interface RoutingAlternative {
@@ -109,8 +117,6 @@ export interface RoutingRecommendation {
   capabilityScore: number;
   availabilityScore: number;
   rationale: string;
-  engine?: 'gemini-decision-2' | 'hybrid-local';
-  confidence?: number;
   alternatives: RoutingAlternative[];
 }
 
@@ -126,7 +132,6 @@ export interface ProviderStatusMap {
 
 export interface TaskRunRecord {
   taskId: string;
-  ownerId?: string;
   agentId: string;
   agentName: string;
   taskTitle: string;
@@ -135,7 +140,17 @@ export interface TaskRunRecord {
   connectionType: AgentConnectionType;
   endpointUrl: string;
   status: RunExecutionStatus;
-  mode: 'gemini' | 'openai' | 'anthropic' | 'xai' | 'ollama' | 'webhook' | 'mcp' | 'web_launch' | 'local';
+  mode:
+    | 'gemini'
+    | 'openai'
+    | 'anthropic'
+    | 'xai'
+    | 'ollama'
+    | 'openai_compatible'
+    | 'mcp'
+    | 'webhook'
+    | 'web_launch'
+    | 'local';
   startedAt: string;
   completedAt?: string;
   durationMs?: number;
@@ -145,4 +160,53 @@ export interface TaskRunRecord {
   pipelineStep?: number;
   pipelineTotal?: number;
   logs: { at: string; message: string }[];
+}
+
+export type BusSenderType = 'user' | 'agent' | 'system';
+export type BusMessageStatus = 'streaming' | 'complete' | 'error';
+
+export interface BusMessage {
+  id: string;
+  channelId: string;
+  senderType: BusSenderType;
+  senderId: string;
+  senderName: string;
+  senderColor?: AgentAccentColor;
+  targetAgentId?: string;
+  targetAgentName?: string;
+  content: string;
+  status: BusMessageStatus;
+  mode?: string;
+  replyToId?: string;
+  handoffDepth?: number;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BusChannel {
+  id: string;
+  name: string;
+  description?: string;
+  participantAgentIds: string[];
+  createdAt: string;
+}
+
+export interface AgentTypingState {
+  channelId: string;
+  messageId: string;
+  agentId: string;
+  agentName: string;
+  status: 'typing' | 'idle';
+  updatedAt: string;
+}
+
+export interface AgentConnectionTestResult {
+  ok: boolean;
+  connectionType: AgentConnectionType;
+  provider?: string;
+  model?: string;
+  latencyMs: number;
+  message: string;
+  tools?: MCPToolInfo[];
 }

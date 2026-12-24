@@ -202,7 +202,7 @@ export class WorkspaceHub {
         token: mon.mcpToken,
       });
       if (!discovered.ok) throw new Error(discovered.error);
-      const tool = pickTool(discovered.tools, 'news', mon.instruction);
+      const tool = pickTool(discovered.tools, 'news');
       if (!tool) throw new Error(`No callable news/monitor tool on ${mon.agentName}.`);
 
       const args = buildToolArguments(

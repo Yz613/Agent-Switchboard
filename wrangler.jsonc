@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "agent-switchboard",
-  "main": "worker.ts",
+  "name": "switchboard",
+  "main": "worker/index.ts",
   "compatibility_date": "2026-12-24",
   "assets": {
     "directory": "./dist",
@@ -10,19 +10,9 @@
     "run_worker_first": ["/api/*"]
   },
   "durable_objects": {
-    "bindings": [
-      {
-        "name": "WORKSPACE_HUB",
-        "class_name": "WorkspaceHub"
-      }
-    ]
+    "bindings": [{ "name": "HUB", "class_name": "SwitchboardHub" }]
   },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": ["WorkspaceHub"]
-    }
-  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SwitchboardHub"] }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -32,13 +22,7 @@
   ],
   "observability": {
     "enabled": true,
-    "logs": {
-      "enabled": true,
-      "head_sampling_rate": 1
-    },
-    "traces": {
-      "enabled": true,
-      "head_sampling_rate": 0.1
-    }
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 }
   }
 }

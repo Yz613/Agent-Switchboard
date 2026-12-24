@@ -1,7 +1,8 @@
-import type { TaskPriority } from '../types.ts';
+import type { TaskPriority } from '../types';
 import {
   decideSpendApproval,
   diffFeed,
+  sanitizeHttpsUrl,
   type AgentChoice,
   type ApprovalReason,
   type FeedItem,
@@ -9,10 +10,10 @@ import {
   type PlannedSubtask,
   type RoutePlan,
   type SubtaskKind,
-} from './switchboardRouter.ts';
+} from './switchboardRouter';
 
 export type LiveStatus = 'queued' | 'running' | 'waiting_approval' | 'monitoring' | 'done' | 'blocked';
-export type BlockKind = 'launch' | 'webhook' | 'missing_token' | 'no_executor' | 'error' | 'over_cap' | null;
+export type BlockKind = 'launch' | 'missing_token' | 'no_executor' | 'error' | 'over_cap' | null;
 
 export interface LiveApproval {
   item: string;
@@ -107,44 +108,15 @@ export function createBatch(
   };
 }
 
-/**
- * Recovers subtasks that were mid-flight ('running') when the browser tab closed or reloaded.
- */
-export function recoverInterruptedBatch(batch: PromptBatch): PromptBatch {
-  const hasStuck = batch.subtasks.some((s) => s.status === 'running');
-  if (!hasStuck) return batch;
-  return {
-    ...batch,
-    subtasks: batch.subtasks.map((subtask) => {
-      if (subtask.status !== 'running') return subtask;
-      if (subtask.isMonitor && subtask.monitor?.lastCheckAt) {
-        return {
-          ...subtask,
-          status: 'monitoring',
-          lastStep: 'Resumed monitor after page reload.',
-        };
-      }
-      return {
-        ...subtask,
-        status: 'blocked',
-        blockKind: 'error',
-        blockedReason: 'Interrupted when the page reloaded before the call finished.',
-        unblockAction: 'Try again',
-        lastStep: 'Interrupted on reload.',
-      };
-    }),
-  };
-}
-
 export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken: boolean): LiveSubtask {
   if (subtask.status === 'running' || subtask.status === 'monitoring' || subtask.status === 'done') {
     return subtask;
   }
-  if (subtask.status === 'blocked' && subtask.blockKind === 'error') {
+  if (subtask.status === 'blocked' && (subtask.blockKind === 'error' || subtask.blockKind === 'no_executor')) {
     return subtask;
   }
   const deps = all.filter((other) => subtask.dependsOn.includes(other.id));
-  if (deps.some((dep) => dep.status === 'blocked' && dep.blockKind !== 'launch' && dep.blockKind !== 'webhook')) {
+  if (deps.some((dep) => dep.status === 'blocked' && dep.blockKind !== 'launch')) {
     return {
       ...subtask,
       status: 'blocked',
@@ -155,10 +127,7 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
     };
   }
   if (deps.some((dep) => dep.status !== 'done')) {
-    const waitingOn = deps
-      .filter((dep) => dep.status !== 'done')
-      .map((dep) => dep.title)
-      .join(', ');
+    const waitingOn = deps.filter((dep) => dep.status !== 'done').map((dep) => dep.title).join(', ');
     return {
       ...subtask,
       status: 'queued',
@@ -177,23 +146,13 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
       lastStep: 'Waiting for you to open it.',
     };
   }
-  if (subtask.mode === 'webhook') {
-    return {
-      ...subtask,
-      status: 'blocked',
-      blockKind: 'webhook',
-      blockedReason: `Ready to dispatch via webhook to ${subtask.agentName}. Switchboard will only post when you confirm.`,
-      unblockAction: `Send to ${subtask.agentName}`,
-      lastStep: 'Waiting for webhook dispatch.',
-    };
-  }
-  if (subtask.mode === 'unassigned') {
+  if (subtask.mode === 'unassigned' || subtask.mode === 'capability_gap') {
     return {
       ...subtask,
       status: 'blocked',
       blockKind: 'no_executor',
       blockedReason: subtask.rationale,
-      unblockAction: subtask.launchUrl ? 'Open it for me' : 'Connect an MCP executor',
+      unblockAction: subtask.launchUrl ? 'Open it for me' : 'Connect an agent',
       lastStep: 'Nothing is running.',
     };
   }
@@ -226,6 +185,55 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
     blockedReason: null,
     unblockAction: null,
     lastStep: subtask.lastStep === 'Discovering tools' ? subtask.lastStep : 'Queued to run.',
+  };
+}
+
+export function filterPlanToCoveredSubtasks(plan: RoutePlan): RoutePlan {
+  const covered: PlannedSubtask[] = [];
+  let previousKept = false;
+  for (const subtask of plan.subtasks) {
+    if (subtask.assignment.mode === 'capability_gap') {
+      previousKept = false;
+      continue;
+    }
+    covered.push({
+      ...subtask,
+      dependsOnPrevious: subtask.dependsOnPrevious && previousKept,
+    });
+    previousKept = true;
+  }
+  return {
+    ...plan,
+    subtasks: covered,
+    confirmReasons: plan.confirmReasons.filter((reason) => !/capability gap/i.test(reason)),
+    needsConfirm: false,
+  };
+}
+
+export function isAgentInRoster(
+  agentId: string,
+  rosterIds: ReadonlySet<string> | null | undefined,
+): boolean {
+  return Boolean(agentId && rosterIds && rosterIds.has(agentId));
+}
+
+export function guardMcpSubtaskForRoster(
+  subtask: LiveSubtask,
+  rosterIds: ReadonlySet<string> | null | undefined,
+): { allowed: true } | { allowed: false; blockedSubtask: LiveSubtask } {
+  if (isAgentInRoster(subtask.agentId, rosterIds)) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    blockedSubtask: {
+      ...subtask,
+      status: 'blocked',
+      blockKind: 'no_executor',
+      blockedReason: `${subtask.agentName || 'This agent'} is not in your connected roster. Connect it before running MCP tools.`,
+      unblockAction: 'Connect an agent',
+      lastStep: 'Blocked: agent is not connected to your workspace roster.',
+    },
   };
 }
 
@@ -300,28 +308,15 @@ export function attemptSpendApproval(
   };
 }
 
-export function reconfirmSpend(
-  subtask: LiveSubtask,
-  latestFields?: { item: string; total: string; address: string; recipient: string; message: string },
-): { subtask: LiveSubtask; proceed: boolean } {
-  const baseApproval = ensureApproval(subtask);
-  const approval: LiveApproval = latestFields
-    ? {
-        ...baseApproval,
-        item: latestFields.item,
-        total: latestFields.total,
-        address: latestFields.address,
-        recipient: latestFields.recipient,
-        message: latestFields.message,
-      }
-    : baseApproval;
+export function reconfirmSpend(subtask: LiveSubtask): { subtask: LiveSubtask; proceed: boolean } {
+  const approval = ensureApproval(subtask);
   const total = parseMoney(approval.total);
-  if (total == null || total <= 0) {
+  if (total == null) {
     return {
       proceed: false,
       subtask: {
         ...subtask,
-        approval: { ...approval, notice: 'Enter a positive total before confirming it.' },
+        approval: { ...approval, notice: 'Enter the new total before confirming it.' },
       },
     };
   }
@@ -342,11 +337,14 @@ export function applyMonitorItems(subtask: LiveSubtask, items: FeedItem[], now: 
     seenIds: [],
     latestItems: [],
   };
-  const diff = diffFeed(monitor.seenIds, items);
-  const summary =
-    diff.newCount === 0
-      ? 'No new items since the last check.'
-      : diff.fresh.map((item) => (item.url ? `${item.title}\n${item.url}` : item.title)).join('\n\n');
+  const safeItems = items.map((item) => ({
+    ...item,
+    url: sanitizeHttpsUrl(item.url),
+  }));
+  const diff = diffFeed(monitor.seenIds, safeItems);
+  const summary = diff.newCount === 0
+    ? 'No new items since the last check.'
+    : diff.fresh.map((item) => item.url ? `${item.title}\n${item.url}` : item.title).join('\n\n');
   return {
     ...subtask,
     status: 'monitoring',
@@ -367,14 +365,7 @@ export function applyMonitorItems(subtask: LiveSubtask, items: FeedItem[], now: 
 
 export function statusLabel(subtask: LiveSubtask): string {
   if (subtask.blockKind === 'launch') return 'Launch link';
-  if (subtask.blockKind === 'webhook') return 'Webhook ready';
-  if (
-    subtask.blockKind === 'error' ||
-    (subtask.status === 'blocked' &&
-      subtask.blockKind !== 'missing_token' &&
-      subtask.blockKind !== 'no_executor' &&
-      subtask.blockKind !== 'over_cap')
-  ) {
+  if (subtask.blockKind === 'error' || (subtask.status === 'blocked' && subtask.blockKind !== 'missing_token' && subtask.blockKind !== 'no_executor' && subtask.blockKind !== 'over_cap')) {
     return 'Failed';
   }
   if (subtask.status === 'blocked') return 'Blocked';
@@ -383,18 +374,6 @@ export function statusLabel(subtask: LiveSubtask): string {
   if (subtask.status === 'running') return 'Running';
   if (subtask.status === 'done') return 'Done';
   return 'Queued';
-}
-
-export function parseMoney(value: string): number | null {
-  const trimmed = value.trim().replace(/,/g, '');
-  if (!trimmed) return null;
-  // Explicitly reject negative signs so "-50" is never silently coerced to "+50"
-  if (/^\s*-/.test(trimmed) || /\$-/.test(trimmed)) return null;
-  const match = trimmed.match(/^\$?\s*(\d+(?:\.\d{1,2})?)$/);
-  if (!match) return null;
-  const amount = Number(match[1]);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  return Math.round(amount * 100) / 100;
 }
 
 function fromPlanned(planned: PlannedSubtask, id: string, dependsOn: string[]): LiveSubtask {
@@ -449,23 +428,25 @@ function fromPlanned(planned: PlannedSubtask, id: string, dependsOn: string[]): 
 }
 
 function ensureApproval(subtask: LiveSubtask): LiveApproval {
-  return (
-    subtask.approval || {
-      item: subtask.instruction,
-      total: '',
-      address: '',
-      recipient: '',
-      message: subtask.instruction,
-      cap: null,
-      confirmedTotal: null,
-      notice: null,
-    }
-  );
+  return subtask.approval || {
+    item: subtask.instruction,
+    total: '',
+    address: '',
+    recipient: '',
+    message: subtask.instruction,
+    cap: null,
+    confirmedTotal: null,
+    notice: null,
+  };
+}
+
+function parseMoney(value: string): number | null {
+  const match = value.replace(/,/g, '').match(/(\d+(?:\.\d{1,2})?)/);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  return Number.isFinite(amount) ? Math.round(amount * 100) / 100 : null;
 }
 
 function makeId(prefix: string): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `${prefix}-${crypto.randomUUID().slice(0, 10)}`;
-  }
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36).slice(-3)}`;
 }

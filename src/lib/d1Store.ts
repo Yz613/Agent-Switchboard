@@ -236,8 +236,8 @@ export async function getWorkspaceSnapshot(
     accentColor: (r.accent_color as AgentRecord['accentColor']) || 'blue',
     endpointUrl: String(r.endpoint_url || ''),
     connectionType: (r.connection_type as AgentRecord['connectionType']) || 'none',
-    createdAt: String(r.created_at),
-    updatedAt: String(r.updated_at),
+    createdAt: null,
+    updatedAt: null,
   }));
 
   const tasks: TaskRecord[] = taskRows.results.map((r) => ({
@@ -251,8 +251,8 @@ export async function getWorkspaceSnapshot(
     assignedAgentName: String(r.assigned_agent_name),
     matchScore: Number(r.match_score) || 0,
     routingRationale: String(r.routing_rationale || ''),
-    createdAt: String(r.created_at),
-    updatedAt: String(r.updated_at),
+    createdAt: null,
+    updatedAt: null,
   }));
 
   const logs: RoutingLogRecord[] = logRows.results.map((r) => ({
@@ -267,7 +267,7 @@ export async function getWorkspaceSnapshot(
     matchScore: Number(r.match_score) || 0,
     rationale: String(r.rationale || ''),
     wasOverridden: Boolean(r.was_overridden),
-    createdAt: String(r.created_at),
+    createdAt: null,
   }));
 
   const agentHealth: Record<string, AgentHealthStats> = {};

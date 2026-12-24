@@ -1,137 +1,421 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
-import crypto from 'crypto';
 import fs from 'fs';
-import fsp from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
-  VALID_PRIORITIES,
-  buildLocalExecutionBrief,
-  buildLogoutCookieHeader,
-  buildSessionCookieHeader,
-  createSessionToken,
-  dispatchWebhookSafe,
-  emailToUid,
-  executeAiProviderStream,
-  executeMcpRun,
-  generateOtpCode,
-  getConfiguredProviders,
-  isValidEmail,
-  resolveAuthenticatedUser,
-  routeTaskHybrid,
-  sanitizeOverrideHints,
-  sanitizeRoutingAgents,
-  sanitizeRunAgent,
-  selectRunnerMode,
-  type AuthenticatedUser,
-  type BackendEnv,
-  type RunExecutionStatus,
-  type RunnerMode,
-  type SanitizedRunAgent,
-  type TaskRunRecord,
-} from './src/lib/backendCore.ts';
+  ChatTurn,
+  ExecutableAgent,
+  ExecutionMode,
+  ProviderKeysInput,
+  buildAgentSystemPrompt,
+  extractWebhookReplyText,
+  findMentionedPeers,
+  pickDefaultBusAgent,
+  resolveExecutionMode,
+  streamLlmResponse,
+} from './src/lib/agentExecution.ts';
 import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
-import { planPromptWithGeminiHelium } from './src/lib/routingEngine.ts';
-import { buildPlan, rosterForRouting } from './src/lib/switchboardRouter.ts';
-import type { PlaybookRecord, ServerMonitorRecord, VaultSecretMetadata, WorkspaceSummary } from './src/lib/d1Store.ts';
-import type { TaskPriority } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+interface AgentRoutingInput {
+  id: string;
+  name: string;
+  tagline: string;
+  description: string;
+  capabilities: string[];
+  availability: 'available' | 'busy' | 'offline';
+  activeTaskCount: number;
+  maxConcurrentTasks: number;
+}
+
+interface OverrideHint {
+  prompt: string;
+  assignedAgentId: string;
+}
+
+interface RouteTaskRequestBody {
+  prompt?: string;
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  agents?: AgentRoutingInput[];
+  overrideHints?: OverrideHint[];
+}
+
+interface RoutingAlternative {
+  agentId: string;
+  matchScore: number;
+  tradeoffNote: string;
+}
+
+type RunExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'launched' | 'cancelled';
+type RunnerMode = ExecutionMode;
+type ConnectionKind = 'none' | 'web_launch' | 'webhook' | 'mcp' | 'api';
+
+interface TaskRunRecord {
+  taskId: string;
+  agentId: string;
+  agentName: string;
+  taskTitle: string;
+  prompt: string;
+  priority: string;
+  connectionType: ConnectionKind;
+  endpointUrl: string;
+  status: RunExecutionStatus;
+  mode: RunnerMode;
+  startedAt: string;
+  completedAt?: string;
+  durationMs?: number;
+  output?: string;
+  error?: string;
+  pipelineId?: string;
+  pipelineStep?: number;
+  pipelineTotal?: number;
+  logs: { at: string; message: string }[];
+}
+
 interface QueuedRunJob {
   taskId: string;
-  ownerId: string;
-  agent: SanitizedRunAgent;
+  agent: ExecutableAgent & {
+    id: string;
+    name: string;
+    tagline: string;
+    description: string;
+    capabilities: string[];
+    endpointUrl: string;
+    connectionType: ConnectionKind;
+    maxConcurrentTasks: number;
+  };
   taskTitle: string;
   prompt: string;
   priority: string;
   matchScore?: number;
   launchedInBrowser?: boolean;
-  mcpToken?: string;
   mode: RunnerMode;
+  resolvedApiKey?: string;
+  resolvedEndpoint?: string;
+  resolvedModel?: string;
+  replyBaseUrl?: string;
 }
 
-interface SseClient {
-  uid: string;
-  res: Response;
+interface BusMessage {
+  id: string;
+  channelId: string;
+  senderType: 'user' | 'agent' | 'system';
+  senderId: string;
+  senderName: string;
+  senderColor?: string;
+  targetAgentId?: string;
+  targetAgentName?: string;
+  content: string;
+  status: 'streaming' | 'complete' | 'error';
+  mode?: string;
+  replyToId?: string;
+  handoffDepth?: number;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AgentTypingState {
+  channelId: string;
+  messageId: string;
+  agentId: string;
+  agentName: string;
+  status: 'typing' | 'idle';
+  updatedAt: string;
+}
+
+const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
+const VALID_AVAILABILITY = new Set(['available', 'busy', 'offline']);
+const VALID_CONNECTION_TYPES = new Set<ConnectionKind>(['none', 'web_launch', 'webhook', 'mcp', 'api']);
+const SESSION_COOKIE = 'sb_cf_session';
+
+const STOP_WORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'before', 'by', 'can', 'do', 'for', 'from',
+  'help', 'i', 'in', 'into', 'is', 'it', 'me', 'my', 'of', 'on', 'or', 'our', 'please',
+  'should', 'that', 'the', 'this', 'to', 'us', 'we', 'with', 'you', 'your',
+]);
+
+const TERM_GROUPS = [
+  ['research', 'researching', 'investigate', 'investigation', 'analyze', 'analysis', 'competitive', 'market', 'source', 'sourcing', 'fact', 'verify', 'verification'],
+  ['writing', 'write', 'draft', 'copy', 'copywriting', 'editorial', 'polish', 'announcement', 'email', 'narrative', 'storytelling'],
+  ['engineering', 'engineer', 'code', 'coding', 'bug', 'debug', 'api', 'architecture', 'script', 'automation', 'pull', 'request', 'test', 'technical'],
+  ['planning', 'plan', 'planning', 'roadmap', 'strategy', 'prioritize', 'priority', 'sprint', 'project'],
+  ['finance', 'financial', 'budget', 'budgeting', 'cost', 'spend', 'audit', 'vendor', 'pricing', 'compliance'],
+  ['operations', 'operational', 'workflow', 'process', 'sop', 'checklist', 'organize', 'organization'],
+  ['decision', 'decide', 'decision', 'triage', 'risk', 'incident', 'escalation', 'mitigation'],
+  ['data', 'dataset', 'spreadsheet', 'metrics', 'statistics', 'quantitative', 'modeling'],
+];
+
+const TERM_TO_GROUP = new Map<string, string>();
+for (const group of TERM_GROUPS) {
+  const canonical = group[0];
+  for (const term of group) TERM_TO_GROUP.set(term, canonical);
 }
 
 const RUNS_FILE = path.resolve(__dirname, '.switchboard-runs.json');
+const BUS_FILE = path.resolve(__dirname, '.switchboard-bus.json');
+const MAX_TASK_RUNS = 200;
+const MAX_BUS_MESSAGES = 500;
+const PERSIST_DEBOUNCE_MS = 250;
+const TERMINAL_RUN_STATUSES = new Set<RunExecutionStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+  'launched',
+]);
+
+let runsFilePath = RUNS_FILE;
+let persistDebounceMs = PERSIST_DEBOUNCE_MS;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
+let persistInFlight: Promise<void> | null = null;
+
+let busPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
 const taskRuns = new Map<string, TaskRunRecord>();
-const activeControllers = new Map<string, { controller: AbortController; timedOut: boolean }>();
+const activeControllers = new Map<string, AbortController>();
 const runningCountByAgent = new Map<string, number>();
 const pendingQueueByAgent = new Map<string, QueuedRunJob[]>();
-const sseClients = new Set<SseClient>();
-const devOtp = new Map<string, { code: string; expiresAt: number; attempts: number }>();
-const devWorkspaces = new Map<string, WorkspaceSummary[]>();
-const devVault = new Map<string, Map<string, { meta: VaultSecretMetadata; value: string }>>();
-const devPlaybooks = new Map<string, PlaybookRecord[]>();
-const devMonitors = new Map<string, ServerMonitorRecord[]>();
+const sseClients = new Set<Response>();
 
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let persistInFlight = false;
-let persistDirty = false;
+// Agent Message Bus state
+const busMessages: BusMessage[] = [];
+const busSseClients = new Set<Response>();
+const activeTyping = new Map<string, AgentTypingState>();
+const channelControllers = new Map<string, Set<AbortController>>();
 
-function currentEnv(): BackendEnv {
+function getEnvProviderKeys(): ProviderKeysInput {
   return {
-    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-    GEMINI_MODEL: process.env.GEMINI_MODEL,
-    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-    OPENAI_MODEL: process.env.OPENAI_MODEL,
-    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
-    ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL,
-    XAI_API_KEY: process.env.XAI_API_KEY,
-    XAI_MODEL: process.env.XAI_MODEL,
-    OLLAMA_URL: process.env.OLLAMA_URL,
-    OLLAMA_MODEL: process.env.OLLAMA_MODEL,
-    SESSION_SECRET: process.env.SESSION_SECRET,
-    CF_ACCESS_TEAM_DOMAIN: process.env.CF_ACCESS_TEAM_DOMAIN,
-    CF_ACCESS_AUD: process.env.CF_ACCESS_AUD,
+    gemini: process.env.GEMINI_API_KEY?.trim() || undefined,
+    openai: process.env.OPENAI_API_KEY?.trim() || undefined,
+    anthropic: process.env.ANTHROPIC_API_KEY?.trim() || undefined,
+    xai: process.env.XAI_API_KEY?.trim() || undefined,
+    ollamaUrl: process.env.OLLAMA_URL?.trim() || undefined,
   };
 }
 
-function requestHeadersAdapter(req: Request) {
+function getConfiguredProviders() {
+  const keys = getEnvProviderKeys();
   return {
-    get(name: string): string | null {
-      const value = req.headers[name.toLowerCase()];
-      if (Array.isArray(value)) return value.join('; ');
-      return typeof value === 'string' ? value : null;
-    },
+    gemini: Boolean(keys.gemini),
+    openai: Boolean(keys.openai),
+    anthropic: Boolean(keys.anthropic),
+    xai: Boolean(keys.xai),
+    ollama: Boolean(keys.ollamaUrl),
   };
 }
 
-function isHttpsRequest(req: Request): boolean {
-  return req.secure || req.headers['x-forwarded-proto'] === 'https';
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      try {
+        result[k] = decodeURIComponent(v);
+      } catch {
+        result[k] = v;
+      }
+    }
+  }
+  return result;
 }
 
-function userRunsList(uid: string): TaskRunRecord[] {
-  return [...taskRuns.values()]
-    .filter((r) => r.ownerId === uid)
-    .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+function getAuthenticatedUser(req: Request): {
+  uid: string;
+  email: string;
+  displayName: string;
+  provider: 'cloudflare_access' | 'cloudflare_session';
+} | null {
+  const cfHeader = req.headers['cf-access-authenticated-user-email'];
+  const cfAccessEmail = typeof cfHeader === 'string' ? cfHeader.trim() : '';
+  if (cfAccessEmail) {
+    const uid = `cf_${cfAccessEmail.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+    return {
+      uid,
+      email: cfAccessEmail,
+      displayName: cfAccessEmail.split('@')[0] || 'Workspace Owner',
+      provider: 'cloudflare_access',
+    };
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const raw = cookies[SESSION_COOKIE];
+  if (!raw) return null;
+  try {
+    const decoded = JSON.parse(Buffer.from(raw, 'base64').toString('utf8')) as {
+      email?: string;
+      displayName?: string;
+    };
+    const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
+    if (!email || !email.includes('@')) return null;
+    const uid = `cf_${email.replace(/[^a-z0-9]/g, '_')}`;
+    return {
+      uid,
+      email,
+      displayName: (decoded.displayName || email.split('@')[0] || 'Workspace Owner').slice(0, 100),
+      provider: 'cloudflare_session',
+    };
+  } catch {
+    return null;
+  }
 }
 
-function broadcastRunEvent(ownerId: string, event: string, data: unknown) {
+function getRequestOrigin(req: Request): string {
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${process.env.PORT || 3000}`;
+  return `${proto}://${host}`;
+}
+
+function broadcastRunEvent(event: string, data: unknown) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const client of sseClients) {
-    if (client.uid !== ownerId) continue;
     try {
-      client.res.write(payload);
+      client.write(payload);
     } catch {
       sseClients.delete(client);
     }
   }
 }
 
+function broadcastBusEvent(event: string, data: unknown) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of busSseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      busSseClients.delete(client);
+    }
+  }
+}
+
+function persistBusMessages() {
+  if (busPersistTimer) return;
+  busPersistTimer = setTimeout(() => {
+    busPersistTimer = null;
+    try {
+      const slice = busMessages.slice(-MAX_BUS_MESSAGES);
+      const tmp = `${BUS_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(slice), 'utf8');
+      fs.renameSync(tmp, BUS_FILE);
+    } catch (err) {
+      console.warn('Could not persist bus messages:', err);
+    }
+  }, 400);
+  busPersistTimer.unref?.();
+}
+
+function loadPersistedBusMessages() {
+  try {
+    if (!fs.existsSync(BUS_FILE)) return;
+    const raw = fs.readFileSync(BUS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as BusMessage[];
+    if (Array.isArray(parsed)) {
+      for (const msg of parsed.slice(-MAX_BUS_MESSAGES)) {
+        if (msg && typeof msg.id === 'string') {
+          if (msg.status === 'streaming') msg.status = 'complete';
+          busMessages.push(msg);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load persisted bus messages:', err);
+  }
+}
+
+function upsertBusMessage(msg: BusMessage) {
+  const idx = busMessages.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    busMessages[idx] = msg;
+  } else {
+    busMessages.push(msg);
+    if (busMessages.length > MAX_BUS_MESSAGES) {
+      busMessages.splice(0, busMessages.length - MAX_BUS_MESSAGES);
+    }
+  }
+  persistBusMessages();
+  broadcastBusEvent('message_upsert', { message: msg });
+}
+
+function setAgentTyping(state: AgentTypingState) {
+  const key = `${state.channelId}:${state.agentId}`;
+  if (state.status === 'idle') {
+    activeTyping.delete(key);
+  } else {
+    activeTyping.set(key, state);
+  }
+  broadcastBusEvent('agent_typing', state);
+}
+
+function compareRunsByStartedAtDesc(a: TaskRunRecord, b: TaskRunRecord): number {
+  if (b.startedAt === a.startedAt) return 0;
+  return b.startedAt > a.startedAt ? 1 : -1;
+}
+
+function getSortedRuns(): TaskRunRecord[] {
+  return [...taskRuns.values()].sort(compareRunsByStartedAtDesc);
+}
+
+function toRunSummary(run: TaskRunRecord): TaskRunRecord {
+  if (run.output === undefined) return run;
+  const { output: _omitted, ...summary } = run;
+  return summary;
+}
+
+function pruneTaskRuns(maxEntries = MAX_TASK_RUNS): void {
+  if (taskRuns.size <= maxEntries) return;
+
+  let overflow = taskRuns.size - maxEntries;
+  const terminalRuns: TaskRunRecord[] = [];
+  const activeRuns: TaskRunRecord[] = [];
+
+  for (const run of taskRuns.values()) {
+    if (TERMINAL_RUN_STATUSES.has(run.status)) {
+      terminalRuns.push(run);
+    } else {
+      activeRuns.push(run);
+    }
+  }
+
+  terminalRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
+  for (const run of terminalRuns) {
+    if (overflow <= 0) break;
+    taskRuns.delete(run.taskId);
+    overflow -= 1;
+  }
+
+  if (overflow > 0) {
+    activeRuns.sort((a, b) => compareRunsByStartedAtDesc(b, a));
+    for (const run of activeRuns) {
+      if (overflow <= 0) break;
+      taskRuns.delete(run.taskId);
+      overflow -= 1;
+    }
+  }
+}
+
+function configureRunPersistence(options: { filePath?: string; debounceMs?: number }) {
+  if (options.filePath !== undefined) {
+    runsFilePath = options.filePath;
+  }
+  if (options.debounceMs !== undefined) {
+    persistDebounceMs = options.debounceMs;
+  }
+}
+
 function loadPersistedRuns() {
   try {
-    if (!fs.existsSync(RUNS_FILE)) return;
-    const raw = fs.readFileSync(RUNS_FILE, 'utf8');
+    if (!fs.existsSync(runsFilePath)) return;
+    const raw = fs.readFileSync(runsFilePath, 'utf8');
     const parsed = JSON.parse(raw) as TaskRunRecord[];
     if (Array.isArray(parsed)) {
-      for (const run of parsed.slice(0, 200)) {
-        if (run && typeof run.taskId === 'string' && typeof run.ownerId === 'string') {
+      for (const run of parsed.slice(0, MAX_TASK_RUNS)) {
+        if (run && typeof run.taskId === 'string') {
           if (run.status === 'running' || run.status === 'queued') {
             run.status = 'failed';
             run.error = 'Server restarted before run completed.';
@@ -139,38 +423,59 @@ function loadPersistedRuns() {
           taskRuns.set(run.taskId, run);
         }
       }
+      pruneTaskRuns();
     }
   } catch (err) {
     console.warn('Could not load persisted runs:', err);
   }
 }
 
-function schedulePersistRuns() {
+async function flushPersistedRuns(): Promise<void> {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+
+  if (persistInFlight) {
+    await persistInFlight;
+    if (!persistDirty) return;
+  }
+
+  if (!persistDirty) return;
+
+  persistInFlight = (async () => {
+    while (persistDirty) {
+      persistDirty = false;
+      if (persistTimer) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+      }
+      try {
+        const items = getSortedRuns().slice(0, MAX_TASK_RUNS);
+        const tmpFile = `${runsFilePath}.tmp`;
+        await fs.promises.writeFile(tmpFile, JSON.stringify(items), 'utf8');
+        await fs.promises.rename(tmpFile, runsFilePath);
+      } catch (err) {
+        console.warn('Could not persist runs:', err);
+      }
+    }
+  })();
+
+  try {
+    await persistInFlight;
+  } finally {
+    persistInFlight = null;
+  }
+}
+
+function persistRuns() {
   persistDirty = true;
-  if (persistTimer) return;
+  if (persistTimer || persistInFlight) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     void flushPersistedRuns();
-  }, 150);
-}
-
-async function flushPersistedRuns() {
-  if (persistInFlight || !persistDirty) return;
-  persistInFlight = true;
-  persistDirty = false;
-  try {
-    const items = [...taskRuns.values()]
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .slice(0, 200);
-    const tmpFile = `${RUNS_FILE}.tmp`;
-    await fsp.writeFile(tmpFile, JSON.stringify(items, null, 2), 'utf8');
-    await fsp.rename(tmpFile, RUNS_FILE);
-  } catch (err) {
-    console.warn('Could not persist runs:', err);
-  } finally {
-    persistInFlight = false;
-    if (persistDirty) void flushPersistedRuns();
-  }
+  }, persistDebounceMs);
+  persistTimer.unref?.();
 }
 
 function updateRun(run: TaskRunRecord, logMessage?: string) {
@@ -178,132 +483,371 @@ function updateRun(run: TaskRunRecord, logMessage?: string) {
     run.logs.push({ at: new Date().toISOString(), message: logMessage });
   }
   taskRuns.set(run.taskId, run);
-  schedulePersistRuns();
-  broadcastRunEvent(run.ownerId, 'run_update', { run });
+  pruneTaskRuns();
+  persistRuns();
+  broadcastRunEvent('run_update', { run });
 }
 
-function agentConcurrencyKey(ownerId: string, agentId: string): string {
-  return `${ownerId}:${agentId}`;
+function isBlockedWebhookHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  return (
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    /^127\./.test(lower) ||
+    /^10\./.test(lower) ||
+    /^192\.168\./.test(lower) ||
+    /^169\.254\./.test(lower) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(lower)
+  );
 }
 
-function drainAgentQueue(ownerId: string, agentId: string, maxConcurrentTasks: number) {
-  const key = agentConcurrencyKey(ownerId, agentId);
-  const queue = pendingQueueByAgent.get(key);
+function termsFor(text: string): Set<string> {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  return new Set(
+    words
+      .filter((word) => word.length > 1 && !STOP_WORDS.has(word))
+      .map((word) => TERM_TO_GROUP.get(word) ?? word),
+  );
+}
+
+function routeLocally(
+  prompt: string,
+  priority: string,
+  agents: AgentRoutingInput[],
+  overrideHints: OverrideHint[] = [],
+) {
+  const taskTerms = termsFor(prompt);
+  const urgent = priority === 'high' || priority === 'urgent';
+  const eligible = agents.filter((agent) => agent.availability !== 'offline');
+  const candidates = eligible.length > 0 ? eligible : agents;
+
+  const overrideBoostByAgent = new Map<string, number>();
+  for (const hint of overrideHints.slice(0, 40)) {
+    const hintTerms = termsFor(hint.prompt);
+    const overlap = [...taskTerms].filter((t) => hintTerms.has(t)).length;
+    if (overlap > 0) {
+      const current = overrideBoostByAgent.get(hint.assignedAgentId) ?? 0;
+      overrideBoostByAgent.set(hint.assignedAgentId, Math.min(18, current + overlap * 4));
+    }
+  }
+
+  const ranked = candidates
+    .map((agent) => {
+      const capabilityTerms = termsFor(agent.capabilities.join(' '));
+      const profileTerms = termsFor(`${agent.name} ${agent.tagline} ${agent.description}`);
+      const capabilityHits = [...taskTerms].filter((term) => capabilityTerms.has(term));
+      const profileHits = [...taskTerms].filter((term) => profileTerms.has(term));
+      const capabilityScore = taskTerms.size
+        ? Math.round(Math.min(100, (capabilityHits.length / Math.max(2, taskTerms.size * 0.45)) * 100))
+        : 0;
+      const profileScore = taskTerms.size
+        ? Math.round(Math.min(100, (profileHits.length / Math.max(3, taskTerms.size * 0.7)) * 100))
+        : 0;
+      const workload = agent.activeTaskCount / Math.max(1, agent.maxConcurrentTasks);
+      const availabilityScore =
+        agent.availability === 'offline'
+          ? 0
+          : Math.max(5, Math.round((agent.availability === 'busy' ? 72 : 100) - Math.min(70, workload * 55)));
+      const overrideBoost = overrideBoostByAgent.get(agent.id) ?? 0;
+      const matchScore = Math.min(
+        100,
+        Math.round(
+          25 +
+            capabilityScore * (urgent ? 0.42 : 0.45) +
+            profileScore * (urgent ? 0.18 : 0.2) +
+            availabilityScore * (urgent ? 0.15 : 0.1) +
+            overrideBoost,
+        ),
+      );
+      return {
+        agent,
+        capabilityScore,
+        profileScore,
+        availabilityScore,
+        matchScore,
+        overrideBoost,
+        hits: capabilityHits,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.matchScore - a.matchScore ||
+        b.availabilityScore - a.availabilityScore ||
+        a.agent.name.localeCompare(b.agent.name),
+    );
+
+  const best = ranked[0];
+  const matchedSkills = best.hits.slice(0, 3);
+  const learnedNote = best.overrideBoost > 0 ? ' (boosted by your past routing preferences)' : '';
+  const rationale = matchedSkills.length
+    ? `${best.agent.name} matches ${matchedSkills.join(', ')} and has ${best.agent.availability} capacity (${best.agent.activeTaskCount}/${best.agent.maxConcurrentTasks} active tasks)${learnedNote}.`
+    : `${best.agent.name} is the best available fit based on its role and current workload${learnedNote}.`;
+  const alternatives = ranked.slice(1, 3).map(
+    (candidate): RoutingAlternative => ({
+      agentId: candidate.agent.id,
+      matchScore: candidate.matchScore,
+      tradeoffNote: candidate.hits.length
+        ? `Also matches ${candidate.hits.slice(0, 2).join(', ')}.`
+        : `${candidate.agent.availability} with ${candidate.agent.activeTaskCount}/${candidate.agent.maxConcurrentTasks} active tasks.`,
+    }),
+  );
+
+  return {
+    suggestedTaskTitle: prompt.split(/\s+/).slice(0, 10).join(' ').replace(/[.!?]+$/, '').slice(0, 100),
+    primaryAgentId: best.agent.id,
+    matchScore: Math.min(100, best.matchScore),
+    capabilityScore: Math.round(best.capabilityScore * 0.8 + best.profileScore * 0.2),
+    availabilityScore: best.availabilityScore,
+    rationale,
+    alternatives,
+  };
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal,
+  onRetry?: (attempt: number, status: number) => void,
+): Promise<globalThis.Response> {
+  const maxAttempts = 3;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, { ...init, signal });
+      if ((response.status === 429 || response.status >= 500) && attempt < maxAttempts) {
+        onRetry?.(attempt, response.status);
+        await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt - 1)));
+        continue;
+      }
+      return response;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      lastError = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt - 1)));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Request failed after retries.');
+}
+
+async function executeMcpPrompt(params: {
+  endpointUrl: string;
+  token?: string;
+  prompt: string;
+  onLog?: (msg: string) => void;
+}): Promise<string> {
+  params.onLog?.(`Discovering MCP tools on ${params.endpointUrl}...`);
+  const discovered = await discoverMcpTools({
+    endpointUrl: params.endpointUrl,
+    token: params.token,
+  });
+  if (!discovered.ok) {
+    throw new Error(discovered.error);
+  }
+  if (discovered.tools.length === 0) {
+    throw new Error('The MCP server connected, but did not expose any callable tools.');
+  }
+  const chosen = discovered.tools[0];
+  params.onLog?.(`Calling MCP tool "${chosen.name}"...`);
+
+  const properties = chosen.inputSchema?.properties ?? {};
+  const keys = Object.keys(properties);
+  const args: Record<string, unknown> = {};
+  const preferred = keys.find((k) =>
+    ['query', 'q', 'search', 'prompt', 'message', 'text', 'input', 'request', 'topic'].includes(k.toLowerCase()),
+  );
+  if (preferred) {
+    args[preferred] = params.prompt.slice(0, 2000);
+  } else if (keys.length > 0) {
+    args[keys[0]] = params.prompt.slice(0, 2000);
+  } else {
+    args.query = params.prompt.slice(0, 2000);
+  }
+
+  const called = await callMcpTool({
+    endpointUrl: params.endpointUrl,
+    token: params.token,
+    toolName: chosen.name,
+    arguments: args,
+  });
+  if (!called.ok) {
+    throw new Error(called.error);
+  }
+  if (called.isError) {
+    throw new Error(called.text || `MCP tool "${chosen.name}" reported an error.`);
+  }
+  return called.text || `Tool "${chosen.name}" completed with no text output.`;
+}
+
+function buildLocalExecutionBrief(
+  agent: { name: string; tagline?: string; capabilities?: string[] },
+  taskTitle: string,
+  prompt: string,
+  priority: string,
+): string {
+  const matchedCaps = (agent.capabilities || []).slice(0, 3).join(', ') || 'General execution';
+  return [
+    `${agent.name} is not connected to a live AI provider, MCP server, or webhook yet.`,
+    '',
+    `Task: ${taskTitle} (${priority.toUpperCase()})`,
+    `Capabilities: ${matchedCaps}`,
+    `Request: "${prompt.slice(0, 240)}${prompt.length > 240 ? '...' : ''}"`,
+    '',
+    'To get live streaming replies from this agent:',
+    '• Open Connections and paste an OpenAI, Anthropic, Gemini, xAI, or Ollama key/URL (or set it in .env), OR',
+    '• Edit this agent to connect an MCP server, HTTPS Webhook, or OpenAI-compatible API endpoint.',
+  ].join('\n');
+}
+
+function drainAgentQueue(agentId: string, maxConcurrentTasks: number) {
+  const queue = pendingQueueByAgent.get(agentId);
   if (!queue || queue.length === 0) return;
 
-  let active = runningCountByAgent.get(key) ?? 0;
+  let active = runningCountByAgent.get(agentId) ?? 0;
   while (active < Math.max(1, maxConcurrentTasks) && queue.length > 0) {
     const nextJob = queue.shift()!;
     active += 1;
-    runningCountByAgent.set(key, active);
-    void executeQueuedJob(nextJob, true);
+    runningCountByAgent.set(agentId, active);
+    void executeQueuedJob(nextJob);
   }
 }
 
-async function executeQueuedJob(
-  job: QueuedRunJob,
-  holdsConcurrencySlot: boolean,
-): Promise<TaskRunRecord | undefined> {
-  const key = agentConcurrencyKey(job.ownerId, job.agent.id);
+async function executeQueuedJob(job: QueuedRunJob): Promise<TaskRunRecord | undefined> {
   const run = taskRuns.get(job.taskId);
   if (!run || run.status === 'cancelled') {
-    if (holdsConcurrencySlot) {
-      const active = Math.max(0, (runningCountByAgent.get(key) ?? 1) - 1);
-      runningCountByAgent.set(key, active);
-      drainAgentQueue(job.ownerId, job.agent.id, job.agent.maxConcurrentTasks);
-    }
+    const active = Math.max(0, (runningCountByAgent.get(job.agent.id) ?? 1) - 1);
+    runningCountByAgent.set(job.agent.id, active);
+    drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
     return run;
   }
 
   const controller = new AbortController();
-  const handle = { controller, timedOut: false };
-  activeControllers.set(job.taskId, handle);
-  const timeout = setTimeout(() => {
-    handle.timedOut = true;
-    controller.abort();
-  }, 60_000);
+  activeControllers.set(job.taskId, controller);
+  const timeout = setTimeout(() => controller.abort(), 90000);
 
   run.status = 'running';
   updateRun(run, `Started execution on ${job.agent.name} (${job.mode} runner).`);
 
   try {
-    const env = currentEnv();
     if (job.mode === 'mcp') {
-      const output = await executeMcpRun({
-        endpointUrl: job.agent.endpointUrl,
-        token: job.mcpToken,
+      const output = await executeMcpPrompt({
+        endpointUrl: job.resolvedEndpoint || job.agent.endpointUrl,
+        token: job.agent.mcpToken,
         prompt: job.prompt,
-        agentName: job.agent.name,
         onLog: (msg) => updateRun(run, msg),
       });
       const completedAt = new Date().toISOString();
       run.status = 'completed';
       run.completedAt = completedAt;
-      run.durationMs = Math.max(0, new Date(completedAt).getTime() - new Date(run.startedAt).getTime());
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
       run.output = output.slice(0, 12000);
       updateRun(run, `MCP completed in ${(run.durationMs / 1000).toFixed(1)}s.`);
     } else if (job.mode === 'webhook') {
-      updateRun(run, `Sending HTTPS POST webhook for ${job.agent.name}...`);
-      const res = await dispatchWebhookSafe({
-        endpointUrl: job.agent.endpointUrl,
-        agentName: job.agent.name,
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(job.agent.endpointUrl);
+      } catch {
+        throw new Error('Invalid webhook URL format.');
+      }
+      if (parsedUrl.protocol !== 'https:') {
+        throw new Error('Webhook endpoints must use https://.');
+      }
+      if (isBlockedWebhookHost(parsedUrl.hostname)) {
+        throw new Error('Private network and localhost webhook targets are not permitted.');
+      }
+
+      updateRun(run, `Sending HTTPS POST to ${parsedUrl.hostname}...`);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Switchboard-Webhook/1.0',
+      };
+      if (job.resolvedApiKey) headers.Authorization = `Bearer ${job.resolvedApiKey}`;
+
+      const payload = {
+        event: 'switchboard.task.dispatched',
         taskId: job.taskId,
-        taskTitle: job.taskTitle,
-        prompt: job.prompt,
-        priority: job.priority,
-        matchScore: job.matchScore,
-        signal: controller.signal,
-        onRetry: (attempt, status) =>
-          updateRun(run, `Webhook returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
-      });
-      if (!res.ok) throw new Error(res.error);
+        agentId: job.agent.id,
+        agentName: job.agent.name,
+        replyUrl: job.replyBaseUrl ? `${job.replyBaseUrl}/api/bus/inbound` : undefined,
+        task: {
+          title: job.taskTitle,
+          prompt: job.prompt,
+          priority: job.priority,
+          matchScore: typeof job.matchScore === 'number' ? job.matchScore : null,
+        },
+        text: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
+        content: `[Switchboard -> ${job.agent.name}] ${job.taskTitle}\n${job.prompt}`,
+        sentAt: new Date().toISOString(),
+      };
+
+      const upstream = await fetchWithRetry(
+        parsedUrl.toString(),
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        },
+        controller.signal,
+        (attempt, status) => updateRun(run, `Webhook returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
+      );
+
+      const rawText = await upstream.text().catch(() => '');
+      if (!upstream.ok) {
+        throw new Error(
+          `Webhook returned HTTP ${upstream.status}${rawText ? `: ${rawText.slice(0, 240)}` : ''}`,
+        );
+      }
+
       const completedAt = new Date().toISOString();
       run.status = 'completed';
       run.completedAt = completedAt;
-      run.durationMs = Math.max(0, new Date(completedAt).getTime() - new Date(run.startedAt).getTime());
-      run.output = res.responseBody || `Webhook accepted task (HTTP ${res.statusCode}).`;
-      updateRun(run, `Webhook responded with HTTP ${res.statusCode}.`);
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
+      run.output = extractWebhookReplyText(rawText, upstream.status);
+      updateRun(run, `Webhook responded with HTTP ${upstream.status}.`);
     } else if (
       job.mode === 'gemini' ||
       job.mode === 'openai' ||
       job.mode === 'anthropic' ||
       job.mode === 'xai' ||
-      job.mode === 'ollama'
+      job.mode === 'ollama' ||
+      job.mode === 'openai_compatible'
     ) {
-      updateRun(run, `Streaming ${job.mode.toUpperCase()} response for ${job.agent.name}...`);
-      let lastChunkAt = 0;
-      const output = await executeAiProviderStream(
-        job.mode,
-        env,
-        job.agent,
-        job.taskTitle,
-        job.prompt,
-        job.priority,
-        controller.signal,
-        (chunk) => {
-          run.output = ((run.output || '') + chunk).slice(0, 12000);
+      updateRun(run, `Streaming live response from ${job.mode.toUpperCase()} for ${job.agent.name}...`);
+      const systemInstruction = buildAgentSystemPrompt(job.agent);
+      const userMessage = `Task: ${job.taskTitle}\nPriority: ${job.priority}\n\nRequest:\n${job.prompt}`;
+      let lastBroadcastAt = 0;
+
+      const output = await streamLlmResponse({
+        mode: job.mode,
+        apiKey: job.resolvedApiKey,
+        endpointUrl: job.resolvedEndpoint,
+        model: job.resolvedModel || job.agent.model,
+        systemInstruction,
+        messages: [{ role: 'user', content: userMessage }],
+        signal: controller.signal,
+        onDelta: (_delta, accumulated) => {
+          run.output = accumulated.slice(0, 12000);
           const now = Date.now();
-          if (now - lastChunkAt >= 100) {
-            lastChunkAt = now;
-            broadcastRunEvent(job.ownerId, 'run_chunk', {
-              taskId: run.taskId,
-              chunk,
-              output: run.output,
-            });
+          if (now - lastBroadcastAt >= 120) {
+            lastBroadcastAt = now;
+            broadcastRunEvent('run_update', { run });
           }
         },
-        (attempt, status) =>
-          updateRun(run, `Provider returned HTTP ${status}; retrying (attempt ${attempt + 1})...`),
-      );
+      });
+
       const completedAt = new Date().toISOString();
       run.status = 'completed';
       run.completedAt = completedAt;
-      run.durationMs = Math.max(0, new Date(completedAt).getTime() - new Date(run.startedAt).getTime());
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
       run.output = output.slice(0, 12000);
       updateRun(run, `Completed in ${(run.durationMs / 1000).toFixed(1)}s.`);
     } else if (job.mode === 'web_launch') {
       run.status = 'launched';
-      run.output = `Task routed to ${job.agent.name} (${job.agent.endpointUrl}).\n\nPrompt:\n${job.prompt}\n\nTip: Set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, or OLLAMA_URL in .env for autonomous execution inside Switchboard.`;
+      run.output = `Task routed to ${job.agent.name} (${job.agent.endpointUrl}).\n\nPrompt:\n${job.prompt}\n\nTip: Add an API key in Connections (or .env) to stream live replies from ${job.agent.name} right inside Switchboard.`;
       updateRun(
         run,
         job.launchedInBrowser
@@ -311,49 +855,33 @@ async function executeQueuedJob(
           : `Prepared web launch for ${job.agent.name}. Click "Open ${job.agent.name}" to continue.`,
       );
     } else {
-      updateRun(run, `Generating structured execution brief for ${job.agent.name}...`);
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, 250);
-        controller.signal.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new Error('Run cancelled by user.'));
-          },
-          { once: true },
-        );
-      });
+      updateRun(run, `No live provider configured for ${job.agent.name}; generated setup guidance.`);
       const completedAt = new Date().toISOString();
       run.status = 'completed';
       run.completedAt = completedAt;
-      run.durationMs = Math.max(0, new Date(completedAt).getTime() - new Date(run.startedAt).getTime());
+      run.durationMs = new Date(completedAt).getTime() - new Date(run.startedAt).getTime();
       run.output = buildLocalExecutionBrief(job.agent, job.taskTitle, job.prompt, job.priority);
       updateRun(run, 'Execution brief ready.');
     }
   } catch (err) {
     if ((run.status as RunExecutionStatus) !== 'cancelled') {
       const failedAt = new Date().toISOString();
-      const wasUserCancel = controller.signal.aborted && !handle.timedOut;
-      run.status = wasUserCancel ? 'cancelled' : 'failed';
+      run.status = controller.signal.aborted ? 'cancelled' : 'failed';
       run.completedAt = failedAt;
-      run.durationMs = Math.max(0, new Date(failedAt).getTime() - new Date(run.startedAt).getTime());
-      run.error = wasUserCancel
+      run.durationMs = new Date(failedAt).getTime() - new Date(run.startedAt).getTime();
+      run.error = controller.signal.aborted
         ? 'Run cancelled.'
-        : handle.timedOut
-          ? 'Execution timed out after 60s.'
-          : err instanceof Error
-            ? err.message
-            : 'Agent execution failed.';
+        : err instanceof Error
+          ? err.message
+          : 'Agent execution failed.';
       updateRun(run, run.status === 'cancelled' ? 'Run cancelled.' : `Error: ${run.error}`);
     }
   } finally {
     clearTimeout(timeout);
     activeControllers.delete(job.taskId);
-    if (holdsConcurrencySlot) {
-      const active = Math.max(0, (runningCountByAgent.get(key) ?? 1) - 1);
-      runningCountByAgent.set(key, active);
-      drainAgentQueue(job.ownerId, job.agent.id, job.agent.maxConcurrentTasks);
-    }
+    const active = Math.max(0, (runningCountByAgent.get(job.agent.id) ?? 1) - 1);
+    runningCountByAgent.set(job.agent.id, active);
+    drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
   }
 
   return run;
@@ -363,14 +891,12 @@ function enqueueTaskRun(
   job: QueuedRunJob,
   meta?: { pipelineId?: string; pipelineStep?: number; pipelineTotal?: number },
 ): TaskRunRecord {
-  const key = agentConcurrencyKey(job.ownerId, job.agent.id);
   const startedAt = new Date().toISOString();
-  const active = runningCountByAgent.get(key) ?? 0;
+  const active = runningCountByAgent.get(job.agent.id) ?? 0;
   const isQueued = active >= Math.max(1, job.agent.maxConcurrentTasks);
 
   const run: TaskRunRecord = {
     taskId: job.taskId,
-    ownerId: job.ownerId,
     agentId: job.agent.id,
     agentName: job.agent.name,
     taskTitle: job.taskTitle,
@@ -395,358 +921,577 @@ function enqueueTaskRun(
   };
 
   taskRuns.set(job.taskId, run);
-  schedulePersistRuns();
-  broadcastRunEvent(job.ownerId, 'run_update', { run });
+  pruneTaskRuns();
+  persistRuns();
+  broadcastRunEvent('run_update', { run });
 
-  const queue = pendingQueueByAgent.get(key) ?? [];
+  const queue = pendingQueueByAgent.get(job.agent.id) ?? [];
   queue.push(job);
-  pendingQueueByAgent.set(key, queue);
-  drainAgentQueue(job.ownerId, job.agent.id, job.agent.maxConcurrentTasks);
+  pendingQueueByAgent.set(job.agent.id, queue);
+  drainAgentQueue(job.agent.id, job.agent.maxConcurrentTasks);
 
   return run;
 }
 
-loadPersistedRuns();
-
-async function requireAuth(req: Request, res: Response): Promise<AuthenticatedUser | null> {
-  const user = await resolveAuthenticatedUser(requestHeadersAdapter(req), currentEnv());
-  if (!user) {
-    res.status(401).json({ error: 'Authentication required. Please sign in first.' });
-    return null;
+function registerChannelController(channelId: string, controller: AbortController) {
+  let set = channelControllers.get(channelId);
+  if (!set) {
+    set = new Set();
+    channelControllers.set(channelId, set);
   }
-  return user;
+  set.add(controller);
 }
 
-async function startServer() {
-  const app = express();
-  const port = Number(process.env.PORT) || 3000;
+function unregisterChannelController(channelId: string, controller: AbortController) {
+  const set = channelControllers.get(channelId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) channelControllers.delete(channelId);
+}
 
-  app.use(express.json({ limit: '256kb' }));
+function buildChannelHistoryForAgent(channelId: string, agent: ExecutableAgent, limit = 16): ChatTurn[] {
+  const recent = busMessages
+    .filter((m) => m.channelId === channelId && m.status === 'complete' && m.content.trim())
+    .slice(-limit);
+  return recent.map((m) => {
+    if (m.senderType === 'agent' && m.senderId === agent.id) {
+      return { role: 'assistant', content: m.content };
+    }
+    const prefix =
+      m.senderType === 'agent'
+        ? `[Message from @${m.senderName}${m.targetAgentName ? ` to @${m.targetAgentName}` : ''}]: `
+        : `[User (${m.senderName})]: `;
+    return { role: 'user', content: `${prefix}${m.content}` };
+  });
+}
+
+async function runSingleBusAgentTurn(params: {
+  channelId: string;
+  agent: ExecutableAgent;
+  allAgents: ExecutableAgent[];
+  triggerMessage: BusMessage;
+  providerKeys?: ProviderKeysInput;
+  replyBaseUrl: string;
+  handoffDepth: number;
+  collaborateMode: boolean;
+  controller: AbortController;
+}): Promise<BusMessage | null> {
+  const {
+    channelId,
+    agent,
+    allAgents,
+    triggerMessage,
+    providerKeys,
+    replyBaseUrl,
+    handoffDepth,
+    collaborateMode,
+    controller,
+  } = params;
+
+  if (controller.signal.aborted) return null;
+
+  const resolved = resolveExecutionMode(agent, getEnvProviderKeys(), providerKeys);
+  const now = new Date().toISOString();
+  const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  const outgoing: BusMessage = {
+    id: messageId,
+    channelId,
+    senderType: 'agent',
+    senderId: agent.id,
+    senderName: agent.name,
+    senderColor: agent.accentColor || 'blue',
+    targetAgentId: triggerMessage.senderType === 'agent' ? triggerMessage.senderId : undefined,
+    targetAgentName: triggerMessage.senderType === 'agent' ? triggerMessage.senderName : undefined,
+    content: '',
+    status: 'streaming',
+    mode: resolved.mode,
+    replyToId: triggerMessage.id,
+    handoffDepth,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  upsertBusMessage(outgoing);
+  setAgentTyping({
+    channelId,
+    messageId,
+    agentId: agent.id,
+    agentName: agent.name,
+    status: 'typing',
+    updatedAt: now,
+  });
+
+  try {
+    if (
+      resolved.mode === 'gemini' ||
+      resolved.mode === 'openai' ||
+      resolved.mode === 'anthropic' ||
+      resolved.mode === 'xai' ||
+      resolved.mode === 'ollama' ||
+      resolved.mode === 'openai_compatible'
+    ) {
+      const systemInstruction = buildAgentSystemPrompt(agent, allAgents, {
+        allowHandoffs: true,
+        collaborateMode,
+      });
+      const history = buildChannelHistoryForAgent(channelId, agent);
+      if (history.length === 0) {
+        history.push({ role: 'user', content: triggerMessage.content });
+      }
+      const fullText = await streamLlmResponse({
+        mode: resolved.mode,
+        apiKey: resolved.apiKey,
+        endpointUrl: resolved.endpointUrl,
+        model: resolved.model || agent.model,
+        systemInstruction,
+        messages: history,
+        signal: controller.signal,
+        onDelta: (delta, accumulated) => {
+          outgoing.content = accumulated.slice(0, 16000);
+          outgoing.updatedAt = new Date().toISOString();
+          broadcastBusEvent('message_delta', {
+            channelId,
+            messageId,
+            delta,
+            content: outgoing.content,
+          });
+        },
+      });
+      outgoing.content = fullText || '(No response text returned.)';
+      outgoing.status = 'complete';
+      outgoing.updatedAt = new Date().toISOString();
+    } else if (resolved.mode === 'mcp') {
+      outgoing.content = `Connecting to MCP server (${agent.endpointUrl})...`;
+      broadcastBusEvent('message_delta', {
+        channelId,
+        messageId,
+        delta: outgoing.content,
+        content: outgoing.content,
+      });
+      const result = await executeMcpPrompt({
+        endpointUrl: resolved.endpointUrl || agent.endpointUrl || '',
+        token: agent.mcpToken,
+        prompt: triggerMessage.content,
+        onLog: (step) => {
+          outgoing.content = step;
+          broadcastBusEvent('message_delta', {
+            channelId,
+            messageId,
+            delta: '',
+            content: step,
+          });
+        },
+      });
+      outgoing.content = result;
+      outgoing.status = 'complete';
+      outgoing.updatedAt = new Date().toISOString();
+    } else if (resolved.mode === 'webhook') {
+      const rawUrl = resolved.endpointUrl || agent.endpointUrl || '';
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' || isBlockedWebhookHost(parsed.hostname)) {
+        throw new Error('Webhook endpoints must use a public https:// URL.');
+      }
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Switchboard-Bus/1.0',
+      };
+      if (resolved.apiKey) headers.Authorization = `Bearer ${resolved.apiKey}`;
+      const res = await fetchWithRetry(
+        parsed.toString(),
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            event: 'switchboard.bus.message',
+            channelId,
+            messageId,
+            replyUrl: `${replyBaseUrl}/api/bus/inbound`,
+            from: {
+              type: triggerMessage.senderType,
+              id: triggerMessage.senderId,
+              name: triggerMessage.senderName,
+            },
+            to: {
+              id: agent.id,
+              name: agent.name,
+            },
+            content: triggerMessage.content,
+            text: triggerMessage.content,
+            sentAt: new Date().toISOString(),
+          }),
+        },
+        controller.signal,
+      );
+      const rawText = await res.text().catch(() => '');
+      if (!res.ok) {
+        throw new Error(`Webhook returned HTTP ${res.status}${rawText ? `: ${rawText.slice(0, 200)}` : ''}`);
+      }
+      outgoing.content = extractWebhookReplyText(rawText, res.status);
+      outgoing.status = 'complete';
+      outgoing.updatedAt = new Date().toISOString();
+    } else {
+      outgoing.content = [
+        `${agent.name} received your message, but isn't connected to a live AI API, MCP server, or webhook yet.`,
+        'Open Connections to paste an OpenAI, Anthropic, Gemini, xAI, or Ollama key/URL (or configure an MCP/Webhook endpoint on this agent) so it can type live replies here.',
+      ].join('\n\n');
+      outgoing.status = 'complete';
+      outgoing.updatedAt = new Date().toISOString();
+    }
+  } catch (err) {
+    outgoing.status = 'error';
+    outgoing.error = controller.signal.aborted
+      ? 'Stopped by user.'
+      : err instanceof Error
+        ? err.message
+        : 'Agent execution failed.';
+    if (!outgoing.content) {
+      outgoing.content = `Error: ${outgoing.error}`;
+    }
+    outgoing.updatedAt = new Date().toISOString();
+  } finally {
+    setAgentTyping({
+      channelId,
+      messageId,
+      agentId: agent.id,
+      agentName: agent.name,
+      status: 'idle',
+      updatedAt: new Date().toISOString(),
+    });
+    upsertBusMessage(outgoing);
+  }
+
+  return outgoing;
+}
+
+async function runBusConversationFlow(params: {
+  channelId: string;
+  initialMessage: BusMessage;
+  initialTargets: ExecutableAgent[];
+  allAgents: ExecutableAgent[];
+  providerKeys?: ProviderKeysInput;
+  replyBaseUrl: string;
+  maxHandoffs: number;
+  collaborate: boolean;
+  rounds: number;
+}) {
+  const controller = new AbortController();
+  registerChannelController(params.channelId, controller);
+
+  try {
+    if (params.collaborate && params.initialTargets.length >= 2) {
+      const totalRounds = Math.max(1, Math.min(4, params.rounds));
+      let lastMessage = params.initialMessage;
+      for (let round = 0; round < totalRounds; round += 1) {
+        for (const agent of params.initialTargets) {
+          if (controller.signal.aborted) return;
+          const reply = await runSingleBusAgentTurn({
+            channelId: params.channelId,
+            agent,
+            allAgents: params.allAgents,
+            triggerMessage: lastMessage,
+            providerKeys: params.providerKeys,
+            replyBaseUrl: params.replyBaseUrl,
+            handoffDepth: round,
+            collaborateMode: true,
+            controller,
+          });
+          if (reply && reply.status === 'complete') {
+            lastMessage = reply;
+          }
+        }
+      }
+      return;
+    }
+
+    // Standard mode: run initial target(s), then follow @AgentName handoffs back and forth
+    const queue: Array<{ agent: ExecutableAgent; trigger: BusMessage; depth: number }> =
+      params.initialTargets.map((agent) => ({
+        agent,
+        trigger: params.initialMessage,
+        depth: 0,
+      }));
+
+    let handoffsExecuted = 0;
+    const maxHandoffs = Math.max(0, Math.min(8, params.maxHandoffs));
+
+    while (queue.length > 0 && !controller.signal.aborted) {
+      const current = queue.shift()!;
+      const reply = await runSingleBusAgentTurn({
+        channelId: params.channelId,
+        agent: current.agent,
+        allAgents: params.allAgents,
+        triggerMessage: current.trigger,
+        providerKeys: params.providerKeys,
+        replyBaseUrl: params.replyBaseUrl,
+        handoffDepth: current.depth,
+        collaborateMode: false,
+        controller,
+      });
+
+      if (!reply || reply.status !== 'complete' || controller.signal.aborted) continue;
+      if (handoffsExecuted >= maxHandoffs) continue;
+      if (/\[DONE\]/i.test(reply.content)) continue;
+
+      const mentioned = findMentionedPeers(reply.content, params.allAgents, current.agent.id);
+      for (const nextAgent of mentioned.slice(0, 2)) {
+        if (handoffsExecuted >= maxHandoffs) break;
+        handoffsExecuted += 1;
+        reply.targetAgentId = nextAgent.id;
+        reply.targetAgentName = nextAgent.name;
+        upsertBusMessage(reply);
+        queue.push({ agent: nextAgent, trigger: reply, depth: current.depth + 1 });
+      }
+    }
+  } finally {
+    unregisterChannelController(params.channelId, controller);
+  }
+}
+
+function sanitizeAgentPayload(raw: Record<string, unknown>): ExecutableAgent & {
+  id: string;
+  name: string;
+  tagline: string;
+  description: string;
+  capabilities: string[];
+  endpointUrl: string;
+  connectionType: ConnectionKind;
+  maxConcurrentTasks: number;
+} {
+  const conn = typeof raw.connectionType === 'string' && VALID_CONNECTION_TYPES.has(raw.connectionType as ConnectionKind)
+    ? (raw.connectionType as ConnectionKind)
+    : 'none';
+  const validProviders = new Set(['openai', 'anthropic', 'gemini', 'xai', 'ollama', 'openai_compatible']);
+  const provider =
+    typeof raw.provider === 'string' && validProviders.has(raw.provider)
+      ? (raw.provider as ExecutableAgent['provider'])
+      : undefined;
+
+  return {
+    id: String(raw.id || '').slice(0, 128),
+    name: String(raw.name || '').slice(0, 60),
+    tagline: String(raw.tagline || '').slice(0, 120),
+    description: String(raw.description || '').slice(0, 600),
+    capabilities: Array.isArray(raw.capabilities)
+      ? raw.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
+      : [],
+    accentColor: typeof raw.accentColor === 'string' ? raw.accentColor.slice(0, 20) : 'blue',
+    endpointUrl: String(raw.endpointUrl || '').trim().slice(0, 300),
+    connectionType: conn,
+    provider,
+    model: typeof raw.model === 'string' ? raw.model.trim().slice(0, 120) : undefined,
+    systemPrompt: typeof raw.systemPrompt === 'string' ? raw.systemPrompt.trim().slice(0, 2000) : undefined,
+    apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() || undefined : undefined,
+    mcpToken: typeof raw.mcpToken === 'string' ? raw.mcpToken.trim() || undefined : undefined,
+    maxConcurrentTasks: Math.max(1, Math.min(20, Number(raw.maxConcurrentTasks) || 4)),
+  };
+}
+
+function createApp() {
+  const app = express();
+
+  app.use(express.json({ limit: '512kb' }));
 
   app.get('/api/health', (_req, res) => {
-    const env = currentEnv();
-    const providers = getConfiguredProviders(env);
-    res.json({
-      ok: true,
-      providers,
-      authMode: env.SESSION_SECRET?.trim() ? 'signed' : 'unsigned-dev',
-      aiRouting: providers.gemini ? 'gemini-decision-2' : 'hybrid-local',
-    });
+    res.json({ ok: true, providers: getConfiguredProviders() });
   });
 
-  app.get('/api/auth/me', async (req, res) => {
-    const user = await resolveAuthenticatedUser(requestHeadersAdapter(req), currentEnv());
-    res.json({ user });
+  // Auth routes (matching worker.ts so local dev & Node deployments work seamlessly)
+  app.get('/api/auth/me', (req, res) => {
+    res.json({ user: getAuthenticatedUser(req) });
   });
 
-  app.post('/api/auth/login', async (req, res) => {
+  app.post('/api/auth/login', (req, res) => {
     const body = (req.body ?? {}) as { email?: string; displayName?: string };
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    if (!isValidEmail(email)) {
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
-    const displayName = (
-      (typeof body.displayName === 'string' ? body.displayName.trim() : '') ||
-      email.split('@')[0] ||
-      'Workspace Owner'
-    ).slice(0, 100);
-    const token = await createSessionToken({ email, displayName }, process.env.SESSION_SECRET);
-    const uid = await emailToUid(email);
-    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttpsRequest(req)));
+    const displayName =
+      (typeof body.displayName === 'string' ? body.displayName.trim() : '') || email.split('@')[0];
+    const payload = Buffer.from(
+      JSON.stringify({ email, displayName: displayName.slice(0, 100) }),
+      'utf8',
+    ).toString('base64');
+    const uid = `cf_${email.replace(/[^a-z0-9]/g, '_')}`;
+    const isHttps = req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE}=${encodeURIComponent(payload)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`,
+    );
     return res.json({
       user: {
         uid,
         email,
-        displayName,
+        displayName: displayName.slice(0, 100),
         provider: 'cloudflare_session',
       },
     });
   });
 
-  app.post('/api/auth/request-otp', (req, res) => {
-    const body = (req.body ?? {}) as { email?: string };
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    if (!isValidEmail(email)) {
-      return res.status(400).json({ error: 'Please enter a valid email address.' });
-    }
-    const code = generateOtpCode();
-    devOtp.set(email, { code, expiresAt: Date.now() + 10 * 60_000, attempts: 0 });
-    return res.json({ ok: true, deliveredVia: 'dev', devCode: code });
-  });
-
-  app.post('/api/auth/verify-otp', async (req, res) => {
-    const body = (req.body ?? {}) as { email?: string; code?: string; displayName?: string };
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const code = typeof body.code === 'string' ? body.code.trim() : '';
-    const entry = devOtp.get(email);
-    if (!entry || entry.expiresAt < Date.now()) {
-      devOtp.delete(email);
-      return res.status(401).json({ error: 'Verification code expired. Request a new code.' });
-    }
-    if (entry.attempts >= 5 || entry.code !== code) {
-      entry.attempts += 1;
-      return res.status(401).json({ error: 'Invalid verification code.' });
-    }
-    devOtp.delete(email);
-    const displayName = (
-      (typeof body.displayName === 'string' ? body.displayName.trim() : '') ||
-      email.split('@')[0] ||
-      'Workspace Owner'
-    ).slice(0, 100);
-    const token = await createSessionToken({ email, displayName }, process.env.SESSION_SECRET);
-    const uid = await emailToUid(email);
-    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, isHttpsRequest(req)));
-    return res.json({
-      user: { uid, email, displayName, provider: 'cloudflare_session' },
-    });
-  });
-
   app.post('/api/auth/logout', (req, res) => {
-    res.setHeader('Set-Cookie', buildLogoutCookieHeader(isHttpsRequest(req)));
+    const isHttps = req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`,
+    );
     return res.json({ ok: true });
   });
 
-  app.get('/api/workspaces', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    let list = devWorkspaces.get(user.uid);
-    if (!list) {
-      list = [
-        {
-          id: `ws_${user.uid}`,
-          name: 'Personal Workspace',
-          role: 'owner',
-          ownerUid: user.uid,
-          createdAt: new Date().toISOString(),
-        },
-      ];
-      devWorkspaces.set(user.uid, list);
-    }
-    return res.json({ workspaces: list, activeWorkspaceId: list[0].id, cloudD1: false });
-  });
+  // Universal Agent Connection Tester
+  app.post('/api/agents/test', async (req, res) => {
+    const started = Date.now();
+    try {
+      const body = (req.body ?? {}) as {
+        agent?: Record<string, unknown>;
+        apiKey?: string;
+        mcpToken?: string;
+        providerKeys?: ProviderKeysInput;
+      };
+      if (!body.agent || typeof body.agent !== 'object') {
+        return res.status(400).json({ ok: false, error: 'Agent details are required.' });
+      }
+      const agent = sanitizeAgentPayload(body.agent);
+      if (body.apiKey) agent.apiKey = body.apiKey.trim();
+      if (body.mcpToken) agent.mcpToken = body.mcpToken.trim();
 
-  app.post('/api/workspaces', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const name = String((req.body as { name?: string })?.name || '').trim().slice(0, 60);
-    if (!name) return res.status(400).json({ error: 'Workspace name is required.' });
-    const list = devWorkspaces.get(user.uid) ?? [
-      {
-        id: `ws_${user.uid}`,
-        name: 'Personal Workspace',
-        role: 'owner',
-        ownerUid: user.uid,
-        createdAt: new Date().toISOString(),
-      },
-    ];
-    const ws: WorkspaceSummary = {
-      id: `ws_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-      name,
-      role: 'owner',
-      ownerUid: user.uid,
-      createdAt: new Date().toISOString(),
-    };
-    list.push(ws);
-    devWorkspaces.set(user.uid, list);
-    return res.status(201).json({ workspace: ws, cloudD1: false });
-  });
+      const resolved = resolveExecutionMode(agent, getEnvProviderKeys(), body.providerKeys);
 
-  app.get('/api/workspace', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    return res.json({ cloudEnabled: false, workspaceId: `ws_${user.uid}` });
-  });
-
-  app.get('/api/vault/secrets', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const map = devVault.get(user.uid);
-    return res.json({ secrets: map ? [...map.values()].map((v) => v.meta) : [], encrypted: false });
-  });
-
-  app.post('/api/vault/secrets', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const body = (req.body ?? {}) as { scope?: string; label?: string; value?: string };
-    const scope = String(body.scope || '').trim().slice(0, 120);
-    const label = String(body.label || scope).trim().slice(0, 80);
-    const value = String(body.value || '').trim();
-    if (!scope || !value) return res.status(400).json({ error: 'scope and value are required.' });
-    let map = devVault.get(user.uid);
-    if (!map) {
-      map = new Map();
-      devVault.set(user.uid, map);
-    }
-    const meta: VaultSecretMetadata = {
-      id: `sec_${crypto.randomUUID().slice(0, 10)}`,
-      scope,
-      label,
-      maskedHint: value.length >= 10 ? `••••${value.slice(-4)}` : '••••••••',
-      updatedAt: new Date().toISOString(),
-    };
-    map.set(scope, { meta, value });
-    return res.status(201).json({ secret: meta });
-  });
-
-  app.delete('/api/vault/secrets/:scope', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    devVault.get(user.uid)?.delete(decodeURIComponent(req.params.scope));
-    return res.json({ ok: true });
-  });
-
-  app.get('/api/playbooks', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    return res.json({ playbooks: devPlaybooks.get(user.uid) ?? [] });
-  });
-
-  app.post('/api/playbooks', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const body = (req.body ?? {}) as Partial<PlaybookRecord>;
-    const name = String(body.name || '').trim();
-    const promptTemplate = String(body.promptTemplate || '').trim();
-    const steps = Array.isArray(body.steps) ? body.steps.slice(0, 5) : [];
-    if (!name || !promptTemplate || steps.length < 2) {
-      return res.status(400).json({ error: 'Playbook needs a name, prompt, and at least 2 steps.' });
-    }
-    const now = new Date().toISOString();
-    const playbook: PlaybookRecord = {
-      id: body.id?.trim() || `pb_${crypto.randomUUID().slice(0, 12)}`,
-      workspaceId: `ws_${user.uid}`,
-      ownerUid: user.uid,
-      name: name.slice(0, 80),
-      description: String(body.description || '').slice(0, 300),
-      promptTemplate: promptTemplate.slice(0, 2000),
-      steps,
-      createdAt: now,
-      updatedAt: now,
-    };
-    const list = devPlaybooks.get(user.uid) ?? [];
-    devPlaybooks.set(user.uid, [playbook, ...list.filter((p) => p.id !== playbook.id)].slice(0, 30));
-    return res.status(201).json({ playbook });
-  });
-
-  app.delete('/api/playbooks/:id', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const list = devPlaybooks.get(user.uid) ?? [];
-    devPlaybooks.set(user.uid, list.filter((p) => p.id !== req.params.id));
-    return res.json({ ok: true });
-  });
-
-  app.get('/api/monitors', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    return res.json({ monitors: devMonitors.get(user.uid) ?? [] });
-  });
-
-  app.post('/api/monitors', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const body = (req.body ?? {}) as Partial<ServerMonitorRecord>;
-    const now = new Date().toISOString();
-    const monitor: ServerMonitorRecord = {
-      id: body.id?.trim() || `mon_${crypto.randomUUID().slice(0, 12)}`,
-      workspaceId: `ws_${user.uid}`,
-      ownerUid: user.uid,
-      title: String(body.title || 'Monitor').slice(0, 120),
-      instruction: String(body.instruction || '').slice(0, 1000),
-      agentId: String(body.agentId || 'rss-news'),
-      agentName: String(body.agentName || 'RSS News'),
-      endpointUrl: String(body.endpointUrl || '').slice(0, 300),
-      intervalMs: Math.max(60_000, Number(body.intervalMs) || 900_000),
-      enabled: body.enabled !== false,
-      alertWebhookUrl: String(body.alertWebhookUrl || '').slice(0, 300),
-      seenIds: Array.isArray(body.seenIds) ? body.seenIds.slice(-500) : [],
-      lastCheckAt: null,
-      lastNewCount: 0,
-      lastSummary: '',
-      createdAt: now,
-      updatedAt: now,
-    };
-    const list = devMonitors.get(user.uid) ?? [];
-    devMonitors.set(user.uid, [monitor, ...list.filter((m) => m.id !== monitor.id)]);
-    return res.status(201).json({ monitor });
-  });
-
-  app.delete('/api/monitors/:id', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const list = devMonitors.get(user.uid) ?? [];
-    devMonitors.set(user.uid, list.filter((m) => m.id !== req.params.id));
-    return res.json({ ok: true });
-  });
-
-  app.post('/api/plan-prompt', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const body = (req.body ?? {}) as {
-      prompt?: string;
-      priority?: string;
-      agents?: unknown;
-      overrideHints?: unknown;
-    };
-    const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-    const priority = (
-      typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
-        ? body.priority
-        : 'medium'
-    ) as TaskPriority;
-    if (!rawPrompt || rawPrompt.length > 1000) {
-      return res.status(400).json({ error: 'Prompt must be between 1 and 1,000 characters.' });
-    }
-    const roster = rosterForRouting(sanitizeRoutingAgents(body.agents));
-    const overrideHints = sanitizeOverrideHints(body.overrideHints);
-    if (process.env.GEMINI_API_KEY?.trim()) {
-      const drafts = await planPromptWithGeminiHelium({
-        apiKey: process.env.GEMINI_API_KEY,
-        prompt: rawPrompt,
-        priority,
-      });
-      if (drafts && drafts.length > 0) {
-        const subtasks = drafts.map((d, idx) => {
-          const base = buildPlan(d.instruction, roster, priority, overrideHints).subtasks[0];
-          return {
-            ...base,
-            title: d.title || base.title,
-            kind: d.kind,
-            dependsOnPrevious: idx > 0 && d.dependsOnPrevious,
-            isMonitor: d.isMonitor || base.isMonitor,
-            cap: d.cap ?? base.cap,
-          };
+      if (resolved.mode === 'mcp') {
+        const discovered = await discoverMcpTools({
+          endpointUrl: resolved.endpointUrl || agent.endpointUrl,
+          token: agent.mcpToken,
         });
+        const latencyMs = Date.now() - started;
+        if (!discovered.ok) {
+          return res.status(502).json({
+            ok: false,
+            connectionType: 'mcp',
+            latencyMs,
+            message: discovered.error,
+          });
+        }
         return res.json({
-          plan: {
-            prompt: rawPrompt,
-            priority,
-            needsConfirm: subtasks.some((s) => s.requiresApproval || s.isMonitor),
-            confirmReasons: [],
-            subtasks,
-          },
-          engine: 'gemini-helium',
+          ok: true,
+          connectionType: 'mcp',
+          latencyMs,
+          message: `Connected to MCP server (${discovered.tools.length} tool${discovered.tools.length === 1 ? '' : 's'} discovered).`,
+          tools: discovered.tools,
         });
       }
+
+      if (resolved.mode === 'webhook') {
+        const parsed = new URL(resolved.endpointUrl || agent.endpointUrl);
+        if (parsed.protocol !== 'https:' || isBlockedWebhookHost(parsed.hostname)) {
+          return res.status(400).json({
+            ok: false,
+            connectionType: 'webhook',
+            latencyMs: Date.now() - started,
+            message: 'Webhook URL must be a public https:// endpoint.',
+          });
+        }
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Switchboard-Webhook/1.0',
+        };
+        if (resolved.apiKey) headers.Authorization = `Bearer ${resolved.apiKey}`;
+        const upstream = await fetch(parsed.toString(), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            event: 'switchboard.connection.test',
+            agentId: agent.id,
+            agentName: agent.name,
+            replyUrl: `${getRequestOrigin(req)}/api/bus/inbound`,
+            message: 'Connection verified from Switchboard.',
+            sentAt: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        const latencyMs = Date.now() - started;
+        if (!upstream.ok) {
+          const snippet = (await upstream.text().catch(() => '')).slice(0, 160);
+          return res.status(502).json({
+            ok: false,
+            connectionType: 'webhook',
+            latencyMs,
+            message: `Webhook returned HTTP ${upstream.status}${snippet ? `: ${snippet}` : ''}`,
+          });
+        }
+        return res.json({
+          ok: true,
+          connectionType: 'webhook',
+          latencyMs,
+          message: `Webhook verified (HTTP ${upstream.status}, ${latencyMs}ms).`,
+        });
+      }
+
+      if (
+        resolved.mode === 'gemini' ||
+        resolved.mode === 'openai' ||
+        resolved.mode === 'anthropic' ||
+        resolved.mode === 'xai' ||
+        resolved.mode === 'ollama' ||
+        resolved.mode === 'openai_compatible'
+      ) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const reply = await streamLlmResponse({
+            mode: resolved.mode,
+            apiKey: resolved.apiKey,
+            endpointUrl: resolved.endpointUrl,
+            model: resolved.model || agent.model,
+            systemInstruction: `You are ${agent.name}. Reply with a brief 5-word connection confirmation.`,
+            messages: [{ role: 'user', content: 'Ping from Switchboard. Reply briefly to confirm connection.' }],
+            signal: controller.signal,
+            onDelta: () => {},
+          });
+          const latencyMs = Date.now() - started;
+          return res.json({
+            ok: true,
+            connectionType: 'api',
+            provider: resolved.mode,
+            model: resolved.model || agent.model,
+            latencyMs,
+            message: `Live ${resolved.mode.toUpperCase()} connected (${latencyMs}ms): "${reply.slice(0, 80)}"`,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (resolved.mode === 'web_launch') {
+        return res.json({
+          ok: true,
+          connectionType: 'web_launch',
+          latencyMs: Date.now() - started,
+          message: 'Launch link is valid. Add an API key in Connections to stream live replies inside Switchboard.',
+        });
+      }
+
+      return res.status(400).json({
+        ok: false,
+        connectionType: agent.connectionType,
+        latencyMs: Date.now() - started,
+        message: 'No live API key, MCP URL, or Webhook is configured for this agent yet.',
+      });
+    } catch (error) {
+      return res.status(502).json({
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: error instanceof Error ? error.message : 'Connection test failed.',
+      });
     }
-    return res.json({ plan: buildPlan(rawPrompt, roster, priority, overrideHints), engine: 'deterministic' });
   });
 
   app.post('/api/route-task', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
     try {
-      const body = (req.body ?? {}) as {
-        prompt?: string;
-        priority?: string;
-        agents?: unknown;
-        overrideHints?: unknown;
-      };
+      const body = (req.body ?? {}) as RouteTaskRequestBody;
       const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      const priority =
-        typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
-          ? body.priority
-          : 'medium';
+      const priority = typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
+        ? body.priority
+        : 'medium';
 
       if (!rawPrompt || rawPrompt.length > 1000) {
         return res.status(400).json({
@@ -754,57 +1499,60 @@ async function startServer() {
         });
       }
 
-      const sanitizedAgents = sanitizeRoutingAgents(body.agents);
-      if (sanitizedAgents.length === 0) {
+      if (!Array.isArray(body.agents) || body.agents.length === 0) {
         return res.status(400).json({
           error: 'Connect at least one assistant agent before routing a task.',
         });
       }
 
-      const overrideHints = sanitizeOverrideHints(body.overrideHints);
-      const recommendation = await routeTaskHybrid({
-        prompt: rawPrompt,
-        priority,
-        agents: sanitizedAgents,
-        overrideHints,
-        env: currentEnv(),
-      });
+      const sanitizedAgents: AgentRoutingInput[] = body.agents
+        .slice(0, 50)
+        .map((agent) => ({
+          id: String(agent.id ?? '').slice(0, 128),
+          name: String(agent.name ?? '').slice(0, 60),
+          tagline: String(agent.tagline ?? '').slice(0, 120),
+          description: String(agent.description ?? '').slice(0, 600),
+          capabilities: Array.isArray(agent.capabilities)
+            ? agent.capabilities.slice(0, 12).map((c) => String(c).slice(0, 40))
+            : [],
+          availability: VALID_AVAILABILITY.has(agent.availability) ? agent.availability : 'available',
+          activeTaskCount: Math.max(0, Math.min(999, Number(agent.activeTaskCount) || 0)),
+          maxConcurrentTasks: Math.max(1, Math.min(20, Number(agent.maxConcurrentTasks) || 4)),
+        }))
+        .filter((a) => a.id.length > 0 && a.name.length > 0);
+
+      if (sanitizedAgents.length === 0) {
+        return res.status(400).json({
+          error: 'No valid assistant agents were supplied for routing.',
+        });
+      }
+
+      const overrideHints = Array.isArray(body.overrideHints)
+        ? body.overrideHints
+            .slice(0, 40)
+            .filter((h) => h && typeof h.prompt === 'string' && typeof h.assignedAgentId === 'string')
+        : [];
+
+      const recommendation = routeLocally(rawPrompt, priority, sanitizedAgents, overrideHints);
       return res.json(recommendation);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unexpected routing error.';
       console.error('Error in POST /api/route-task:', error);
-      return res.status(500).json({ error: `Unable to route task right now: ${message}` });
+      return res.status(500).json({
+        error: `Unable to route task right now: ${message}`,
+      });
     }
   });
 
-  app.post(['/api/mcp/discover', '/api/mcp/inspect'], async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const body = (req.body ?? {}) as {
-      endpointUrl?: string;
-      serverUrl?: string;
-      token?: string;
-      authToken?: string;
-    };
-    const endpointUrl =
-      typeof body.endpointUrl === 'string'
-        ? body.endpointUrl
-        : typeof body.serverUrl === 'string'
-          ? body.serverUrl
-          : '';
-    const token =
-      typeof body.token === 'string'
-        ? body.token
-        : typeof body.authToken === 'string'
-          ? body.authToken
-          : undefined;
+  app.post('/api/mcp/discover', async (req, res) => {
+    const body = (req.body ?? {}) as { endpointUrl?: string; serverUrl?: string; token?: string; authToken?: string };
+    const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl : typeof body.serverUrl === 'string' ? body.serverUrl : '';
+    const token = typeof body.token === 'string' ? body.token : typeof body.authToken === 'string' ? body.authToken : undefined;
     const discovered = await discoverMcpTools({ endpointUrl, token });
     return res.status(discovered.ok ? 200 : 502).json(discovered);
   });
 
   app.post('/api/mcp/call', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
     const body = (req.body ?? {}) as {
       endpointUrl?: string;
       serverUrl?: string;
@@ -814,125 +1562,492 @@ async function startServer() {
       arguments?: Record<string, unknown>;
       toolArgs?: Record<string, unknown>;
     };
-    const endpointUrl =
-      typeof body.endpointUrl === 'string'
-        ? body.endpointUrl
-        : typeof body.serverUrl === 'string'
-          ? body.serverUrl
-          : '';
-    const token =
-      typeof body.token === 'string'
-        ? body.token
-        : typeof body.authToken === 'string'
-          ? body.authToken
-          : undefined;
-    const rawArgs =
-      body.arguments && typeof body.arguments === 'object'
-        ? body.arguments
-        : body.toolArgs && typeof body.toolArgs === 'object'
-          ? body.toolArgs
-          : {};
     const called = await callMcpTool({
-      endpointUrl,
-      token,
+      endpointUrl: typeof body.endpointUrl === 'string' ? body.endpointUrl : typeof body.serverUrl === 'string' ? body.serverUrl : '',
+      token: typeof body.token === 'string' ? body.token : typeof body.authToken === 'string' ? body.authToken : undefined,
       toolName: typeof body.toolName === 'string' ? body.toolName : '',
-      arguments: rawArgs,
+      arguments:
+        body.arguments && typeof body.arguments === 'object'
+          ? body.arguments
+          : body.toolArgs && typeof body.toolArgs === 'object'
+            ? body.toolArgs
+            : {},
     });
-    return res
-      .status(called.ok ? 200 : 502)
-      .json(called.ok ? { ...called, output: called.text } : called);
+    return res.status(called.ok ? 200 : 502).json(called);
   });
 
   app.post('/api/dispatch-webhook', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const rawUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl.trim() : '';
-    if (!rawUrl || rawUrl.length > 300) {
-      return res.status(400).json({ error: 'A valid HTTPS webhook URL is required.' });
+    try {
+      const body = (req.body ?? {}) as {
+        endpointUrl?: string;
+        agentName?: string;
+        taskTitle?: string;
+        prompt?: string;
+        priority?: string;
+        matchScore?: number;
+        isTest?: boolean;
+      };
+
+      const rawUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl.trim() : '';
+      if (!rawUrl || rawUrl.length > 300) {
+        return res.status(400).json({ error: 'A valid HTTPS webhook URL is required.' });
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        return res.status(400).json({ error: 'Invalid webhook URL format.' });
+      }
+
+      if (parsedUrl.protocol !== 'https:') {
+        return res.status(400).json({ error: 'Webhook endpoints must use https://.' });
+      }
+
+      if (isBlockedWebhookHost(parsedUrl.hostname)) {
+        return res.status(400).json({
+          error: 'Private network and localhost webhook targets are not permitted.',
+        });
+      }
+
+      const isTest = Boolean(body.isTest);
+      const replyUrl = `${getRequestOrigin(req)}/api/bus/inbound`;
+      const payload = isTest
+        ? {
+            event: 'switchboard.connection.test',
+            agentName: String(body.agentName || 'Assistant Agent').slice(0, 60),
+            replyUrl,
+            message: 'Connection verified from Switchboard.',
+            sentAt: new Date().toISOString(),
+          }
+        : {
+            event: 'switchboard.task.dispatched',
+            agentName: String(body.agentName || 'Assistant Agent').slice(0, 60),
+            replyUrl,
+            task: {
+              title: String(body.taskTitle || 'Assigned Task').slice(0, 160),
+              prompt: String(body.prompt || '').slice(0, 1000),
+              priority: String(body.priority || 'medium'),
+              matchScore: typeof body.matchScore === 'number' ? body.matchScore : null,
+            },
+            text: `[Switchboard -> ${String(body.agentName || 'Agent').slice(0, 60)}] ${String(body.taskTitle || 'Task').slice(0, 160)}\n${String(body.prompt || '').slice(0, 1000)}`,
+            content: `[Switchboard -> ${String(body.agentName || 'Agent').slice(0, 60)}] ${String(body.taskTitle || 'Task').slice(0, 160)}\n${String(body.prompt || '').slice(0, 1000)}`,
+            sentAt: new Date().toISOString(),
+          };
+
+      const upstream = await fetch(parsedUrl.toString(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Switchboard-Webhook/1.0',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!upstream.ok) {
+        const snippet = (await upstream.text().catch(() => '')).slice(0, 180);
+        return res.status(502).json({
+          error: `Endpoint returned HTTP ${upstream.status}${snippet ? `: ${snippet}` : ''}`,
+          statusCode: upstream.status,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        statusCode: upstream.status,
+        message: isTest
+          ? `Webhook responded with HTTP ${upstream.status}.`
+          : `Dispatched to ${String(body.agentName || 'agent')} (HTTP ${upstream.status}).`,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to reach webhook endpoint.';
+      return res.status(502).json({
+        error: `Webhook delivery failed: ${message}`,
+      });
     }
-    const result = await dispatchWebhookSafe({
-      endpointUrl: rawUrl,
-      agentName: String(body.agentName || 'Assistant Agent'),
-      taskTitle: String(body.taskTitle || 'Assigned Task'),
-      prompt: String(body.prompt || ''),
-      priority: String(body.priority || 'medium'),
-      matchScore: typeof body.matchScore === 'number' ? body.matchScore : undefined,
-      isTest: Boolean(body.isTest),
-    });
-    if (!result.ok) {
-      return res.status(result.status).json({ error: result.error });
-    }
-    return res.json({
-      ok: true,
-      statusCode: result.statusCode,
-      message: result.message,
-    });
   });
 
-  app.get('/api/runs/stream', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  // --- LIVE AGENT MESSAGE BUS ENDPOINTS ---
 
+  app.get('/api/bus/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-store');
+    res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const runs = userRunsList(user.uid);
-    const providers = getConfiguredProviders(currentEnv());
     res.write(
-      `retry: 5000\nevent: snapshot\ndata: ${JSON.stringify({
+      `event: snapshot\ndata: ${JSON.stringify({
+        messages: busMessages.slice(-200),
+        typing: [...activeTyping.values()],
+      })}\n\n`,
+    );
+
+    busSseClients.add(res);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        busSseClients.delete(res);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      busSseClients.delete(res);
+    });
+  });
+
+  app.get('/api/bus/messages', (req, res) => {
+    const channelId = typeof req.query.channelId === 'string' ? req.query.channelId : '';
+    const filtered = channelId
+      ? busMessages.filter((m) => m.channelId === channelId)
+      : busMessages;
+    res.json({
+      messages: filtered.slice(-200),
+      typing: [...activeTyping.values()],
+    });
+  });
+
+  app.post('/api/bus/send', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        channelId?: string;
+        content?: string;
+        senderName?: string;
+        targetAgentIds?: string[];
+        maxHandoffs?: number;
+        collaborate?: boolean;
+        rounds?: number;
+        replyToId?: string;
+        agents?: Record<string, unknown>[];
+        providerKeys?: ProviderKeysInput;
+      };
+
+      const channelId = String(body.channelId || 'general').trim().slice(0, 80) || 'general';
+      const content = String(body.content || '').trim().slice(0, 4000);
+      if (!content) {
+        return res.status(400).json({ ok: false, error: 'Message content is required.' });
+      }
+
+      const allAgents = Array.isArray(body.agents)
+        ? body.agents
+            .slice(0, 50)
+            .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+            .map(sanitizeAgentPayload)
+            .filter((a) => a.id && a.name)
+        : [];
+
+      if (allAgents.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Connect at least one agent first.' });
+      }
+
+      // Resolve target agents: explicit targetAgentIds > @mentions > auto-routed best agent
+      let targets: typeof allAgents = [];
+      if (Array.isArray(body.targetAgentIds) && body.targetAgentIds.length > 0) {
+        const wanted = new Set(body.targetAgentIds);
+        targets = allAgents.filter((a) => wanted.has(a.id));
+      }
+      if (targets.length === 0) {
+        targets = findMentionedPeers(content, allAgents);
+      }
+      if (targets.length === 0) {
+        const fallback = pickDefaultBusAgent(allAgents, getEnvProviderKeys(), body.providerKeys);
+        if (fallback) targets = [fallback];
+      }
+
+      const now = new Date().toISOString();
+      const userMessage: BusMessage = {
+        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        channelId,
+        senderType: 'user',
+        senderId: 'user',
+        senderName: String(body.senderName || 'You').slice(0, 60),
+        targetAgentId: targets.length === 1 ? targets[0].id : undefined,
+        targetAgentName: targets.length === 1 ? targets[0].name : targets.map((t) => t.name).join(', '),
+        content,
+        status: 'complete',
+        replyToId: typeof body.replyToId === 'string' ? body.replyToId : undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      upsertBusMessage(userMessage);
+
+      const sessionId = `sess_${Date.now()}`;
+      const replyBaseUrl = getRequestOrigin(req);
+
+      void runBusConversationFlow({
+        channelId,
+        initialMessage: userMessage,
+        initialTargets: targets,
+        allAgents,
+        providerKeys: body.providerKeys,
+        replyBaseUrl,
+        maxHandoffs: typeof body.maxHandoffs === 'number' ? body.maxHandoffs : 4,
+        collaborate: Boolean(body.collaborate),
+        rounds: typeof body.rounds === 'number' ? body.rounds : 2,
+      });
+
+      return res.status(202).json({ ok: true, sessionId, userMessage });
+    } catch (error) {
+      return res.status(500).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unable to send bus message.',
+      });
+    }
+  });
+
+  app.post('/api/bus/forward', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        channelId?: string;
+        sourceMessageId?: string;
+        targetAgentId?: string;
+        note?: string;
+        maxHandoffs?: number;
+        agents?: Record<string, unknown>[];
+        providerKeys?: ProviderKeysInput;
+      };
+
+      const channelId = String(body.channelId || 'general').trim().slice(0, 80) || 'general';
+      const source = busMessages.find((m) => m.id === body.sourceMessageId);
+      if (!source) {
+        return res.status(404).json({ ok: false, error: 'Source message not found.' });
+      }
+
+      const allAgents = Array.isArray(body.agents)
+        ? body.agents
+            .slice(0, 50)
+            .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+            .map(sanitizeAgentPayload)
+            .filter((a) => a.id && a.name)
+        : [];
+
+      const target = allAgents.find((a) => a.id === body.targetAgentId);
+      if (!target) {
+        return res.status(400).json({ ok: false, error: 'Target agent not found.' });
+      }
+
+      const now = new Date().toISOString();
+      const handoffNote = typeof body.note === 'string' && body.note.trim() ? `${body.note.trim()}\n\n` : '';
+      const relayMessage: BusMessage = {
+        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        channelId,
+        senderType: 'system',
+        senderId: 'switchboard',
+        senderName: 'Switchboard Relay',
+        targetAgentId: target.id,
+        targetAgentName: target.name,
+        content: `${handoffNote}Forwarded from ${source.senderName} to @${target.name}:\n\n${source.content}`,
+        status: 'complete',
+        replyToId: source.id,
+        createdAt: now,
+        updatedAt: now,
+      };
+      upsertBusMessage(relayMessage);
+
+      const sessionId = `fwd_${Date.now()}`;
+      void runBusConversationFlow({
+        channelId,
+        initialMessage: relayMessage,
+        initialTargets: [target],
+        allAgents,
+        providerKeys: body.providerKeys,
+        replyBaseUrl: getRequestOrigin(req),
+        maxHandoffs: typeof body.maxHandoffs === 'number' ? body.maxHandoffs : 3,
+        collaborate: false,
+        rounds: 1,
+      });
+
+      return res.status(202).json({ ok: true, sessionId });
+    } catch (error) {
+      return res.status(500).json({
+        ok: false,
+        error: error instanceof Error ? error.message : 'Unable to forward message.',
+      });
+    }
+  });
+
+  // Inbound callback endpoint for external agents (webhooks, bots, scripts) to push live typing & messages
+  const handleInbound = (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      channelId?: string;
+      messageId?: string;
+      agentId?: string;
+      agentName?: string;
+      fromAgentId?: string;
+      fromAgentName?: string;
+      targetAgentId?: string;
+      targetAgentName?: string;
+      type?: 'typing' | 'delta' | 'message' | 'error';
+      content?: string;
+      delta?: string;
+      text?: string;
+      status?: 'typing' | 'idle';
+    };
+
+    const channelId = String(body.channelId || 'general').trim().slice(0, 80) || 'general';
+    const agentId = String(req.params.agentId || body.agentId || body.fromAgentId || 'external-agent').slice(0, 128);
+    const agentName = String(body.agentName || body.fromAgentName || agentId).slice(0, 60);
+    const now = new Date().toISOString();
+
+    if (body.type === 'typing') {
+      setAgentTyping({
+        channelId,
+        messageId: String(body.messageId || `ext_${agentId}`),
+        agentId,
+        agentName,
+        status: body.status === 'idle' ? 'idle' : 'typing',
+        updatedAt: now,
+      });
+      return res.json({ ok: true });
+    }
+
+    if (body.type === 'delta' && body.messageId) {
+      const existing = busMessages.find((m) => m.id === body.messageId);
+      const chunk = String(body.delta ?? body.content ?? body.text ?? '');
+      if (existing) {
+        existing.content = `${existing.content}${chunk}`.slice(0, 16000);
+        existing.updatedAt = now;
+        broadcastBusEvent('message_delta', {
+          channelId,
+          messageId: existing.id,
+          delta: chunk,
+          content: existing.content,
+        });
+        return res.json({ ok: true, messageId: existing.id });
+      }
+      const created: BusMessage = {
+        id: String(body.messageId).slice(0, 128),
+        channelId,
+        senderType: 'agent',
+        senderId: agentId,
+        senderName: agentName,
+        targetAgentId: body.targetAgentId,
+        targetAgentName: body.targetAgentName,
+        content: chunk.slice(0, 16000),
+        status: 'streaming',
+        mode: 'webhook',
+        createdAt: now,
+        updatedAt: now,
+      };
+      upsertBusMessage(created);
+      return res.json({ ok: true, messageId: created.id });
+    }
+
+    const content = String(body.content ?? body.text ?? '').trim().slice(0, 16000);
+    if (!content) {
+      return res.status(400).json({ ok: false, error: 'Inbound message requires content or text.' });
+    }
+
+    const messageId = String(body.messageId || `ext_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).slice(0, 128);
+    const msg: BusMessage = {
+      id: messageId,
+      channelId,
+      senderType: 'agent',
+      senderId: agentId,
+      senderName: agentName,
+      targetAgentId: body.targetAgentId,
+      targetAgentName: body.targetAgentName,
+      content,
+      status: body.type === 'error' ? 'error' : 'complete',
+      mode: 'webhook',
+      createdAt: now,
+      updatedAt: now,
+    };
+    setAgentTyping({ channelId, messageId, agentId, agentName, status: 'idle', updatedAt: now });
+    upsertBusMessage(msg);
+    return res.status(201).json({ ok: true, message: msg });
+  };
+
+  app.post('/api/bus/inbound', handleInbound);
+  app.post('/api/agents/:agentId/inbound', handleInbound);
+
+  app.post('/api/bus/channels/:channelId/stop', (req, res) => {
+    const channelId = req.params.channelId;
+    const set = channelControllers.get(channelId);
+    if (set) {
+      for (const ctrl of set) ctrl.abort();
+      channelControllers.delete(channelId);
+    }
+    for (const [key, state] of activeTyping.entries()) {
+      if (state.channelId === channelId) {
+        activeTyping.delete(key);
+        broadcastBusEvent('agent_typing', { ...state, status: 'idle', updatedAt: new Date().toISOString() });
+      }
+    }
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/bus/channels/:channelId/clear', (req, res) => {
+    const channelId = req.params.channelId;
+    for (let i = busMessages.length - 1; i >= 0; i -= 1) {
+      if (busMessages[i].channelId === channelId) {
+        busMessages.splice(i, 1);
+      }
+    }
+    persistBusMessages();
+    broadcastBusEvent('channel_cleared', { channelId });
+    return res.json({ ok: true });
+  });
+
+  // --- TASK RUNS ENDPOINTS ---
+
+  app.get('/api/runs/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const runs = getSortedRuns().map(toRunSummary);
+    const providers = getConfiguredProviders();
+    res.write(
+      `event: snapshot\ndata: ${JSON.stringify({
         runs,
         providers,
         hasGeminiKey: providers.gemini,
       })}\n\n`,
     );
 
-    const client: SseClient = { uid: user.uid, res };
-    sseClients.add(client);
+    sseClients.add(res);
     const heartbeat = setInterval(() => {
       try {
         res.write(': ping\n\n');
       } catch {
         clearInterval(heartbeat);
-        sseClients.delete(client);
+        sseClients.delete(res);
       }
-    }, 20_000);
+    }, 20000);
 
     req.on('close', () => {
       clearInterval(heartbeat);
-      sseClients.delete(client);
+      sseClients.delete(res);
     });
   });
 
-  app.get('/api/runs', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
-    const runs = userRunsList(user.uid);
-    const providers = getConfiguredProviders(currentEnv());
-    return res.json({
+  app.get('/api/runs', (_req, res) => {
+    const runs = getSortedRuns().map(toRunSummary);
+    const providers = getConfiguredProviders();
+    res.json({
       runs,
       providers,
       hasGeminiKey: providers.gemini,
     });
   });
 
-  app.get('/api/runs/:taskId', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  app.get('/api/runs/:taskId', (req, res) => {
     const run = taskRuns.get(req.params.taskId);
-    if (!run || run.ownerId !== user.uid) {
+    if (!run) {
       return res.status(404).json({ error: 'Run not found.' });
     }
     return res.json({ run });
   });
 
-  app.post('/api/runs/:taskId/complete', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  app.post('/api/runs/:taskId/complete', (req, res) => {
     const run = taskRuns.get(req.params.taskId);
-    if (!run || run.ownerId !== user.uid) {
+    if (!run) {
       return res.status(404).json({ error: 'Run not found.' });
     }
     const now = new Date().toISOString();
@@ -943,18 +2058,16 @@ async function startServer() {
     return res.json({ run });
   });
 
-  app.post('/api/runs/:taskId/cancel', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  app.post('/api/runs/:taskId/cancel', (req, res) => {
     const run = taskRuns.get(req.params.taskId);
-    if (!run || run.ownerId !== user.uid) {
+    if (!run) {
       return res.status(404).json({ error: 'Run not found.' });
     }
-    const handle = activeControllers.get(req.params.taskId);
-    if (handle) {
-      handle.controller.abort();
+    const controller = activeControllers.get(req.params.taskId);
+    if (controller) {
+      controller.abort();
     }
-    const queue = pendingQueueByAgent.get(agentConcurrencyKey(user.uid, run.agentId));
+    const queue = pendingQueueByAgent.get(run.agentId);
     if (queue) {
       const idx = queue.findIndex((j) => j.taskId === req.params.taskId);
       if (idx >= 0) queue.splice(idx, 1);
@@ -968,9 +2081,7 @@ async function startServer() {
     return res.json({ run });
   });
 
-  app.post('/api/run-task', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  app.post('/api/run-task', (req, res) => {
     try {
       const body = (req.body ?? {}) as {
         taskId?: string;
@@ -979,35 +2090,44 @@ async function startServer() {
         priority?: string;
         matchScore?: number;
         launchedInBrowser?: boolean;
+        apiKey?: string;
         mcpToken?: string;
-        agent?: unknown;
+        providerKeys?: ProviderKeysInput;
+        agent?: Record<string, unknown>;
       };
 
       const taskId = String(body.taskId || '').trim().slice(0, 128);
       const taskTitle = String(body.taskTitle || 'Assigned Task').trim().slice(0, 160);
       const prompt = String(body.prompt || '').trim().slice(0, 2000);
-      const priority =
-        typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
-          ? body.priority
-          : 'medium';
-      const agent = sanitizeRunAgent(body.agent);
+      const priority = typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
+        ? body.priority
+        : 'medium';
 
-      if (!taskId || !prompt || !agent) {
+      if (!taskId || !prompt || !body.agent || typeof body.agent !== 'object') {
         return res.status(400).json({ error: 'taskId, prompt, and agent details are required.' });
       }
 
-      const mode = selectRunnerMode(agent, currentEnv());
+      const agent = sanitizeAgentPayload(body.agent);
+      if (!agent.id || !agent.name) {
+        return res.status(400).json({ error: 'Agent id and name are required.' });
+      }
+      if (body.apiKey) agent.apiKey = body.apiKey.trim();
+      if (body.mcpToken) agent.mcpToken = body.mcpToken.trim();
+
+      const resolved = resolveExecutionMode(agent, getEnvProviderKeys(), body.providerKeys);
       const run = enqueueTaskRun({
         taskId,
-        ownerId: user.uid,
         agent,
         taskTitle,
         prompt,
         priority,
         matchScore: body.matchScore,
         launchedInBrowser: body.launchedInBrowser,
-        mcpToken: typeof body.mcpToken === 'string' ? body.mcpToken : undefined,
-        mode,
+        mode: resolved.mode,
+        resolvedApiKey: resolved.apiKey,
+        resolvedEndpoint: resolved.endpointUrl,
+        resolvedModel: resolved.model,
+        replyBaseUrl: getRequestOrigin(req),
       });
 
       return res.status(202).json({ run });
@@ -1018,80 +2138,80 @@ async function startServer() {
     }
   });
 
-  app.post('/api/run-pipeline', async (req, res) => {
-    const user = await requireAuth(req, res);
-    if (!user) return;
+  app.post('/api/run-pipeline', (req, res) => {
     try {
       const body = (req.body ?? {}) as {
         prompt?: string;
         priority?: string;
-        steps?: Array<{ taskId?: string; taskTitle?: string; agent?: unknown }>;
+        providerKeys?: ProviderKeysInput;
+        steps?: {
+          taskId: string;
+          taskTitle: string;
+          agent: Record<string, unknown>;
+        }[];
       };
 
       const prompt = String(body.prompt || '').trim().slice(0, 2000);
-      const priority =
-        typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
-          ? body.priority
-          : 'medium';
+      const priority = typeof body.priority === 'string' && VALID_PRIORITIES.has(body.priority)
+        ? body.priority
+        : 'medium';
 
       if (!prompt || !Array.isArray(body.steps) || body.steps.length < 2) {
         return res.status(400).json({ error: 'A prompt and at least 2 pipeline steps are required.' });
       }
 
-      const pipelineId = `pipe_${crypto.randomUUID().slice(0, 12)}`;
+      const pipelineId = `pipe_${Date.now()}`;
       const steps = body.steps.slice(0, 5);
+      const replyBaseUrl = getRequestOrigin(req);
       res.status(202).json({ pipelineId, stepCount: steps.length });
 
       void (async () => {
         let previousOutput = '';
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i];
-          const agent = sanitizeRunAgent(step.agent);
-          const taskId = String(step.taskId || '').trim().slice(0, 128);
-          if (!agent || !taskId) break;
-          const taskTitle = String(step.taskTitle || `Step ${i + 1}`).trim().slice(0, 160);
+          const prevName = i > 0 ? String(steps[i - 1].agent?.name || 'previous agent') : '';
           const stepPrompt =
             i === 0
               ? prompt
-              : `${prompt}\n\n--- Output from previous step ---\n${previousOutput}`;
+              : `${prompt}\n\n--- Output from previous step (${prevName}) ---\n${previousOutput}`;
 
-          const mode = selectRunnerMode(agent, currentEnv());
+          const agent = sanitizeAgentPayload(step.agent || {});
+          const resolved = resolveExecutionMode(agent, getEnvProviderKeys(), body.providerKeys);
           const startedAt = new Date().toISOString();
           const run: TaskRunRecord = {
-            taskId,
-            ownerId: user.uid,
+            taskId: step.taskId,
             agentId: agent.id,
             agentName: agent.name,
-            taskTitle,
+            taskTitle: step.taskTitle,
             prompt: stepPrompt.slice(0, 4000),
             priority,
             connectionType: agent.connectionType,
             endpointUrl: agent.endpointUrl,
             status: 'running',
-            mode,
+            mode: resolved.mode,
             startedAt,
             pipelineId,
             pipelineStep: i + 1,
             pipelineTotal: steps.length,
             logs: [{ at: startedAt, message: `Pipeline step ${i + 1}/${steps.length} started on ${agent.name}.` }],
           };
-          taskRuns.set(taskId, run);
-          schedulePersistRuns();
-          broadcastRunEvent(user.uid, 'run_update', { run });
+          taskRuns.set(step.taskId, run);
+          pruneTaskRuns();
+          persistRuns();
+          broadcastRunEvent('run_update', { run });
 
-          // Pipeline steps run sequentially and do not reserve an agent queue slot
-          const finished = await executeQueuedJob(
-            {
-              taskId,
-              ownerId: user.uid,
-              agent,
-              taskTitle,
-              prompt: stepPrompt,
-              priority,
-              mode,
-            },
-            false,
-          );
+          const finished = await executeQueuedJob({
+            taskId: step.taskId,
+            agent,
+            taskTitle: step.taskTitle,
+            prompt: stepPrompt,
+            priority,
+            mode: resolved.mode,
+            resolvedApiKey: resolved.apiKey,
+            resolvedEndpoint: resolved.endpointUrl,
+            resolvedModel: resolved.model,
+            replyBaseUrl,
+          });
 
           if (!finished || finished.status === 'failed' || finished.status === 'cancelled') {
             break;
@@ -1104,6 +2224,15 @@ async function startServer() {
       return res.status(500).json({ error: message });
     }
   });
+
+  return app;
+}
+
+async function startServer() {
+  loadPersistedRuns();
+  loadPersistedBusMessages();
+  const app = createApp();
+  const port = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1125,12 +2254,64 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Switchboard server listening on http://0.0.0.0:${port}`);
+  });
+
+  let shuttingDown = false;
+  const handleShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // Ignore already-closed SSE responses
+      }
+    }
+    sseClients.clear();
+    for (const client of busSseClients) {
+      try {
+        client.end();
+      } catch {
+        // Ignore
+      }
+    }
+    busSseClients.clear();
+    void flushPersistedRuns().finally(() => {
+      server.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 1000).unref();
+    });
+  };
+
+  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', handleShutdown);
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start Switchboard server:', err);
+    process.exit(1);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Switchboard server:', err);
-  process.exit(1);
-});
+export {
+  MAX_TASK_RUNS,
+  PERSIST_DEBOUNCE_MS,
+  compareRunsByStartedAtDesc,
+  configureRunPersistence,
+  createApp,
+  flushPersistedRuns,
+  loadPersistedRuns,
+  persistRuns,
+  pruneTaskRuns,
+  taskRuns,
+  toRunSummary,
+  updateRun,
+};
+export type { RunExecutionStatus, RunnerMode, TaskRunRecord };

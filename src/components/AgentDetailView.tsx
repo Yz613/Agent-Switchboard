@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Link2,
   Pencil,
@@ -18,10 +20,20 @@ import {
   dispatchToAgentWebhook,
   getHostDisplay,
   resolveConnectionType,
+  testAgentConnection,
 } from '../lib/agentConnectors';
+import {
+  hasAgentApiKey,
+  readAgentApiKey,
+  readProviderKeys,
+  saveAgentApiKey,
+} from '../lib/agentKeys';
+import { fetchAgentReplyHook, type AgentReplyHook } from '../lib/agentBus';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from '../lib/starterAgents';
-import { formatRecordTime } from '../lib/workspaceStore';
+import { InlineFeedback } from './InlineFeedback';
+import { CapacityBar } from './ui/CapacityBar';
+import { SegmentedControl } from './ui/SegmentedControl';
 import {
   AgentConnectionType,
   AgentRecord,
@@ -32,7 +44,7 @@ import {
 } from '../types';
 
 interface AgentDetailViewProps {
-  uid: string | null;
+  uid: string;
   agent: AgentRecord;
   allAgents: AgentRecord[];
   tasks: TaskRecord[];
@@ -59,8 +71,17 @@ interface AgentDetailViewProps {
 
 type DetailTab = 'active' | 'completed' | 'all';
 
+const TASK_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 function formatTaskTime(task: TaskRecord): string {
-  return formatRecordTime(task.createdAt);
+  const date = task.createdAt?.toDate();
+  if (!date) return 'Just now';
+  return TASK_TIME_FORMATTER.format(date);
 }
 
 export function AgentDetailView({
@@ -94,16 +115,52 @@ export function AgentDetailView({
         : 'web_launch',
   );
   const [savingLink, setSavingLink] = useState(false);
-  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [apiKeyEpoch, setApiKeyEpoch] = useState(0);
+  const [copiedInbound, setCopiedInbound] = useState(false);
   const [dispatchingTaskId, setDispatchingTaskId] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
-  const [tokenSaved, setTokenSaved] = useState(false);
+  const [tokenEpoch, setTokenEpoch] = useState(0);
   const [discoveredTools, setDiscoveredTools] = useState<string[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
 
   const connectionType = resolveConnectionType(agent);
+  const tokenKey = mcpTokenKey(agent.name, agent.endpointUrl, uid);
+  const hasSavedToken = tokenEpoch >= 0 && hasMcpToken(tokenKey);
+  const hasSavedApiKey = apiKeyEpoch >= 0 && hasAgentApiKey(uid, agent.id);
+  const [replyHook, setReplyHook] = useState<AgentReplyHook | null>(null);
+  const [replyHookError, setReplyHookError] = useState<string | null>(null);
+  const [showReplyToken, setShowReplyToken] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setReplyHook(null);
+    setReplyHookError(null);
+    setShowReplyToken(false);
+    fetchAgentReplyHook(agent.id)
+      .then((hook) => {
+        if (!cancelled) setReplyHook(hook);
+      })
+      .catch((err) => {
+        if (!cancelled) setReplyHookError(err instanceof Error ? err.message : 'Could not load the reply URL.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.id]);
+
+  const rotateReplyToken = async () => {
+    try {
+      setReplyHook(await fetchAgentReplyHook(agent.id, true));
+      setShowReplyToken(true);
+      onNotify(`New reply token for ${agent.name}. Update it in your bot; the old one no longer works.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not rotate the reply token.');
+    }
+  };
   const baseLaunchUrl = connectionType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
   const swatch = ACCENT_SWATCHES[agent.accentColor] || ACCENT_SWATCHES.blue;
   const statusMeta = AVAILABILITY_META[agent.availability];
@@ -192,21 +249,23 @@ export function AgentDetailView({
     }
   };
 
-  const handleTestWebhook = async () => {
-    const targetUrl = editingLink ? linkUrl.trim() : agent.endpointUrl;
-    if (!targetUrl) return;
-    setTestingWebhook(true);
+  const handleTestConnection = async () => {
+    setTestingConn(true);
     try {
-      const result = await dispatchToAgentWebhook({
-        endpointUrl: targetUrl,
-        agentName: agent.name,
-        isTest: true,
+      const result = await testAgentConnection({
+        agent: {
+          ...agent,
+          endpointUrl: editingLink ? linkUrl.trim() : agent.endpointUrl,
+        },
+        apiKey: readAgentApiKey(uid, agent.id),
+        mcpToken: connectionType === 'mcp' ? readMcpToken(tokenKey) || undefined : undefined,
+        providerKeys: readProviderKeys(uid),
       });
-      onNotify(result.message);
+      onNotify(`${result.ok ? 'Connected: ' : 'Error: '}${result.message}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Webhook test failed.');
+      onNotify(err instanceof Error ? err.message : 'Connection test failed.');
     } finally {
-      setTestingWebhook(false);
+      setTestingConn(false);
     }
   };
 
@@ -273,18 +332,14 @@ export function AgentDetailView({
                   {utilization}%
                 </span>
               </div>
-              <div className="mt-1.5 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                <div
-                  className={`h-full rounded-full ${
-                    utilization >= 100
-                      ? 'bg-red-600'
-                      : utilization >= 75
-                        ? 'bg-amber-500'
-                        : 'bg-slate-900'
-                  }`}
-                  style={{ width: `${utilization}%` }}
-                />
-              </div>
+              <CapacityBar
+                label={`${agent.name} capacity`}
+                running={activeTasks.length}
+                max={agent.maxConcurrentTasks}
+                size="md"
+                tone="slate"
+                className="mt-1.5"
+              />
             </div>
 
             <select
@@ -293,7 +348,7 @@ export function AgentDetailView({
               onChange={(e) =>
                 void onChangeAvailability(agent.id, e.target.value as AvailabilityStatus)
               }
-              className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+              className="h-9 px-3 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:border-blue-600 cursor-pointer"
             >
               <option value="available">Available</option>
               <option value="busy">Busy</option>
@@ -308,11 +363,13 @@ export function AgentDetailView({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
                 <span className="font-semibold text-emerald-700">
-                  {connectionType === 'webhook'
-                    ? 'Webhook connected'
-                    : connectionType === 'mcp'
-                      ? 'MCP executor'
-                      : 'Launch link connected'}
+                  {connectionType === 'api'
+                    ? `Live API (${(agent.provider || 'api').toUpperCase()}${agent.model ? ` · ${agent.model}` : ''})`
+                    : connectionType === 'webhook'
+                      ? 'Webhook connected'
+                      : connectionType === 'mcp'
+                        ? 'MCP executor'
+                        : 'Launch link connected'}
                 </span>
                 <span className="text-slate-300" aria-hidden="true">
                   ·
@@ -334,15 +391,15 @@ export function AgentDetailView({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
-                {connectionType === 'webhook' && (
+                {(connectionType === 'api' || connectionType === 'mcp' || connectionType === 'webhook') && (
                   <button
                     type="button"
-                    disabled={testingWebhook}
-                    onClick={() => void handleTestWebhook()}
+                    disabled={testingConn}
+                    onClick={() => void handleTestConnection()}
                     className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 cursor-pointer whitespace-nowrap"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>{testingWebhook ? 'Testing...' : 'Test webhook'}</span>
+                    <span>{testingConn ? 'Testing...' : 'Test connection'}</span>
                   </button>
                 )}
                 <button
@@ -391,7 +448,7 @@ export function AgentDetailView({
                   aria-label="Connection type"
                   value={linkType}
                   onChange={(e) => setLinkType(e.target.value as 'web_launch' | 'webhook' | 'mcp')}
-                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                  className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                 >
                   <option value="web_launch">Launch link</option>
                   <option value="mcp">MCP executor</option>
@@ -408,7 +465,7 @@ export function AgentDetailView({
                         ? 'https://mcp.example.com/mcp'
                         : 'https://grok.com/?q={{prompt}}'
                   }
-                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="flex-1 h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
                 />
                 <button
                   type="button"
@@ -431,15 +488,107 @@ export function AgentDetailView({
               </div>
             </div>
           )}
+          {(connectionType === 'api' || connectionType === 'webhook') && (
+            <form
+              className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveAgentApiKey(uid, agent.id, apiKeyDraft);
+                setApiKeyDraft('');
+                setApiKeyEpoch((v) => v + 1);
+                onNotify(
+                  apiKeyDraft.trim()
+                    ? `Saved session API key for ${agent.name}.`
+                    : `Cleared session API key for ${agent.name}.`,
+                );
+              }}
+            >
+              <label className="text-xs font-semibold text-slate-700">
+                Agent-specific API key / Bearer token (optional — overrides provider key)
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  placeholder={hasSavedApiKey ? 'Replace saved session key' : 'Paste API key or bearer token'}
+                  className="mt-1 w-full h-9 px-3 text-sm font-normal border border-slate-300 rounded-lg"
+                />
+              </label>
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  className="h-9 px-3 text-xs font-semibold text-white bg-slate-900 rounded-lg cursor-pointer"
+                >
+                  {apiKeyDraft.trim() ? 'Save key' : hasSavedApiKey ? 'Clear key' : 'Save key'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="mt-4 pt-3 border-t border-slate-100 space-y-2 text-xs">
+            <p className="text-slate-600">
+              <span className="font-semibold text-slate-700">Reply URL for this bot. </span>
+              Switchboard includes it with every webhook it sends. Your bot can also post here at any time with the token as a Bearer header; the reply shows up in the Live Hub.
+            </p>
+            {replyHookError && <p className="text-red-700">{replyHookError}</p>}
+            {replyHook && (
+              <div className="grid gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <code className="font-mono text-[11px] text-slate-600 break-all">{replyHook.url}</code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(replyHook.url);
+                      setCopiedInbound(true);
+                      window.setTimeout(() => setCopiedInbound(false), 1800);
+                    }}
+                    className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md shrink-0 cursor-pointer"
+                  >
+                    {copiedInbound ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedInbound ? 'Copied' : 'Copy URL'}</span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <code className="font-mono text-[11px] text-slate-600 break-all">
+                    Token: {showReplyToken ? replyHook.token : '••••••••••••'}
+                  </code>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowReplyToken((v) => !v)}
+                      className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      {showReplyToken ? 'Hide' : 'Show'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(replyHook.token)}
+                      className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      Copy token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void rotateReplyToken()}
+                      className="h-7 px-2.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      Rotate
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           {connectionType === 'mcp' && (
             <form
               className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end"
               onSubmit={(event) => {
                 event.preventDefault();
                 if (!tokenDraft.trim()) return;
-                saveMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), tokenDraft, uid);
+                saveMcpToken(tokenKey, tokenDraft);
                 setTokenDraft('');
-                setTokenSaved(true);
+                setTokenEpoch((value) => value + 1);
                 onNotify(`Token saved for ${agent.name}. It will not be shown again.`);
               }}
             >
@@ -450,7 +599,7 @@ export function AgentDetailView({
                   autoComplete="off"
                   value={tokenDraft}
                   onChange={(event) => setTokenDraft(event.target.value)}
-                  placeholder={hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid) || tokenSaved ? 'Replace the saved token' : 'Paste the token here'}
+                  placeholder={hasSavedToken ? 'Replace the saved token' : 'Paste the token here'}
                   className="mt-1 w-full h-9 px-3 text-sm font-normal border border-slate-300 rounded-lg"
                 />
               </label>
@@ -464,11 +613,10 @@ export function AgentDetailView({
                   onClick={() => {
                     setDiscovering(true);
                     setDiscoverError(null);
-                    const token = readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid) || undefined;
+                    const token = readMcpToken(tokenKey) || undefined;
                     void fetch('/api/mcp/discover', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      credentials: 'include',
                       body: JSON.stringify({ endpointUrl: agent.endpointUrl, token }),
                     })
                       .then(async (response) => response.json() as Promise<{ ok?: boolean; tools?: { name: string }[]; error?: string }>)
@@ -487,12 +635,12 @@ export function AgentDetailView({
                 >
                   {discovering ? 'Discovering...' : 'Discover tools'}
                 </button>
-                {(tokenSaved || hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid)) && (
+                {hasSavedToken && (
                   <button
                     type="button"
                     onClick={() => {
-                      clearMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid);
-                      setTokenSaved(false);
+                      clearMcpToken(tokenKey);
+                      setTokenEpoch((value) => value + 1);
                       onNotify(`Removed the saved token for ${agent.name}.`);
                     }}
                     className="h-9 px-3 text-xs font-semibold text-slate-600 cursor-pointer"
@@ -502,11 +650,16 @@ export function AgentDetailView({
                 )}
               </div>
               <p className="sm:col-span-2 text-[11px] text-slate-500">
-                {(tokenSaved || hasMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid))
+                {hasSavedToken
                   ? 'A token is saved for this browser session. It is used for discovery and calls only, and it is never shown again.'
                   : 'Leave this blank if the server does not need a token. Switchboard never displays a saved token.'}
               </p>
-              {discoverError && <p className="sm:col-span-2 text-xs text-red-700">{discoverError}</p>}
+              <InlineFeedback
+                variant="error"
+                layout="text"
+                message={discoverError}
+                className="sm:col-span-2"
+              />
               {discoveredTools.length > 0 && (
                 <ul className="sm:col-span-2 text-xs text-slate-700 space-y-1">
                   {discoveredTools.map((name) => (
@@ -531,29 +684,19 @@ export function AgentDetailView({
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-            {(
+          <SegmentedControl
+            ariaLabel={`Filter tasks for ${agent.name}`}
+            variant="surface"
+            value={tab}
+            onChange={setTab}
+            options={
               [
                 { id: 'active', label: 'Running & Queued', count: activeTasks.length },
                 { id: 'completed', label: 'Completed', count: completedTasks.length },
                 { id: 'all', label: 'All', count: agentTasks.length },
               ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                  tab === item.id
-                    ? 'bg-white text-slate-950 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {item.label}{' '}
-                <span className="font-mono tabular-nums text-slate-400 ml-1">{item.count}</span>
-              </button>
-            ))}
-          </div>
+            }
+          />
         </div>
 
         {/* Direct Quick Assign Bar */}
@@ -568,14 +711,14 @@ export function AgentDetailView({
             maxLength={1000}
             placeholder={`Assign a task directly to ${agent.name}...`}
             aria-label={`Assign a task directly to ${agent.name}`}
-            className="flex-1 h-9 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+            className="flex-1 h-9 px-3 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg focus:border-blue-600"
           />
           <div className="flex items-center gap-2 shrink-0">
             <select
               aria-label="Direct task priority"
               value={newTaskPriority}
               onChange={(e) => setNewTaskPriority(e.target.value as TaskPriority)}
-              className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+              className="h-9 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg focus:border-blue-600 cursor-pointer"
             >
               <option value="low">Low</option>
               <option value="medium">Normal</option>
@@ -760,7 +903,7 @@ export function AgentDetailView({
                                 setBusyTaskId(null);
                               }
                             }}
-                            className="h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
+                            className="h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:border-blue-600 cursor-pointer"
                           >
                             {allAgents.map((opt) => (
                               <option key={opt.id} value={opt.id}>

@@ -2,19 +2,22 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronRight,
-  Download,
   ExternalLink,
   Link2,
   LogOut,
+  MessageSquare,
   Plus,
-  Upload,
-  X,
   Zap,
 } from 'lucide-react';
 import { AgentModal } from './components/AgentModal';
+import { InlineFeedback } from './components/InlineFeedback';
 import { SignInScreen } from './components/SignInScreen';
+import { SkipLink } from './components/SkipLink';
 import { PromptBoard } from './components/PromptBoard';
 import { TaskCommandBar } from './components/TaskCommandBar';
+import { ToastRegion } from './components/ToastRegion';
+import { CapacityBar } from './components/ui/CapacityBar';
+import { SegmentedControl } from './components/ui/SegmentedControl';
 
 const AgentDetailView = lazy(() =>
   import('./components/AgentDetailView').then((m) => ({ default: m.AgentDetailView })),
@@ -28,8 +31,8 @@ const RoutingHistoryView = lazy(() =>
 const TaskRunsView = lazy(() =>
   import('./components/TaskRunsView').then((m) => ({ default: m.TaskRunsView })),
 );
-const AutomationHubView = lazy(() =>
-  import('./components/AutomationHubView').then((m) => ({ default: m.AutomationHubView })),
+const LiveHubView = lazy(() =>
+  import('./components/LiveHubView').then((m) => ({ default: m.LiveHubView })),
 );
 import {
   ConnectorPreset,
@@ -51,9 +54,8 @@ import {
   deleteRoutingLog,
   deleteTask,
   ensureUserProfile,
-  exportWorkspaceJson,
-  importWorkspaceJson,
   reassignTask,
+  pullWorkspace,
   seedStarterRoster,
   subscribeToAgents,
   subscribeToRoutingLogs,
@@ -63,14 +65,22 @@ import {
   updateAgentConnection,
   updateTaskStatus,
 } from './lib/workspaceStore';
-import { clearAllMcpTokens, mcpTokenKey, readMcpToken } from './lib/mcpTokens';
 import { usePromptRuns } from './hooks/usePromptRuns';
+import { clearAllMcpTokens, mcpTokenKey, readMcpToken } from './lib/mcpTokens';
+import {
+  clearAllAgentKeys,
+  readProviderKeys,
+  resolveApiKeyForAgent,
+} from './lib/agentKeys';
+import { subscribeToBusStream } from './lib/agentBus';
 import { ACCENT_SWATCHES, AVAILABILITY_META } from './lib/starterAgents';
 import {
   AgentConnectionType,
   AgentFormValues,
   AgentRecord,
+  AgentTypingState,
   AvailabilityStatus,
+  BusMessage,
   ProviderStatusMap,
   RoutingLogRecord,
   TaskPriority,
@@ -79,13 +89,14 @@ import {
   TaskStatus,
 } from './types';
 
-type TopSection = 'dashboard' | 'runs' | 'automations' | 'connections' | 'history';
+type TopSection = 'dashboard' | 'hub' | 'runs' | 'connections' | 'history';
 type BoardFilter = 'all' | 'running' | 'available' | 'busy' | 'offline';
 
 export default function App() {
   const [user, setUser] = useState<CloudflareUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [profileReady, setProfileReady] = useState(false);
+  const profileReadyRef = useRef<Promise<unknown> | null>(null);
+  const completingTaskIdsRef = useRef<Set<string>>(new Set());
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -93,6 +104,8 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [logs, setLogs] = useState<RoutingLogRecord[]>([]);
   const [runsByTaskId, setRunsByTaskId] = useState<Record<string, TaskRunRecord>>({});
+  const [busMessages, setBusMessages] = useState<BusMessage[]>([]);
+  const [typingStates, setTypingStates] = useState<AgentTypingState[]>([]);
   const [providers, setProviders] = useState<ProviderStatusMap>({
     gemini: false,
     openai: false,
@@ -116,20 +129,19 @@ export default function App() {
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [quickConnectingId, setQuickConnectingId] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string }>>([]);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
-  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const [toast, setToast] = useState<{ message: string; id: number } | null>(null);
+  const toastCounterRef = useRef(0);
 
   const showToast = (msg: string) => {
-    setToastMessage(msg);
+    toastCounterRef.current += 1;
+    setToast({ message: msg, id: toastCounterRef.current });
   };
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const timer = window.setTimeout(() => setToastMessage(null), 3400);
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3400);
     return () => window.clearTimeout(timer);
-  }, [toastMessage]);
+  }, [toast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -137,11 +149,18 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : { user: null }))
       .then((data: { user?: CloudflareUser | null }) => {
         if (cancelled) return;
-        setUser(data.user ?? null);
+        const nextUser = data.user ?? null;
+        if (!nextUser) {
+          clearAllMcpTokens();
+          clearAllAgentKeys();
+        }
+        setUser(nextUser);
         setAuthReady(true);
       })
       .catch(() => {
         if (cancelled) return;
+        clearAllMcpTokens();
+        clearAllAgentKeys();
         setUser(null);
         setAuthReady(true);
       });
@@ -151,35 +170,35 @@ export default function App() {
   }, []);
 
   const uid = user?.uid ?? null;
-  const effectiveWorkspaceId = activeWorkspaceId || (uid ? `ws_${uid}` : '');
+  const rosterIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
 
-  useEffect(() => {
-    if (!uid) {
-      setWorkspaces([]);
-      setActiveWorkspaceId('');
+  const waitForProfileReady = async () => {
+    if (profileReadyRef.current) {
+      await profileReadyRef.current;
       return;
     }
-    let cancelled = false;
-    fetch('/api/workspaces', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { workspaces?: Array<{ id: string; name: string }>; activeWorkspaceId?: string } | null) => {
-        if (cancelled || !data?.workspaces) return;
-        setWorkspaces(data.workspaces);
-        setActiveWorkspaceId((prev) => prev || data.activeWorkspaceId || data.workspaces![0]?.id || `ws_${uid}`);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [uid]);
+    if (user) {
+      const profilePromise = ensureUserProfile(user);
+      profileReadyRef.current = profilePromise;
+      try {
+        await profilePromise;
+      } catch (err) {
+        if (profileReadyRef.current === profilePromise) {
+          profileReadyRef.current = null;
+        }
+        throw err;
+      }
+    }
+  };
 
   const runs = usePromptRuns(
     uid,
     uid
       ? {
           rosterIds: new Set(agents.map((agent) => agent.id)),
-          onAssign: (subtask, priority) =>
-            assignRoutedTask({
+          onAssign: async (subtask, priority) => {
+            await waitForProfileReady();
+            return assignRoutedTask({
               uid,
               title: subtask.title,
               description: subtask.instruction,
@@ -190,29 +209,37 @@ export default function App() {
               assignedAgentName: subtask.agentName,
               matchScore: subtask.score,
               rationale: subtask.rationale,
-            }),
-          onStatus: (taskId, status) => updateTaskStatus(uid, taskId, status),
+            });
+          },
+          onStatus: async (taskId, status) => {
+            await waitForProfileReady();
+            await updateTaskStatus(uid, taskId, status);
+          },
         }
       : null,
   );
 
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady || !user) {
+      profileReadyRef.current = null;
+      return;
+    }
     let cancelled = false;
-    setProfileReady(false);
     setSyncError(null);
 
-    ensureUserProfile(user)
-      .then(() => {
-        if (!cancelled) setProfileReady(true);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setSyncError(
-            err instanceof Error ? err.message : 'Unable to initialize workspace profile.',
-          );
-        }
-      });
+    const profilePromise = ensureUserProfile(user);
+    profileReadyRef.current = profilePromise;
+
+    profilePromise.catch((err) => {
+      if (profileReadyRef.current === profilePromise) {
+        profileReadyRef.current = null;
+      }
+      if (!cancelled) {
+        setSyncError(
+          err instanceof Error ? err.message : 'Unable to initialize workspace profile.',
+        );
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -220,10 +247,9 @@ export default function App() {
   }, [authReady, user]);
 
   useEffect(() => {
-    if (!authReady || !profileReady || !uid) return;
+    if (!authReady || !uid) return;
     setLoadingAgents(true);
     setLoadingTasks(true);
-    setLoadingLogs(true);
 
     const unsubAgents = subscribeToAgents(
       uid,
@@ -249,6 +275,16 @@ export default function App() {
       },
     );
 
+    return () => {
+      unsubAgents();
+      unsubTasks();
+    };
+  }, [authReady, uid]);
+
+  useEffect(() => {
+    if (!authReady || !uid || section !== 'history') return;
+    setLoadingLogs(true);
+
     const unsubLogs = subscribeToRoutingLogs(
       uid,
       (items) => {
@@ -262,52 +298,108 @@ export default function App() {
     );
 
     return () => {
-      unsubAgents();
-      unsubTasks();
       unsubLogs();
     };
-  }, [authReady, profileReady, uid]);
+  }, [authReady, uid, section]);
+
+  useEffect(() => {
+    if (!uid) {
+      setBusMessages([]);
+      setTypingStates([]);
+      return;
+    }
+    return subscribeToBusStream({
+      onSnapshot: (messages, typing) => {
+        setBusMessages(messages);
+        setTypingStates(typing);
+      },
+      onMessageUpsert: (message) => {
+        setBusMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === message.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = message;
+            return copy;
+          }
+          return [...prev, message];
+        });
+      },
+      onMessageDelta: ({ messageId, content }) => {
+        setBusMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === messageId);
+          if (idx < 0) return prev;
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], content, status: 'streaming' };
+          return copy;
+        });
+      },
+      onTyping: (state) => {
+        setTypingStates((prev) => {
+          const filtered = prev.filter(
+            (t) => !(t.channelId === state.channelId && t.agentId === state.agentId),
+          );
+          return state.status === 'typing' ? [...filtered, state] : filtered;
+        });
+      },
+      onChannelCleared: (channelId) => {
+        setBusMessages((prev) => prev.filter((m) => m.channelId !== channelId));
+      },
+      onWorkspaceUpdated: () => {
+        void pullWorkspace(uid);
+      },
+    });
+  }, [uid]);
 
   useEffect(() => {
     if (!uid) return;
     return subscribeToRunStream({
       onSnapshot: (runs, nextProviders) => {
         setProviders(nextProviders);
-        const nextMap: Record<string, TaskRunRecord> = {};
-        for (const run of runs) {
-          nextMap[run.taskId] = run;
-        }
-        setRunsByTaskId(nextMap);
+        setRunsByTaskId((prev) => {
+          const nextMap: Record<string, TaskRunRecord> = {};
+          for (const run of runs) {
+            const existing = prev[run.taskId];
+            nextMap[run.taskId] =
+              run.output === undefined &&
+              existing?.output !== undefined &&
+              existing.startedAt === run.startedAt
+                ? { ...run, output: existing.output }
+                : run;
+          }
+          return nextMap;
+        });
       },
       onRunUpdate: (run) => {
         setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }));
       },
-      onRunChunk: (taskId, output) => {
-        setRunsByTaskId((prev) => {
-          const existing = prev[taskId];
-          if (!existing) return prev;
-          return { ...prev, [taskId]: { ...existing, output } };
-        });
-      },
     });
   }, [uid]);
 
-  const overrideHints = useMemo(
-    () =>
-      logs
-        .filter((l) => l.wasOverridden)
-        .slice(0, 40)
-        .map((l) => ({ prompt: l.prompt, assignedAgentId: l.assignedAgentId })),
-    [logs],
-  );
-
   // Sync completed server runs back to Firestore task status
   useEffect(() => {
-    if (!uid) return;
+    if (!uid) {
+      completingTaskIdsRef.current.clear();
+      return;
+    }
     for (const task of tasks) {
       const run = runsByTaskId[task.id];
-      if (run && run.status === 'completed' && task.status !== 'completed') {
-        void updateTaskStatus(uid, task.id, 'completed');
+      if (
+        run &&
+        run.status === 'completed' &&
+        task.status !== 'completed' &&
+        !completingTaskIdsRef.current.has(task.id)
+      ) {
+        completingTaskIdsRef.current.add(task.id);
+        void waitForProfileReady()
+          .then(() => updateTaskStatus(uid, task.id, 'completed'))
+          .catch((err) => {
+            setSyncError(
+              err instanceof Error ? err.message : 'Failed to sync completed task status.',
+            );
+          })
+          .finally(() => {
+            completingTaskIdsRef.current.delete(task.id);
+          });
       }
     }
   }, [uid, tasks, runsByTaskId]);
@@ -390,62 +482,26 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    const wasAccess = user?.provider === 'cloudflare_access';
-    const currentUid = uid;
+    clearAllMcpTokens();
+    clearAllAgentKeys();
     await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-    if (currentUid) {
-      clearAllMcpTokens(currentUid);
-    }
     setUser(null);
-    setProfileReady(false);
+    profileReadyRef.current = null;
+    completingTaskIdsRef.current.clear();
     setAgents([]);
     setTasks([]);
     setLogs([]);
-    setRunsByTaskId({});
-    setDraftPrompt('');
-    setToastMessage(null);
-    setSyncError(null);
     setSelectedAgentId(null);
     setLoadingAgents(true);
     setLoadingTasks(true);
     setLoadingLogs(true);
-    if (wasAccess) {
-      window.location.assign('/cdn-cgi/access/logout');
-    }
-  };
-
-  const handleExportWorkspace = () => {
-    if (!uid) return;
-    const json = exportWorkspaceJson(uid);
-    const blob = new Blob([json], { type: 'application/json' });
-    const blobUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = `switchboard-workspace-${user?.email?.split('@')[0] || 'backup'}.json`;
-    a.click();
-    URL.revokeObjectURL(blobUrl);
-    showToast('Exported workspace backup.');
-  };
-
-  const handleImportWorkspaceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !uid) return;
-    try {
-      const text = await file.text();
-      const summary = importWorkspaceJson(uid, text);
-      showToast(
-        `Imported ${summary.agentsAdded} agents, ${summary.tasksAdded} tasks, ${summary.logsAdded} logs.`,
-      );
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Unable to import workspace backup.');
-    }
   };
 
   const handleSeedStarter = async () => {
     if (!uid) return;
     setSeeding(true);
     try {
+      await waitForProfileReady();
       await seedStarterRoster(uid);
       showToast('Starter roster loaded, including Muse, Grokbot, Fo, Himalayas, and RSS News.');
     } catch (err) {
@@ -459,6 +515,7 @@ export default function App() {
     if (!uid) return;
     setQuickConnectingId(preset.id);
     try {
+      await waitForProfileReady();
       const existing = findMatchingAgentForPreset(preset, agents);
       if (existing) {
         await updateAgentConnection(
@@ -481,6 +538,7 @@ export default function App() {
 
   const handleSaveAgent = async (values: AgentFormValues, editingId?: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     if (editingId) {
       await updateAgent(uid, editingId, values);
       showToast(`Updated ${values.name}.`);
@@ -495,6 +553,7 @@ export default function App() {
 
   const handleDeleteAgent = async (agentId: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     const target = agents.find((a) => a.id === agentId);
     await deleteAgent(uid, agentId);
     if (selectedAgentId === agentId) {
@@ -505,6 +564,7 @@ export default function App() {
 
   const handleChangeAvailability = async (agentId: string, availability: AvailabilityStatus) => {
     if (!uid) return;
+    await waitForProfileReady();
     await updateAgentAvailability(uid, agentId, availability);
     const target = agents.find((a) => a.id === agentId);
     if (target) {
@@ -518,8 +578,30 @@ export default function App() {
     connectionType: AgentConnectionType,
   ) => {
     if (!uid) return;
+    await waitForProfileReady();
     await updateAgentConnection(uid, agentId, endpointUrl, connectionType);
   };
+
+  const getAgentCreds = (agent: AgentRecord) => {
+    if (!uid) return {};
+    const apiKey = resolveApiKeyForAgent(uid, agent.id, agent.provider);
+    const mcpToken =
+      agent.connectionType === 'mcp' && agent.endpointUrl
+        ? readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl, uid)) || undefined
+        : undefined;
+    const providerKeys = readProviderKeys(uid);
+    return { apiKey, mcpToken, providerKeys };
+  };
+
+  const activeTypingAgents = useMemo(
+    () => typingStates.filter((t) => t.status === 'typing'),
+    [typingStates],
+  );
+  const typingAgentIds = useMemo(
+    () => new Set(activeTypingAgents.map((t) => t.agentId)),
+    [activeTypingAgents],
+  );
+  const latestBusMessage = busMessages.length > 0 ? busMessages[busMessages.length - 1] : null;
 
   const handleRunTask = async (
     task: TaskRecord,
@@ -528,12 +610,9 @@ export default function App() {
   ) => {
     if (!uid) return;
     if (task.status !== 'in_progress') {
+      await waitForProfileReady();
       await updateTaskStatus(uid, task.id, 'in_progress');
     }
-    const mcpToken =
-      resolveConnectionType(agent) === 'mcp'
-        ? readMcpToken(mcpTokenKey(agent.name, agent.endpointUrl), uid) || undefined
-        : undefined;
     const run = await startTaskRun({
       taskId: task.id,
       taskTitle: task.title,
@@ -541,7 +620,7 @@ export default function App() {
       priority: task.priority,
       matchScore: task.matchScore,
       launchedInBrowser,
-      mcpToken,
+      ...getAgentCreds(agent),
       agent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [task.id]: run }));
@@ -562,6 +641,7 @@ export default function App() {
     targetAgent: AgentRecord,
   ) => {
     if (!uid) return;
+    await waitForProfileReady();
     const chainedTitle = `Follow-up: ${sourceTask.title}`.slice(0, 160);
     const chainedPrompt = `Continue from ${sourceTask.assignedAgentName}'s output on "${sourceTask.title}":\n\n${output}`.slice(
       0,
@@ -580,78 +660,62 @@ export default function App() {
       rationale: `Chained from ${sourceTask.assignedAgentName}'s output.`,
       initialStatus: 'in_progress',
     });
-    const mcpToken =
-      resolveConnectionType(targetAgent) === 'mcp'
-        ? readMcpToken(mcpTokenKey(targetAgent.name, targetAgent.endpointUrl), uid) || undefined
-        : undefined;
     const run = await startTaskRun({
       taskId,
       taskTitle: chainedTitle,
       prompt: chainedPrompt,
       priority: sourceTask.priority,
       matchScore: 100,
-      mcpToken,
+      ...getAgentCreds(targetAgent),
       agent: targetAgent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
     showToast(`Chained output to ${targetAgent.name} and started run.`);
   };
 
-  const handleRunPipeline = async (params: {
-    prompt: string;
+  const handleAssignTask = async (params: {
+    title: string;
+    description: string;
     priority: TaskPriority;
-    steps: Array<{ taskId: string; taskTitle: string; agent: AgentRecord }>;
+    recommendedAgentId: string;
+    recommendedAgentName: string;
+    assignedAgentId: string;
+    assignedAgentName: string;
+    matchScore: number;
+    rationale: string;
+    autoRun?: boolean;
+    launchedInBrowser?: boolean;
   }) => {
     if (!uid) return;
-    const res = await fetch('/api/run-pipeline', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-switchboard-workspace': effectiveWorkspaceId,
-      },
-      credentials: 'include',
-      body: JSON.stringify({
-        prompt: params.prompt,
-        priority: params.priority,
-        steps: params.steps.map((s) => ({
-          taskId: s.taskId,
-          taskTitle: s.taskTitle,
-          agent: {
-            id: s.agent.id,
-            name: s.agent.name,
-            tagline: s.agent.tagline,
-            description: s.agent.description,
-            capabilities: s.agent.capabilities,
-            endpointUrl: s.agent.endpointUrl,
-            connectionType: resolveConnectionType(s.agent),
-            maxConcurrentTasks: s.agent.maxConcurrentTasks,
-          },
-        })),
-      }),
+    await waitForProfileReady();
+    const { autoRun = true, launchedInBrowser, ...rest } = params;
+    const taskId = await assignRoutedTask({
+      uid,
+      ...rest,
+      initialStatus: autoRun ? 'in_progress' : 'queued',
     });
-    if (!res.ok) {
-      showToast('Failed to start pipeline.');
-      return;
-    }
-    setSection('runs');
-    showToast(`Pipeline started (${params.steps.length} steps).`);
-  };
 
-  const handleCreateWorkspace = async () => {
-    const name = window.prompt('New workspace name (e.g., Work, Team, Personal):');
-    if (!name || !name.trim()) return;
-    const res = await fetch('/api/workspaces', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ name: name.trim() }),
-    });
-    const data = (await res.json().catch(() => ({}))) as { workspace?: { id: string; name: string } };
-    if (res.ok && data.workspace) {
-      setWorkspaces((prev) => [...prev, data.workspace!]);
-      setActiveWorkspaceId(data.workspace.id);
-      showToast(`Switched to workspace "${data.workspace.name}".`);
+    if (autoRun) {
+      const targetAgent = agents.find((a) => a.id === rest.assignedAgentId);
+      if (targetAgent) {
+        const run = await startTaskRun({
+          taskId,
+          taskTitle: rest.title,
+          prompt: rest.description || rest.title,
+          priority: rest.priority,
+          matchScore: rest.matchScore,
+          launchedInBrowser,
+          ...getAgentCreds(targetAgent),
+          agent: targetAgent,
+        });
+        setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
+        showToast(`Routed & running "${rest.title}" on ${targetAgent.name}.`);
+        return taskId;
+      }
     }
+
+    showToast(`Assigned "${rest.title}" to ${rest.assignedAgentName}.`);
+    return taskId;
   };
 
   const handleDirectAssignTask = async (params: {
@@ -661,6 +725,7 @@ export default function App() {
     agent: AgentRecord;
   }) => {
     if (!uid) return;
+    await waitForProfileReady();
     const taskId = await assignRoutedTask({
       uid,
       title: params.title,
@@ -680,6 +745,7 @@ export default function App() {
       prompt: params.description || params.title,
       priority: params.priority,
       matchScore: 100,
+      ...getAgentCreds(params.agent),
       agent: params.agent,
     });
     setRunsByTaskId((prev) => ({ ...prev, [taskId]: run }));
@@ -688,6 +754,7 @@ export default function App() {
 
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
     if (!uid) return;
+    await waitForProfileReady();
     await updateTaskStatus(uid, taskId, status);
     if (status === 'completed') {
       const updatedRun = await completeTaskRun(taskId).catch(() => null);
@@ -700,18 +767,21 @@ export default function App() {
 
   const handleReassignTask = async (taskId: string, agentId: string, agentName: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     await reassignTask(uid, taskId, agentId, agentName);
     showToast(`Moved task to ${agentName}.`);
   };
 
   const handleDeleteTask = async (taskId: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     await deleteTask(uid, taskId);
     showToast('Task removed.');
   };
 
   const handleDeleteLog = async (logId: string) => {
     if (!uid) return;
+    await waitForProfileReady();
     await deleteRoutingLog(uid, logId);
     showToast('History entry removed.');
   };
@@ -740,9 +810,11 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-white flex items-center justify-center">
-        <div className="text-sm text-slate-500">Loading Switchboard...</div>
-      </div>
+      <main id="main-content" className="min-h-screen bg-white flex items-center justify-center">
+        <div role="status" className="text-sm text-slate-500">
+          Loading Switchboard...
+        </div>
+      </main>
     );
   }
 
@@ -752,6 +824,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
+      <SkipLink />
       {/* Clean 3-Zone Top Bar */}
       <header className="sticky top-0 z-20 h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200">
         <div className="max-w-6xl mx-auto h-full px-4 sm:px-8 flex items-center justify-between gap-6">
@@ -772,8 +845,8 @@ export default function App() {
             {(
               [
                 { id: 'dashboard', label: 'Dashboard' },
+                { id: 'hub', label: 'Live Hub' },
                 { id: 'runs', label: 'Tasks & Runs' },
-                { id: 'automations', label: 'Automations & Vault' },
                 { id: 'connections', label: 'Connections' },
                 { id: 'history', label: 'History' },
               ] as const
@@ -783,6 +856,7 @@ export default function App() {
                 <button
                   key={nav.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     setSelectedAgentId(null);
                     setSection(nav.id);
@@ -793,41 +867,22 @@ export default function App() {
                       : 'border-transparent text-slate-500 hover:text-slate-900'
                   }`}
                 >
-                  {nav.label}
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{nav.label}</span>
+                    {nav.id === 'hub' && activeTypingAgents.length > 0 && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 bg-emerald-100 rounded-full">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                        {activeTypingAgents.length}
+                      </span>
+                    )}
+                  </span>
                 </button>
               );
             })}
           </nav>
 
-          {/* Zone 3: Primary Action + Account Controls */}
-          <div className="flex items-center gap-2 shrink-0">
-            {workspaces.length > 0 && (
-              <select
-                aria-label="Active workspace"
-                value={effectiveWorkspaceId}
-                onChange={(e) => {
-                  if (e.target.value === '__new__') {
-                    void handleCreateWorkspace();
-                  } else {
-                    setActiveWorkspaceId(e.target.value);
-                  }
-                }}
-                className="hidden lg:block h-8 px-2 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-lg max-w-[150px] cursor-pointer"
-              >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name}
-                  </option>
-                ))}
-                <option value="__new__">+ New workspace...</option>
-              </select>
-            )}
-            <span
-              title={`${user.displayName} (${user.email})`}
-              className="hidden md:inline-flex items-center px-2.5 h-8 rounded-lg bg-slate-100 text-xs font-medium text-slate-700 max-w-[160px] truncate"
-            >
-              {user.email}
-            </span>
+          {/* Zone 3: Primary Action + Sign Out */}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={openCreateModal}
@@ -838,34 +893,9 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={handleExportWorkspace}
-              aria-label="Export workspace backup"
-              title="Export workspace JSON"
-              className="h-9 w-9 inline-flex items-center justify-center text-slate-500 hover:text-slate-950 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => importInputRef.current?.click()}
-              aria-label="Import workspace backup"
-              title="Import workspace JSON"
-              className="h-9 w-9 inline-flex items-center justify-center text-slate-500 hover:text-slate-950 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
-            >
-              <Upload className="w-4 h-4" />
-            </button>
-            <input
-              ref={importInputRef}
-              type="file"
-              accept="application/json"
-              onChange={(e) => void handleImportWorkspaceFile(e)}
-              className="hidden"
-            />
-            <button
-              type="button"
               onClick={() => void handleSignOut()}
-              aria-label="Sign out or switch account"
-              title={`Sign out / switch account (${user.email || 'Account'})`}
+              aria-label="Sign out"
+              title={`Sign out (${user.email || 'Account'})`}
               className="h-9 w-9 inline-flex items-center justify-center text-slate-500 hover:text-slate-950 rounded-lg hover:bg-slate-100 transition-colors shrink-0 cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
@@ -874,13 +904,17 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8">
-        {syncError && (
-          <div
-            role="alert"
-            className="p-4 rounded-xl border border-red-200 bg-red-50 flex items-center justify-between gap-4 text-sm text-red-800"
-          >
-            <span className="break-words">{syncError}</span>
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8 focus:outline-none"
+      >
+        <InlineFeedback
+          variant="error"
+          layout="banner"
+          message={syncError}
+          className="p-4 rounded-xl text-sm"
+          action={
             <button
               type="button"
               onClick={() => setSyncError(null)}
@@ -888,7 +922,27 @@ export default function App() {
             >
               Dismiss
             </button>
-          </div>
+          }
+        />
+
+        {/* UNIFIED LIVE AGENT HUB & MESSAGE BUS */}
+        {section === 'hub' && (
+          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading Live Hub...</div>}>
+            <LiveHubView
+              uid={user.uid}
+              userName={user.displayName || user.email || 'You'}
+              agents={agents}
+              messages={busMessages}
+              typingStates={typingStates}
+              providers={providers}
+              onOpenConnections={() => {
+                setSelectedAgentId(null);
+                setSection('connections');
+              }}
+              onSelectAgent={openAgentDetail}
+              onNotify={showToast}
+            />
+          </Suspense>
         )}
 
         {/* CENTRALIZED TASKS & LIVE RUNS VIEW */}
@@ -899,6 +953,9 @@ export default function App() {
               agents={agents}
               runsByTaskId={runsByTaskId}
               providers={providers}
+              onRunLoaded={(run) =>
+                setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run }))
+              }
               onRunTask={handleRunTask}
               onCancelRun={handleCancelRun}
               onChainToAgent={handleChainToAgent}
@@ -915,8 +972,7 @@ export default function App() {
         {section === 'dashboard' && selectedAgent && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading agent...</div>}>
             <AgentDetailView
-              key={selectedAgent.id}
-              uid={uid}
+              uid={user.uid}
               agent={selectedAgent}
               allAgents={agents}
               tasks={tasks}
@@ -942,33 +998,74 @@ export default function App() {
               <TaskCommandBar
                 agents={agents}
                 activeTaskCountByAgent={activeTaskCountByAgent}
-                overrideHints={overrideHints}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}
                 onDraftPromptChange={setDraftPrompt}
                 onDraftPriorityChange={setDraftPriority}
                 onStart={runs.start}
+                onQuickConnectPreset={handleQuickConnectPreset}
+                quickConnectingId={quickConnectingId}
+                onOpenConnections={() => {
+                  setSelectedAgentId(null);
+                  setSection('connections');
+                }}
               />
             </div>
 
             <PromptBoard
-              uid={uid}
               batches={runs.batches}
-              now={runs.now}
               tokenEpoch={runs.tokenEpoch}
               onApprove={runs.approve}
               onReconfirm={runs.reconfirm}
               onOpenLaunch={runs.openLaunch}
-              onDispatchWebhook={(batchId, subtaskId) => void runs.dispatchWebhook(batchId, subtaskId)}
               onRetry={runs.retry}
               onContinue={runs.continueWithoutDependency}
               onDiscover={(batchId, subtaskId) => void runs.discover(batchId, subtaskId)}
               onCheckNow={(batchId, subtaskId) => void runs.checkNow(batchId, subtaskId)}
               onInterval={runs.setMonitorInterval}
               onDismiss={runs.dismissBatch}
+              hasToken={runs.hasToken}
               onSaveToken={runs.saveToken}
               onRemoveToken={runs.removeToken}
             />
+
+            {/* Live Agent Activity & Handoff Banner */}
+            {(activeTypingAgents.length > 0 || latestBusMessage) && (
+              <section className="bg-slate-900 text-white rounded-xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
+                    <MessageSquare className="w-4 h-4 text-emerald-400" />
+                  </div>
+                  <div className="min-w-0">
+                    {activeTypingAgents.length > 0 ? (
+                      <p className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>
+                          {activeTypingAgents.map((t) => t.agentName).join(', ')}{' '}
+                          {activeTypingAgents.length === 1 ? 'is' : 'are'} typing live...
+                        </span>
+                      </p>
+                    ) : (
+                      <p className="text-xs font-semibold text-slate-300">
+                        Latest from {latestBusMessage?.senderName}
+                      </p>
+                    )}
+                    {latestBusMessage && (
+                      <p className="text-xs text-slate-300 truncate mt-0.5">
+                        {latestBusMessage.content}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSection('hub')}
+                  className="h-8 px-3 text-xs font-semibold text-slate-900 bg-white rounded-lg hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Open Live Hub →
+                </button>
+              </section>
+            )}
 
             {/* 2. One-Click Connect Bar right on the Dashboard */}
             {quickPresets.length > 0 && (
@@ -1018,8 +1115,12 @@ export default function App() {
                 </div>
 
                 {agents.length > 0 && (
-                  <div className="flex items-center gap-1 p-1 bg-slate-200/60 rounded-lg self-start overflow-x-auto max-w-full">
-                    {(
+                  <SegmentedControl
+                    ariaLabel="Filter agents by status"
+                    variant="muted"
+                    value={boardFilter}
+                    onChange={setBoardFilter}
+                    options={
                       [
                         { id: 'all', label: 'All' },
                         { id: 'running', label: 'Active work' },
@@ -1027,21 +1128,8 @@ export default function App() {
                         { id: 'busy', label: 'Busy' },
                         { id: 'offline', label: 'Offline' },
                       ] as const
-                    ).map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setBoardFilter(f.id)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          boardFilter === f.id
-                            ? 'bg-white text-slate-950 shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    ))}
-                  </div>
+                    }
+                  />
                 )}
               </div>
 
@@ -1112,26 +1200,11 @@ export default function App() {
                     const connType = resolveConnectionType(agent);
                     const launchUrl =
                       connType === 'web_launch' ? buildLaunchUrl(agent.endpointUrl) : null;
-                    const utilization = Math.min(
-                      100,
-                      Math.round(
-                        (runningList.length / Math.max(1, agent.maxConcurrentTasks)) * 100,
-                      ),
-                    );
 
                     return (
                       <article
                         key={agent.id}
-                        onClick={() => openAgentDetail(agent.id)}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            openAgentDetail(agent.id);
-                          }
-                        }}
-                        className="group bg-white border border-slate-200 hover:border-slate-400 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer text-left"
+                        className="relative group bg-white border border-slate-200 hover:border-slate-400 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors text-left focus-within:ring-2 focus-within:ring-blue-600 focus-within:ring-offset-2"
                       >
                         <div>
                           {/* Agent Header */}
@@ -1144,7 +1217,13 @@ export default function App() {
                               </div>
                               <div className="min-w-0">
                                 <h3 className="text-base font-bold text-slate-950 group-hover:text-blue-700 transition-colors truncate">
-                                  {agent.name}
+                                  <button
+                                    type="button"
+                                    onClick={() => openAgentDetail(agent.id)}
+                                    className="block max-w-full truncate text-left cursor-pointer focus:outline-none after:content-[''] after:absolute after:inset-0 after:rounded-xl"
+                                  >
+                                    {agent.name}
+                                  </button>
                                 </h3>
                                 <div className="flex items-center gap-1.5 text-xs">
                                   <span className={`font-semibold ${statusMeta.textClass}`}>
@@ -1160,13 +1239,20 @@ export default function App() {
                               </div>
                             </div>
 
-                            {connType !== 'none' ? (
+                            {typingAgentIds.has(agent.id) ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 shrink-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                Typing...
+                              </span>
+                            ) : connType !== 'none' ? (
                               <span className="text-[11px] font-mono text-slate-400 truncate max-w-[110px]">
-                                {connType === 'webhook'
-                                  ? 'Webhook'
-                                  : connType === 'mcp'
-                                    ? 'MCP'
-                                    : getHostDisplay(agent.endpointUrl)}
+                                {connType === 'api'
+                                  ? (agent.provider || 'API').toUpperCase()
+                                  : connType === 'webhook'
+                                    ? 'Webhook'
+                                    : connType === 'mcp'
+                                      ? 'MCP'
+                                      : getHostDisplay(agent.endpointUrl)}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 shrink-0">
@@ -1177,20 +1263,14 @@ export default function App() {
                           </div>
 
                           {/* Thin capacity bar */}
-                          <div className="mt-3 h-1 w-full bg-slate-100 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${
-                                utilization >= 100
-                                  ? 'bg-red-600'
-                                  : utilization >= 75
-                                    ? 'bg-amber-500'
-                                    : runningList.length > 0
-                                      ? 'bg-blue-600'
-                                      : 'bg-slate-200'
-                              }`}
-                              style={{ width: `${Math.max(runningList.length > 0 ? 12 : 0, utilization)}%` }}
-                            />
-                          </div>
+                          <CapacityBar
+                            label={`${agent.name} capacity`}
+                            running={runningList.length}
+                            max={agent.maxConcurrentTasks}
+                            size="sm"
+                            tone="blue"
+                            className="mt-3"
+                          />
 
                           {/* Tasks Currently Running on This Agent */}
                           <div className="mt-4">
@@ -1222,11 +1302,10 @@ export default function App() {
                                       type="button"
                                       title="Mark task done"
                                       aria-label={`Mark ${task.title} done`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
+                                      onClick={() => {
                                         void handleUpdateTaskStatus(task.id, 'completed');
                                       }}
-                                      className="p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer"
+                                      className="relative z-10 p-1 text-slate-400 hover:text-emerald-700 rounded hover:bg-emerald-50 shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                                     >
                                       <CheckCircle2 className="w-4 h-4" />
                                     </button>
@@ -1244,7 +1323,10 @@ export default function App() {
 
                         {/* Card Footer */}
                         <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
-                          <span className="inline-flex items-center gap-1 font-medium text-slate-600 group-hover:text-slate-950">
+                          <span
+                            aria-hidden="true"
+                            className="inline-flex items-center gap-1 font-medium text-slate-600 group-hover:text-slate-950"
+                          >
                             <span>Inspect agent</span>
                             <ChevronRight className="w-3.5 h-3.5" />
                           </span>
@@ -1254,8 +1336,7 @@ export default function App() {
                               href={launchUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                              className="relative z-10 inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                             >
                               <span>Open</span>
                               <ExternalLink className="w-3 h-3" />
@@ -1271,23 +1352,14 @@ export default function App() {
           </>
         )}
 
-        {/* AUTOMATIONS, 24/7 MONITORS & SECRET VAULT */}
-        {section === 'automations' && (
-          <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading automations...</div>}>
-            <AutomationHubView
-              agents={agents}
-              workspaceId={effectiveWorkspaceId}
-              onRunPipeline={handleRunPipeline}
-              onNotify={showToast}
-            />
-          </Suspense>
-        )}
-
         {/* CONNECTIONS HUB */}
         {section === 'connections' && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading connections...</div>}>
             <QuickConnectView
+              uid={user.uid}
               agents={agents}
+              providers={providers}
+              onNotify={showToast}
               onQuickConnectPreset={handleQuickConnectPreset}
               onCreateCustomAgent={(values) => handleSaveAgent(values)}
               onUpdateAgentConnection={handleUpdateAgentConnection}
@@ -1322,6 +1394,7 @@ export default function App() {
       </main>
 
       <AgentModal
+        uid={user.uid}
         isOpen={modalOpen}
         editingAgent={editingAgent}
         activeTaskCount={editingAgent ? activeTaskCountByAgent[editingAgent.id] || 0 : 0}
@@ -1330,23 +1403,11 @@ export default function App() {
         onDelete={handleDeleteAgent}
       />
 
-      {toastMessage && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 max-w-sm bg-slate-900 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg flex items-center gap-3"
-        >
-          <span>{toastMessage}</span>
-          <button
-            type="button"
-            onClick={() => setToastMessage(null)}
-            aria-label="Close notification"
-            className="text-slate-400 hover:text-white cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      <ToastRegion
+        message={toast?.message ?? null}
+        messageId={toast?.id ?? 0}
+        onDismiss={() => setToast(null)}
+      />
     </div>
   );
 }

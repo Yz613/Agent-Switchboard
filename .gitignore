@@ -8,3 +8,7 @@ coverage/
 !.env.example
 
 .switchboard-runs.json
+.switchboard-bus.json
+.switchboard-bus.json.tmp
+
+.wrangler/
