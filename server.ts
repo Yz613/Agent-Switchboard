@@ -9,12 +9,22 @@ import {
   ExecutionMode,
   ProviderKeysInput,
   buildAgentSystemPrompt,
+  describeMissingExecutionConfig,
   extractWebhookReplyText,
   findMentionedPeers,
+  isLiveExecutableMode,
+  normalizeChatTurns,
   pickDefaultBusAgent,
   resolveExecutionMode,
   streamLlmResponse,
 } from './src/lib/agentExecution.ts';
+import {
+  buildMcpToolArgs,
+  chooseAutoRoute,
+  generateReplyToken,
+  pickMcpToolForPrompt,
+  type AgentRoutingInput as HubRoutingInput,
+} from './src/lib/hubLogic.ts';
 import { callMcpTool, discoverMcpTools } from './src/lib/mcpProxy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -186,6 +196,8 @@ const busMessages: BusMessage[] = [];
 const busSseClients = new Set<Response>();
 const activeTyping = new Map<string, AgentTypingState>();
 const channelControllers = new Map<string, Set<AbortController>>();
+const devWorkspaces = new Map<string, { workspace: unknown; updatedAt: number }>();
+const devAgentTokens = new Map<string, string>();
 
 function getEnvProviderKeys(): ProviderKeysInput {
   return {
@@ -651,22 +663,10 @@ async function executeMcpPrompt(params: {
   if (discovered.tools.length === 0) {
     throw new Error('The MCP server connected, but did not expose any callable tools.');
   }
-  const chosen = discovered.tools[0];
+  const chosen = pickMcpToolForPrompt(discovered.tools, params.prompt) ?? discovered.tools[0];
   params.onLog?.(`Calling MCP tool "${chosen.name}"...`);
 
-  const properties = chosen.inputSchema?.properties ?? {};
-  const keys = Object.keys(properties);
-  const args: Record<string, unknown> = {};
-  const preferred = keys.find((k) =>
-    ['query', 'q', 'search', 'prompt', 'message', 'text', 'input', 'request', 'topic'].includes(k.toLowerCase()),
-  );
-  if (preferred) {
-    args[preferred] = params.prompt.slice(0, 2000);
-  } else if (keys.length > 0) {
-    args[keys[0]] = params.prompt.slice(0, 2000);
-  } else {
-    args.query = params.prompt.slice(0, 2000);
-  }
+  const args = buildMcpToolArgs(chosen, params.prompt);
 
   const called = await callMcpTool({
     endpointUrl: params.endpointUrl,
@@ -1031,14 +1031,20 @@ async function runSingleBusAgentTurn(params: {
       resolved.mode === 'ollama' ||
       resolved.mode === 'openai_compatible'
     ) {
-      const systemInstruction = buildAgentSystemPrompt(agent, allAgents, {
-        allowHandoffs: true,
+      const envKeys = getEnvProviderKeys();
+      const reachablePeers = allAgents.filter(
+        (peer) =>
+          peer.id !== agent.id &&
+          isLiveExecutableMode(resolveExecutionMode(peer, envKeys, providerKeys).mode),
+      );
+      const systemInstruction = buildAgentSystemPrompt(agent, reachablePeers, {
+        allowHandoffs: reachablePeers.length > 0,
         collaborateMode,
       });
-      const history = buildChannelHistoryForAgent(channelId, agent);
-      if (history.length === 0) {
-        history.push({ role: 'user', content: triggerMessage.content });
-      }
+      const history = normalizeChatTurns(
+        buildChannelHistoryForAgent(channelId, agent),
+        triggerMessage.content,
+      );
       const fullText = await streamLlmResponse({
         mode: resolved.mode,
         apiKey: resolved.apiKey,
@@ -1233,7 +1239,10 @@ async function runBusConversationFlow(params: {
       if (handoffsExecuted >= maxHandoffs) continue;
       if (/\[DONE\]/i.test(reply.content)) continue;
 
-      const mentioned = findMentionedPeers(reply.content, params.allAgents, current.agent.id);
+      const envKeys = getEnvProviderKeys();
+      const mentioned = findMentionedPeers(reply.content, params.allAgents, current.agent.id).filter(
+        (peer) => isLiveExecutableMode(resolveExecutionMode(peer, envKeys, params.providerKeys).mode),
+      );
       for (const nextAgent of mentioned.slice(0, 2)) {
         if (handoffsExecuted >= maxHandoffs) break;
         handoffsExecuted += 1;
@@ -1474,7 +1483,7 @@ function createApp() {
         ok: false,
         connectionType: agent.connectionType,
         latencyMs: Date.now() - started,
-        message: 'No live API key, MCP URL, or Webhook is configured for this agent yet.',
+        message: describeMissingExecutionConfig(agent),
       });
     } catch (error) {
       return res.status(502).json({
@@ -1668,6 +1677,55 @@ function createApp() {
     }
   });
 
+  app.get('/api/workspace', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    const key = user?.uid || 'local';
+    const stored = devWorkspaces.get(key);
+    return res.json({
+      workspace: stored?.workspace ?? null,
+      updatedAt: stored?.updatedAt ?? 0,
+    });
+  });
+
+  app.put('/api/workspace', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    const key = user?.uid || 'local';
+    const body = (req.body ?? {}) as { workspace?: unknown; updatedAt?: unknown };
+    const updatedAt = Number(body.updatedAt);
+    if (!body.workspace || typeof body.workspace !== 'object' || !Number.isFinite(updatedAt)) {
+      return res.status(400).json({ ok: false, error: 'workspace and updatedAt are required.' });
+    }
+    const existing = devWorkspaces.get(key);
+    if (existing && updatedAt < existing.updatedAt) {
+      return res.status(409).json({ ok: false, stale: true, updatedAt: existing.updatedAt });
+    }
+    devWorkspaces.set(key, { workspace: body.workspace, updatedAt });
+    return res.json({ ok: true, updatedAt });
+  });
+
+  app.get('/api/hub/agents/:agentId/hook', (req, res) => {
+    const agentId = String(req.params.agentId || '').slice(0, 128);
+    let token = devAgentTokens.get(agentId);
+    if (!token) {
+      token = generateReplyToken();
+      devAgentTokens.set(agentId, token);
+    }
+    return res.json({
+      url: `${getRequestOrigin(req)}/api/agents/${encodeURIComponent(agentId)}/inbound`,
+      token,
+    });
+  });
+
+  app.post('/api/hub/agents/:agentId/hook/rotate', (req, res) => {
+    const agentId = String(req.params.agentId || '').slice(0, 128);
+    const token = generateReplyToken();
+    devAgentTokens.set(agentId, token);
+    return res.json({
+      url: `${getRequestOrigin(req)}/api/agents/${encodeURIComponent(agentId)}/inbound`,
+      token,
+    });
+  });
+
   // --- LIVE AGENT MESSAGE BUS ENDPOINTS ---
 
   app.get('/api/bus/stream', (req, res) => {
@@ -1743,14 +1801,34 @@ function createApp() {
         return res.status(400).json({ ok: false, error: 'Connect at least one agent first.' });
       }
 
-      // Resolve target agents: explicit targetAgentIds > @mentions > auto-routed best agent
+      // Resolve target agents: explicit targetAgentIds > @mentions > smart auto-route > local fallback
       let targets: typeof allAgents = [];
+      let autoRouteNote: string | null = null;
       if (Array.isArray(body.targetAgentIds) && body.targetAgentIds.length > 0) {
         const wanted = new Set(body.targetAgentIds);
         targets = allAgents.filter((a) => wanted.has(a.id));
       }
       if (targets.length === 0) {
         targets = findMentionedPeers(content, allAgents);
+      }
+      if (targets.length === 0) {
+        const availability: Record<string, HubRoutingInput['availability']> = {};
+        for (const rawAgent of Array.isArray(body.agents) ? body.agents : []) {
+          const rec = rawAgent as Record<string, unknown>;
+          const id = typeof rec.id === 'string' ? rec.id : '';
+          const avail = rec.availability;
+          if (id && (avail === 'busy' || avail === 'offline')) {
+            availability[id] = avail;
+          }
+        }
+        const route = chooseAutoRoute(content, allAgents, getEnvProviderKeys(), body.providerKeys, availability);
+        if (route.kind === 'routed') {
+          const matched = allAgents.find((a) => a.id === route.agent.id);
+          if (matched) {
+            targets = [matched];
+            autoRouteNote = route.note;
+          }
+        }
       }
       if (targets.length === 0) {
         const fallback = pickDefaultBusAgent(allAgents, getEnvProviderKeys(), body.providerKeys);
@@ -1774,6 +1852,21 @@ function createApp() {
       };
 
       upsertBusMessage(userMessage);
+      if (autoRouteNote) {
+        const noteAt = new Date().toISOString();
+        upsertBusMessage({
+          id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          channelId,
+          senderType: 'system',
+          senderId: 'switchboard',
+          senderName: 'Switchboard',
+          replyToId: userMessage.id,
+          content: autoRouteNote,
+          status: 'complete',
+          createdAt: noteAt,
+          updatedAt: noteAt,
+        });
+      }
 
       const sessionId = `sess_${Date.now()}`;
       const replyBaseUrl = getRequestOrigin(req);

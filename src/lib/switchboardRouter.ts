@@ -1,7 +1,8 @@
 import { buildLaunchUrl, recommendPresetsForSubtask, type PresetRecommendation } from './agentConnectors';
+import { findMentionedPeers } from './agentExecution';
 import type { McpTool } from './mcpProxy';
 import { ROUTING_GUIDANCE } from './routingGuidance';
-import type { AgentConnectionType, TaskPriority } from '../types';
+import type { AgentApiProvider, AgentConnectionType, TaskPriority } from '../types';
 
 export type SubtaskKind = 'jobs' | 'news' | 'purchase' | 'message' | 'writing' | 'general';
 export type Domain = 'jobs' | 'news' | 'purchase' | 'errand' | 'writing' | 'research' | 'general';
@@ -12,6 +13,7 @@ export { ROUTING_GUIDANCE };
 export interface RouterAgent {
   id: string;
   name: string;
+  tagline?: string;
   description: string;
   capabilities: string[];
   connectionType: AgentConnectionType;
@@ -19,6 +21,10 @@ export interface RouterAgent {
   availability: 'available' | 'busy' | 'offline';
   activeTaskCount?: number;
   maxConcurrentTasks?: number;
+  provider?: AgentApiProvider;
+  model?: string;
+  systemPrompt?: string;
+  hasLiveApi?: boolean;
   domains: Domain[];
   authRequired: boolean;
   preference: Partial<Record<SubtaskKind, number>>;
@@ -38,7 +44,7 @@ export interface AgentChoice {
   authRequired: boolean;
   score: number;
   rationale: string;
-  mode: 'mcp' | 'launch' | 'unassigned' | 'capability_gap';
+  mode: 'mcp' | 'api' | 'webhook' | 'launch' | 'unassigned' | 'capability_gap';
   launchUrl: string | null;
 }
 
@@ -182,6 +188,7 @@ export function rosterForRouting(
   agents: Array<{
     id: string;
     name: string;
+    tagline?: string;
     description: string;
     capabilities: string[];
     connectionType?: AgentConnectionType;
@@ -189,6 +196,10 @@ export function rosterForRouting(
     availability: 'available' | 'busy' | 'offline';
     activeTaskCount?: number;
     maxConcurrentTasks?: number;
+    provider?: AgentApiProvider;
+    model?: string;
+    systemPrompt?: string;
+    hasLiveApi?: boolean;
   }>,
 ): RouterAgent[] {
   return agents.map((agent) => {
@@ -405,6 +416,7 @@ function enrichAgent(
   agent: {
     id: string;
     name: string;
+    tagline?: string;
     description: string;
     capabilities: string[];
     connectionType?: AgentConnectionType;
@@ -412,18 +424,31 @@ function enrichAgent(
     availability: 'available' | 'busy' | 'offline';
     activeTaskCount?: number;
     maxConcurrentTasks?: number;
+    provider?: AgentApiProvider;
+    model?: string;
+    systemPrompt?: string;
+    hasLiveApi?: boolean;
   },
   catalog: RouterAgent | undefined,
 ): RouterAgent {
-  const endpointUrl = agent.endpointUrl.trim() || catalog?.endpointUrl || '';
-  const connectionType = endpointUrl
-    ? agent.connectionType && agent.connectionType !== 'none'
-      ? agent.connectionType
-      : catalog?.connectionType || 'web_launch'
-    : 'none';
+  const endpointUrl = agent.endpointUrl.trim() || (agent.connectionType === 'api' ? '' : catalog?.endpointUrl || '');
+  const connectionType: AgentConnectionType =
+    agent.connectionType === 'api'
+      ? 'api'
+      : endpointUrl
+        ? agent.connectionType && agent.connectionType !== 'none'
+          ? agent.connectionType
+          : catalog?.connectionType || 'web_launch'
+        : 'none';
+  const domains = catalog
+    ? catalog.domains
+    : inferDomains(
+        `${agent.name} ${agent.tagline || ''} ${agent.description} ${agent.capabilities.join(' ')}`,
+      );
   return {
     id: agent.id,
     name: agent.name,
+    tagline: agent.tagline,
     description: agent.description || catalog?.description || '',
     capabilities: agent.capabilities,
     connectionType,
@@ -431,7 +456,11 @@ function enrichAgent(
     availability: agent.availability,
     activeTaskCount: agent.activeTaskCount,
     maxConcurrentTasks: agent.maxConcurrentTasks,
-    domains: catalog?.domains || inferDomains(`${agent.name} ${agent.description} ${agent.capabilities.join(' ')}`),
+    provider: agent.provider,
+    model: agent.model,
+    systemPrompt: agent.systemPrompt,
+    hasLiveApi: agent.hasLiveApi,
+    domains,
     authRequired: catalog?.authRequired || false,
     preference: catalog?.preference || {},
     matchNames: catalog?.matchNames || [agent.name.trim().toLowerCase()],
@@ -439,13 +468,21 @@ function enrichAgent(
 }
 
 function inferDomains(text: string): Domain[] {
+  const lower = text.toLowerCase();
   const domains: Domain[] = [];
-  if (/job|hiring|resume|career/.test(text.toLowerCase())) domains.push('jobs');
-  if (/news|rss|headline/.test(text.toLowerCase())) domains.push('news');
-  if (/purchase|order|amazon|buy|shopping/.test(text.toLowerCase())) domains.push('purchase');
-  if (/errand|booking|phone call|email on/.test(text.toLowerCase())) domains.push('errand');
-  if (/writ|draft|copy|editorial/.test(text.toLowerCase())) domains.push('writing');
-  if (/research|brief|brainstorm/.test(text.toLowerCase())) domains.push('research');
+  if (/job|hiring|resume|career/.test(lower)) domains.push('jobs');
+  if (/news|rss|headline/.test(lower)) domains.push('news');
+  if (/purchase|order|amazon|buy|shopping/.test(lower)) domains.push('purchase');
+  if (/errand|booking|phone call|email on/.test(lower)) domains.push('errand');
+  if (/writ|draft|copy|editorial|prose|memo|letter|doc/.test(lower)) domains.push('writing');
+  if (/research|brief|brainstorm|analysis|synth|fact/.test(lower)) domains.push('research');
+  if (
+    /general|triage|engineer|code|debug|finance|budget|vendor|ops|sop|workflow|api|webhook|automation|assistant/.test(
+      lower,
+    )
+  ) {
+    domains.push('general');
+  }
   return domains.length > 0 ? domains : ['general'];
 }
 
@@ -759,6 +796,8 @@ interface ScoredAgent {
   agent: RouterAgent;
   score: number;
   domainHit: boolean;
+  explicitlyMentioned: boolean;
+  skillOverlap: number;
   loadRatio: number;
   activeTaskCount: number;
 }
@@ -769,27 +808,66 @@ const AVAILABILITY_RANK: Record<RouterAgent['availability'], number> = {
   offline: 2,
 };
 
+const ROUTER_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'about', 'your', 'please',
+  'help', 'need', 'want', 'make', 'find', 'give', 'have', 'will', 'would', 'could', 'should',
+]);
+
+function extractRouterKeywords(text: string): Set<string> {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  return new Set(words.filter((w) => !ROUTER_STOP_WORDS.has(w)));
+}
+
+function isLiveApiAgent(agent: RouterAgent): boolean {
+  return agent.connectionType === 'api' || Boolean(agent.hasLiveApi);
+}
+
+function isLiveWebhookAgent(agent: RouterAgent): boolean {
+  return agent.connectionType === 'webhook' && Boolean(agent.endpointUrl.trim());
+}
+
 function scoreAgents(kind: SubtaskKind, instruction: string, agents: RouterAgent[]): ScoredAgent[] {
   const domain = KIND_DOMAIN[kind];
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
+  const mentionedIds = new Set(findMentionedPeers(instruction, agents).map((a) => a.id));
+  const promptKeywords = extractRouterKeywords(instruction);
+
   return agents
     .map((agent) => {
-      const domainHit = agent.domains.includes(domain) || (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
+      const explicitlyMentioned = mentionedIds.has(agent.id);
+      const agentKeywords = extractRouterKeywords(
+        `${agent.name} ${agent.tagline || ''} ${agent.description} ${agent.capabilities.join(' ')}`,
+      );
+      let skillOverlap = 0;
+      for (const word of promptKeywords) {
+        if (agentKeywords.has(word)) skillOverlap += 1;
+      }
+
+      const domainHit =
+        explicitlyMentioned ||
+        agent.domains.includes(domain) ||
+        (kind === 'general' && (agent.domains.includes('general') || agent.domains.includes('research')));
       const activeTaskCount = Math.max(0, agent.activeTaskCount ?? 0);
       const capacity = Math.max(1, agent.maxConcurrentTasks ?? 1);
       const loadRatio = activeTaskCount / capacity;
+      const liveApi = isLiveApiAgent(agent);
+      const liveWebhook = isLiveWebhookAgent(agent);
 
       let score = domainHit ? 60 : 0;
+      if (explicitlyMentioned) score += 120;
       if (domainHit && agent.connectionType === 'mcp') score += 30;
-      if (domainHit && toolKind && agent.connectionType !== 'mcp') score -= 35;
-      if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch') score += 15;
+      if (domainHit && liveWebhook) score += toolKind ? 22 : 24;
+      if (domainHit && liveApi) score += toolKind ? 10 : 28;
+      if (domainHit && toolKind && agent.connectionType !== 'mcp' && !liveWebhook) score -= 35;
+      if (domainHit && kind === 'writing' && agent.connectionType === 'web_launch' && !liveApi) score += 15;
+      score += Math.min(24, skillOverlap * 8);
       score += agent.preference[kind] ?? 0;
       if (agent.availability === 'offline') score -= 10;
       if (agent.availability === 'busy') score -= 12;
       if (loadRatio > 0) score -= Math.round(loadRatio * 10);
       if (activeTaskCount >= capacity) score -= 15;
       if (instruction && agent.description.toLowerCase().includes(kind === 'purchase' ? 'order' : kind)) score += 2;
-      return { agent, score, domainHit, loadRatio, activeTaskCount };
+      return { agent, score, domainHit, explicitlyMentioned, skillOverlap, loadRatio, activeTaskCount };
     })
     .sort((a, b) =>
       b.score - a.score
@@ -809,21 +887,59 @@ const KIND_LABELS: Record<SubtaskKind, string> = {
   general: 'General & Research',
 };
 
+function modeForAgent(agent: RouterAgent): 'mcp' | 'api' | 'webhook' | 'launch' | null {
+  if (agent.connectionType === 'mcp' && agent.endpointUrl.trim()) return 'mcp';
+  if (isLiveWebhookAgent(agent)) return 'webhook';
+  if (isLiveApiAgent(agent)) return 'api';
+  if (agent.connectionType === 'web_launch' && agent.endpointUrl.trim()) return 'launch';
+  return null;
+}
+
 function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent[]): AgentChoice {
   const toolKind = kind === 'jobs' || kind === 'news' || kind === 'purchase' || kind === 'message';
   const onlineScored = scored.filter((entry) => entry.agent.availability !== 'offline');
-  const bestMcp = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp');
-  const bestLaunch = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl);
+
+  // Honor explicit @AgentName mentions first when that agent has any executable/launch mode.
+  const explicit = onlineScored.find((entry) => entry.explicitlyMentioned);
+  if (explicit) {
+    const mode = modeForAgent(explicit.agent);
+    if (mode) return toChoice(explicit, mode, instruction);
+  }
+
+  const bestMcp = onlineScored.find((entry) => entry.domainHit && entry.agent.connectionType === 'mcp' && entry.agent.endpointUrl.trim());
+  const bestWebhook = onlineScored.find((entry) => entry.domainHit && isLiveWebhookAgent(entry.agent));
+  const bestApi = onlineScored.find((entry) => entry.domainHit && isLiveApiAgent(entry.agent));
+  const bestLaunch = onlineScored.find(
+    (entry) => entry.domainHit && entry.agent.connectionType === 'web_launch' && entry.agent.endpointUrl.trim(),
+  );
   const bestOnline = onlineScored[0];
 
   if (toolKind && bestMcp) {
     return toChoice(bestMcp, 'mcp', instruction);
   }
-  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'web_launch' && bestOnline.agent.endpointUrl) {
-    return toChoice(bestOnline, 'launch', instruction);
+  if (toolKind && bestWebhook) {
+    return toChoice(bestWebhook, 'webhook', instruction);
   }
-  if (!toolKind && bestOnline && bestOnline.domainHit && bestOnline.agent.connectionType === 'mcp') {
-    return toChoice(bestOnline, 'mcp', instruction);
+  if (!toolKind && bestOnline && bestOnline.domainHit) {
+    const topMode = modeForAgent(bestOnline.agent);
+    if (topMode === 'api' || topMode === 'webhook' || topMode === 'mcp') {
+      return toChoice(bestOnline, topMode, instruction);
+    }
+    if (topMode === 'launch') {
+      // Prefer a live API or webhook agent covering this domain over a launch-only link.
+      if (bestApi) return toChoice(bestApi, 'api', instruction);
+      if (bestWebhook) return toChoice(bestWebhook, 'webhook', instruction);
+      return toChoice(bestOnline, 'launch', instruction);
+    }
+  }
+  if (!toolKind && bestApi) {
+    return toChoice(bestApi, 'api', instruction);
+  }
+  if (!toolKind && bestWebhook) {
+    return toChoice(bestWebhook, 'webhook', instruction);
+  }
+  if (!toolKind && bestMcp) {
+    return toChoice(bestMcp, 'mcp', instruction);
   }
   if (!toolKind && bestLaunch) {
     return toChoice(bestLaunch, 'launch', instruction);
@@ -857,17 +973,29 @@ function chooseAgent(kind: SubtaskKind, instruction: string, scored: ScoredAgent
   };
 }
 
-function toChoice(entry: ScoredAgent, mode: 'mcp' | 'launch', instruction: string): AgentChoice {
-  const launchUrl = entry.agent.connectionType === 'web_launch' ? buildLaunchUrl(entry.agent.endpointUrl, instruction) : null;
-  const rationale = mode === 'mcp'
-    ? `${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.`
-    : `${entry.agent.name} is a launch link, clearly labeled as opening ${entry.agent.name}. The result does not return to Switchboard, and this is not marked running.`;
+function toChoice(
+  entry: ScoredAgent,
+  mode: 'mcp' | 'api' | 'webhook' | 'launch',
+  instruction: string,
+): AgentChoice {
+  const launchUrl =
+    mode === 'launch' && entry.agent.connectionType === 'web_launch'
+      ? buildLaunchUrl(entry.agent.endpointUrl, instruction)
+      : null;
+  const rationale =
+    mode === 'mcp'
+      ? `${entry.agent.name} is an MCP executor for this work, so Switchboard can run it here and show the result on this page.`
+      : mode === 'api'
+        ? `${entry.agent.name} is connected via live AI API, so Switchboard will run it directly and stream the result here.`
+        : mode === 'webhook'
+          ? `${entry.agent.name} is connected via live webhook, so Switchboard will dispatch this task and show the reply here.`
+          : `${entry.agent.name} is a launch link, clearly labeled as opening ${entry.agent.name}. The result does not return to Switchboard, and this is not marked running.`;
   return {
     agentId: entry.agent.id,
     agentName: entry.agent.name,
     connectionType: entry.agent.connectionType,
     endpointUrl: entry.agent.endpointUrl,
-    authRequired: entry.agent.authRequired,
+    authRequired: mode === 'mcp' ? entry.agent.authRequired : false,
     score: entry.score,
     rationale,
     mode,

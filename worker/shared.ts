@@ -1,5 +1,8 @@
 import {
   buildAgentSystemPrompt,
+  describeMissingExecutionConfig,
+  isLiveExecutableMode,
+  normalizeChatTurns,
   resolveExecutionMode,
   streamLlmResponse,
   type ChatTurn,
@@ -7,7 +10,11 @@ import {
   type ExecutionMode,
   type ProviderKeysInput,
 } from '../src/lib/agentExecution';
-import { parseWebhookReply, pickMcpToolForPrompt } from '../src/lib/hubLogic';
+import {
+  buildMcpToolArgs,
+  parseWebhookReply,
+  pickMcpToolForPrompt,
+} from '../src/lib/hubLogic';
 import { parsePublicHttpsUrlEdge } from '../src/lib/backendCore';
 import type { D1DatabaseLike } from '../src/lib/d1Store';
 import type { SwitchboardHub } from './hub';
@@ -68,51 +75,109 @@ export function assertPublicHttpsUrl(rawUrl: string): URL {
   return checked.url;
 }
 
+const MCP_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
+
+export function redactWorkerSecret(message: string, secret?: string, maxLength = 400): string {
+  let out = message;
+  const trimmed = secret?.trim();
+  if (trimmed) out = out.split(trimmed).join('[token]');
+  return out.replace(/Bearer\s+\S+/gi, 'Bearer [token]').slice(0, maxLength);
+}
+
+function extractHttpsUrls(text: string): string[] {
+  const found = text.match(/https:\/\/[^\s<>"')\]]+/g) ?? [];
+  const unique: string[] = [];
+  for (const url of found) {
+    const clean = url.replace(/[.,]+$/, '');
+    if (!unique.includes(clean)) unique.push(clean);
+  }
+  return unique.slice(0, 20);
+}
+
+function parseMcpResponseBody(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  }
+  const messages: Record<string, unknown>[] = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(data) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        messages.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // Ignore non-JSON SSE data lines
+    }
+  }
+  const withResultOrError = [...messages]
+    .reverse()
+    .find((entry) => 'result' in entry || 'error' in entry);
+  return withResultOrError ?? messages[messages.length - 1] ?? {};
+}
+
 async function mcpJsonRpc(
   endpointUrl: string,
   method: string,
-  params: Record<string, unknown>,
+  params?: Record<string, unknown>,
   token?: string,
   sessionId?: string,
+  options?: { notification?: boolean },
 ): Promise<{ result: Record<string, unknown>; sessionId?: string }> {
   const parsed = assertPublicHttpsUrl(endpointUrl);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
+    'User-Agent': 'Switchboard-MCP/1.0',
   };
   if (token?.trim()) headers.Authorization = `Bearer ${token.trim()}`;
   if (sessionId) headers['Mcp-Session-Id'] = sessionId;
 
+  const payload: Record<string, unknown> = options?.notification
+    ? { jsonrpc: '2.0', method }
+    : { jsonrpc: '2.0', id: Date.now(), method, params: params ?? {} };
+
   const res = await fetch(parsed.toString(), {
     method: 'POST',
     headers,
-    body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params }),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(25_000),
   });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`MCP server returned HTTP ${res.status}: ${errText.slice(0, 240)}`);
-  }
-
   const nextSession = res.headers.get('mcp-session-id') || sessionId;
-  const contentType = res.headers.get('content-type') || '';
-  const text = await res.text();
-  let json: Record<string, unknown> = {};
-  if (contentType.includes('text/event-stream')) {
-    const dataLines = text
-      .split('\n')
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trim())
-      .filter(Boolean);
-    const last = dataLines[dataLines.length - 1];
-    if (last) json = JSON.parse(last) as Record<string, unknown>;
-  } else if (text.trim()) {
-    json = JSON.parse(text) as Record<string, unknown>;
+  if (!res.ok) {
+    if (options?.notification) {
+      return { result: {}, sessionId: nextSession };
+    }
+    const errText = await res.text().catch(() => '');
+    throw new Error(
+      redactWorkerSecret(
+        `MCP server returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 240)}` : ''}`,
+        token,
+      ),
+    );
   }
 
-  if (json.error && typeof json.error === 'object') {
-    const msg = (json.error as { message?: string }).message || 'MCP server returned an error.';
-    throw new Error(msg);
+  if (options?.notification) {
+    return { result: {}, sessionId: nextSession };
+  }
+
+  const text = await res.text();
+  const json = parseMcpResponseBody(text);
+
+  if (json.error) {
+    const rawMsg =
+      typeof json.error === 'string'
+        ? json.error
+        : typeof (json.error as { message?: unknown }).message === 'string'
+          ? ((json.error as { message: string }).message)
+          : 'MCP server returned an error.';
+    throw new Error(redactWorkerSecret(rawMsg, token));
   }
 
   return {
@@ -121,26 +186,46 @@ async function mcpJsonRpc(
   };
 }
 
-const MCP_CLIENT_INFO = {
-  protocolVersion: '2025-03-26',
-  capabilities: {},
-  clientInfo: { name: 'switchboard-worker', version: '1.0.0' },
-};
+async function initializeMcpSession(endpointUrl: string, token?: string) {
+  let lastError: unknown;
+  for (const protocolVersion of MCP_PROTOCOL_VERSIONS) {
+    try {
+      const init = await mcpJsonRpc(
+        endpointUrl,
+        'initialize',
+        {
+          protocolVersion,
+          capabilities: {},
+          clientInfo: { name: 'switchboard-worker', version: '1.0.0' },
+        },
+        token,
+      );
+      await mcpJsonRpc(endpointUrl, 'notifications/initialized', undefined, token, init.sessionId, {
+        notification: true,
+      }).catch(() => {});
+      return init;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('The MCP server did not accept the connection.');
+}
 
 export async function discoverMcp(endpointUrl: string, token?: string) {
-  const init = await mcpJsonRpc(endpointUrl, 'initialize', MCP_CLIENT_INFO, token);
+  const init = await initializeMcpSession(endpointUrl, token);
   const listed = await mcpJsonRpc(endpointUrl, 'tools/list', {}, token, init.sessionId);
   const rawTools = Array.isArray(listed.result.tools) ? listed.result.tools : [];
   const tools = rawTools
     .map((t: unknown) => {
       const rec = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>;
       return {
-        name: String(rec.name || ''),
-        description: String(rec.description || ''),
+        name: String(rec.name || '').slice(0, 120),
+        description: String(rec.description || '').slice(0, 400),
         inputSchema: (rec.inputSchema as Record<string, unknown>) || undefined,
       };
     })
-    .filter((t) => t.name);
+    .filter((t) => t.name)
+    .slice(0, 80);
   const serverInfo = (init.result.serverInfo as Record<string, unknown>) || {};
   return {
     ok: true,
@@ -153,7 +238,7 @@ export async function discoverMcp(endpointUrl: string, token?: string) {
 }
 
 export async function callMcp(endpointUrl: string, toolName: string, args: Record<string, unknown>, token?: string) {
-  const init = await mcpJsonRpc(endpointUrl, 'initialize', MCP_CLIENT_INFO, token);
+  const init = await initializeMcpSession(endpointUrl, token);
   const called = await mcpJsonRpc(
     endpointUrl,
     'tools/call',
@@ -171,9 +256,13 @@ export async function callMcp(endpointUrl: string, toolName: string, args: Recor
       return JSON.stringify(c);
     })
     .filter(Boolean);
+  const rawText = textParts.join('\n') || JSON.stringify(called.result, null, 2);
+  const text = redactWorkerSecret(rawText, token, 12_000);
   return {
-    ok: !called.result.isError,
-    text: textParts.join('\n') || JSON.stringify(called.result, null, 2),
+    ok: true,
+    isError: Boolean(called.result.isError),
+    text,
+    links: extractHttpsUrls(text),
   };
 }
 
@@ -199,6 +288,7 @@ export async function executeAgent(params: {
   prompt: string;
   history: ChatTurn[];
   peers: ExecutableAgent[];
+  collaborateMode?: boolean;
   envKeys: ProviderKeysInput;
   clientKeys?: ProviderKeysInput;
   signal: AbortSignal;
@@ -213,13 +303,9 @@ export async function executeAgent(params: {
     if (!tool) {
       throw new Error(`MCP server at ${resolved.endpointUrl} exposed no tools.`);
     }
-    const props = (tool.inputSchema?.properties as Record<string, unknown>) || {};
-    const argKey =
-      Object.keys(props).find((k) => /query|prompt|input|message|text|search|q|task/i.test(k)) ||
-      Object.keys(props)[0];
-    const toolArgs: Record<string, unknown> = argKey ? { [argKey]: params.prompt } : {};
+    const toolArgs = buildMcpToolArgs(tool, params.prompt);
     const res = await callMcp(resolved.endpointUrl, tool.name, toolArgs, params.agent.mcpToken);
-    if (!res.ok) throw new Error(`${tool.name} reported an error: ${res.text.slice(0, 400)}`);
+    if (res.isError) throw new Error(`${tool.name} reported an error: ${res.text.slice(0, 400)}`);
     const out = `[MCP tool: ${tool.name}]\n\n${res.text}`;
     params.onToken(out);
     return { mode: 'mcp', output: out };
@@ -292,14 +378,26 @@ export async function executeAgent(params: {
     resolved.mode === 'ollama' ||
     resolved.mode === 'openai_compatible'
   ) {
-    const systemPrompt = buildAgentSystemPrompt(params.agent, params.peers, { allowHandoffs: params.peers.length > 1 });
+    const reachablePeers = params.peers.filter(
+      (peer) =>
+        peer.id !== params.agent.id &&
+        isLiveExecutableMode(resolveExecutionMode(peer, params.envKeys, params.clientKeys).mode),
+    );
+    const systemPrompt = buildAgentSystemPrompt(params.agent, reachablePeers, {
+      allowHandoffs: reachablePeers.length > 0,
+      collaborateMode: params.collaborateMode,
+    });
+    const turns = normalizeChatTurns(
+      [...params.history, { role: 'user', content: params.prompt }],
+      params.prompt,
+    );
     const output = await streamLlmResponse({
       mode: resolved.mode,
       apiKey: resolved.apiKey,
       endpointUrl: resolved.endpointUrl,
       model: resolved.model,
       systemInstruction: systemPrompt,
-      messages: [...params.history, { role: 'user', content: params.prompt }],
+      messages: turns,
       signal: params.signal,
       onDelta: (delta) => params.onToken(delta),
     });
@@ -308,11 +406,9 @@ export async function executeAgent(params: {
 
   if (resolved.mode === 'web_launch') {
     throw new Error(
-      `${params.agent.name} only opens its website, so it cannot reply here. Give it an API key (xAI, OpenAI, Anthropic, or Gemini) or a webhook/MCP endpoint in its Connection settings.`,
+      `${params.agent.name} only opens its website, so it cannot reply here. ${describeMissingExecutionConfig(params.agent)}`,
     );
   }
 
-  throw new Error(
-    `${params.agent.name} has no live API key, MCP server, or webhook configured. Add a provider API key in Connections or configure an MCP/Webhook endpoint.`,
-  );
+  throw new Error(describeMissingExecutionConfig(params.agent));
 }

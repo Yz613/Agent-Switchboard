@@ -230,21 +230,134 @@ export interface McpToolDescriptor {
   inputSchema?: Record<string, unknown>;
 }
 
-/** Chooses the MCP tool whose name and description best overlap the prompt; ties keep server order. */
+const MCP_DESTRUCTIVE_RE = /\b(delete|remove|destroy|cancel|archive|mark_.*read|reply_to|send_message|update_)\b/i;
+const MCP_SEARCH_RE = /\b(search|find|query|browse|list|fetch|get)\b/i;
+const MCP_QUERY_ARG_RE = /^(keyword|keywords|query|q|search|prompt|input|message|text|request|topic|task)$/i;
+
+/**
+ * Chooses the MCP tool whose name and description best match the prompt while avoiding
+ * destructive/mutating tools or tools whose required schema fields cannot be filled by a prompt.
+ */
 export function pickMcpToolForPrompt(tools: McpToolDescriptor[], prompt: string): McpToolDescriptor | undefined {
   if (tools.length === 0) return undefined;
   const promptTerms = termsFor(prompt);
+  const promptAsksDestructive = /\b(delete|remove|cancel|reply|mark\s+read)\b/i.test(prompt);
+
   let best = tools[0];
-  let bestScore = -1;
+  let bestScore = -Infinity;
+
   for (const tool of tools) {
-    const toolTerms = termsFor(`${tool.name.replace(/[_-]+/g, ' ')} ${tool.description}`);
-    const score = [...promptTerms].filter((t) => toolTerms.has(t)).length;
+    const cleanName = tool.name.replace(/[_-]+/g, ' ');
+    const nameTerms = termsFor(cleanName);
+    const descTerms = termsFor(tool.description);
+    const nameOverlap = [...promptTerms].filter((t) => nameTerms.has(t)).length;
+    const descOverlap = [...promptTerms].filter((t) => descTerms.has(t)).length;
+
+    let score = nameOverlap * 3 + descOverlap;
+
+    if (!promptAsksDestructive && MCP_DESTRUCTIVE_RE.test(tool.name)) {
+      score -= 8;
+    }
+
+    if (MCP_SEARCH_RE.test(cleanName)) {
+      score += nameOverlap > 0 || descOverlap > 0 ? 2 : 0.5;
+    }
+
+    const schema = tool.inputSchema as
+      | { properties?: Record<string, { type?: string }>; required?: string[] }
+      | undefined;
+    const props = schema?.properties ?? {};
+    const required = Array.isArray(schema?.required) ? schema.required : [];
+
+    // Penalize tools that require IDs/slugs/non-string inputs we cannot infer from a raw prompt
+    if (required.length > 0) {
+      const unsatisfiedRequired = required.filter((reqKey) => {
+        const propType = props[reqKey]?.type;
+        if (propType && propType !== 'string') return true;
+        return !MCP_QUERY_ARG_RE.test(reqKey);
+      });
+      if (unsatisfiedRequired.length > 0) {
+        score -= unsatisfiedRequired.length * 4;
+      }
+    }
+
+    // Bonus if the tool accepts a natural text/keyword search parameter
+    const hasQueryArg = Object.entries(props).some(
+      ([k, def]) => MCP_QUERY_ARG_RE.test(k) && (!def?.type || def.type === 'string'),
+    );
+    if (hasQueryArg && (nameOverlap > 0 || descOverlap > 0)) {
+      score += 2;
+    }
+
     if (score > bestScore) {
       best = tool;
       bestScore = score;
     }
   }
   return best;
+}
+
+/**
+ * Builds schema-safe arguments for an MCP tool call from a natural-language prompt.
+ * Never stuffs a string prompt into a number, integer, or boolean field (such as `page`).
+ */
+export function buildMcpToolArgs(
+  tool: McpToolDescriptor,
+  prompt: string,
+): Record<string, unknown> {
+  const cleanPrompt = prompt.trim().slice(0, 2000);
+  const schema = tool.inputSchema as
+    | { properties?: Record<string, { type?: string; description?: string }>; required?: string[] }
+    | undefined;
+  const props = schema?.properties ?? {};
+  const entries = Object.entries(props);
+
+  if (entries.length === 0) {
+    return {};
+  }
+
+  const stringEntries = entries.filter(([, def]) => !def?.type || def.type === 'string');
+  const preferred = stringEntries.find(([key]) => MCP_QUERY_ARG_RE.test(key));
+  if (preferred) {
+    const [key] = preferred;
+    const isKeywordField = /^keywords?$/i.test(key);
+    return { [key]: isKeywordField ? extractConciseKeyword(cleanPrompt) : cleanPrompt };
+  }
+
+  const partialMatch = stringEntries.find(([key]) =>
+    /(query|keyword|prompt|input|message|text|search|topic|task|term|title|role)/i.test(key),
+  );
+  if (partialMatch) {
+    return { [partialMatch[0]]: cleanPrompt };
+  }
+
+  const required = Array.isArray(schema?.required) ? schema.required : [];
+  const requiredString = stringEntries.find(([key]) => required.includes(key));
+  if (requiredString) {
+    return { [requiredString[0]]: cleanPrompt };
+  }
+
+  if (stringEntries.length > 0) {
+    return { [stringEntries[0][0]]: cleanPrompt };
+  }
+
+  return {};
+}
+
+function extractConciseKeyword(prompt: string): string {
+  const stripped = prompt
+    .replace(
+      /^(?:please\s+)?(?:can you\s+|could you\s+)?(?:find|search|look|get|show)(?:\s+me)?\s+(?:a\s+|an\s+|some\s+|the\s+)?(?:new\s+)?(?:remote\s+)?(?:jobs?|roles?|positions?|openings?)?\s*(?:for|in|as|with|about|on)?\s*/i,
+      '',
+    )
+    .replace(/\b(?:remote\s+)?(?:jobs?|roles?|positions?|openings?)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[,.\s-]+|[,.\s?!-]+$/g, '')
+    .trim();
+  if (stripped.length >= 2 && stripped.length <= 120) {
+    return stripped;
+  }
+  return prompt.slice(0, 120);
 }
 
 const REPLY_FIELDS = ['reply', 'output', 'message', 'text', 'content', 'response'] as const;

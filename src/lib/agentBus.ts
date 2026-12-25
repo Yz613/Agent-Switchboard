@@ -108,6 +108,7 @@ export async function sendBusMessage(params: {
   const providerKeys = readProviderKeys(params.uid);
   const response = await fetch('/api/bus/send', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       channelId: params.channelId,
@@ -150,6 +151,7 @@ export async function forwardBusMessage(params: {
   const providerKeys = readProviderKeys(params.uid);
   const response = await fetch('/api/bus/forward', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       channelId: params.channelId,
@@ -175,12 +177,14 @@ export async function forwardBusMessage(params: {
 export async function stopBusSession(channelId: string): Promise<void> {
   await fetch(`/api/bus/channels/${encodeURIComponent(channelId)}/stop`, {
     method: 'POST',
+    credentials: 'include',
   }).catch(() => {});
 }
 
 export async function clearBusChannel(channelId: string): Promise<void> {
   await fetch(`/api/bus/channels/${encodeURIComponent(channelId)}/clear`, {
     method: 'POST',
+    credentials: 'include',
   }).catch(() => {});
 }
 

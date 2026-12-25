@@ -391,7 +391,10 @@ export function AgentDetailView({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
-                {(connectionType === 'api' || connectionType === 'mcp' || connectionType === 'webhook') && (
+                {(connectionType === 'api' ||
+                  connectionType === 'mcp' ||
+                  connectionType === 'webhook' ||
+                  Boolean(agent.provider)) && (
                   <button
                     type="button"
                     disabled={testingConn}
@@ -488,7 +491,7 @@ export function AgentDetailView({
               </div>
             </div>
           )}
-          {(connectionType === 'api' || connectionType === 'webhook') && (
+          {(connectionType === 'api' || connectionType === 'webhook' || Boolean(agent.provider)) && (
             <form
               className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end"
               onSubmit={(event) => {

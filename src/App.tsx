@@ -195,7 +195,11 @@ export default function App() {
     uid,
     uid
       ? {
-          rosterIds: new Set(agents.map((agent) => agent.id)),
+          rosterIds,
+          agents,
+          runsByTaskId,
+          onRunStarted: (run) =>
+            setRunsByTaskId((prev) => ({ ...prev, [run.taskId]: run })),
           onAssign: async (subtask, priority) => {
             await waitForProfileReady();
             return assignRoutedTask({
@@ -523,6 +527,10 @@ export default function App() {
           existing.id,
           preset.agent.endpointUrl,
           preset.agent.connectionType,
+          {
+            provider: preset.agent.provider,
+            model: preset.agent.model,
+          },
         );
         showToast(`Linked ${existing.name} to ${getHostDisplay(preset.agent.endpointUrl)}.`);
       } else {
@@ -949,6 +957,7 @@ export default function App() {
         {section === 'runs' && (
           <Suspense fallback={<div className="text-sm text-slate-500 py-8 text-center">Loading runs...</div>}>
             <TaskRunsView
+              uid={user.uid}
               tasks={tasks}
               agents={agents}
               runsByTaskId={runsByTaskId}
@@ -996,7 +1005,9 @@ export default function App() {
             {/* 1. Central Task Router */}
             <div className="bg-white border border-slate-200 rounded-2xl px-5 py-7 sm:px-10 sm:py-8">
               <TaskCommandBar
+                uid={user.uid}
                 agents={agents}
+                providers={providers}
                 activeTaskCountByAgent={activeTaskCountByAgent}
                 draftPrompt={draftPrompt}
                 draftPriority={draftPriority}

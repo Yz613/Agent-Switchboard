@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { fetchTaskRun, startTaskRun } from '../lib/agentConnectors';
+import { readProviderKeys, resolveApiKeyForAgent } from '../lib/agentKeys';
 import { clearMcpToken, hasMcpToken, mcpTokenKey, readMcpToken, saveMcpToken } from '../lib/mcpTokens';
 import { createMonitorSchedule } from '../lib/monitorScheduler';
 import { buildToolArguments, extractFeedItems, pickTool, type RoutePlan } from '../lib/switchboardRouter';
@@ -12,13 +14,18 @@ import {
   type LiveSubtask,
   type PromptBatch,
 } from '../lib/promptRuns';
-import type { TaskPriority, TaskStatus } from '../types';
+import type { AgentRecord, TaskPriority, TaskRunRecord, TaskStatus } from '../types';
 
 interface MirrorHandlers {
   rosterIds: Set<string>;
+  agents?: AgentRecord[];
+  runsByTaskId?: Record<string, TaskRunRecord>;
+  onRunStarted?: (run: TaskRunRecord) => void;
   onAssign: (subtask: LiveSubtask, priority: TaskPriority) => Promise<string>;
   onStatus: (taskId: string, status: TaskStatus) => Promise<void>;
 }
+
+const EXECUTABLE_MODES = new Set<LiveSubtask['mode']>(['mcp', 'api', 'webhook']);
 
 interface McpToolPayload {
   name: string;
@@ -70,6 +77,88 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
       },
     });
   }, [batches]);
+
+  // Sync live streaming server runs (API / Webhook subtasks) onto PromptBoard cards
+  const runsByTaskId = mirror?.runsByTaskId;
+  useEffect(() => {
+    if (!runsByTaskId) return;
+    const batchesToPump = new Set<string>();
+    const tasksToFinish: Array<{ batchId: string; subtaskId: string }> = [];
+    let changed = false;
+
+    const nextBatches = batchesRef.current.map((batch) => {
+      let batchChanged = false;
+      const nextSubtasks = batch.subtasks.map((subtask) => {
+        if ((subtask.mode !== 'api' && subtask.mode !== 'webhook') || subtask.status !== 'running') {
+          return subtask;
+        }
+        const runKey = subtask.serverRunId || subtask.firestoreTaskId || subtask.id;
+        const run = runsByTaskId[runKey];
+        if (!run) return subtask;
+
+        if (run.status === 'running' || run.status === 'queued') {
+          const nextOutput = typeof run.output === 'string' ? run.output : subtask.resultText;
+          const lastLog = run.logs?.[run.logs.length - 1]?.message || subtask.lastStep;
+          if (nextOutput !== subtask.resultText || lastLog !== subtask.lastStep) {
+            batchChanged = true;
+            return {
+              ...subtask,
+              resultText: nextOutput,
+              lastStep: nextOutput ? `Streaming reply from ${subtask.agentName}...` : lastLog,
+            };
+          }
+          return subtask;
+        }
+
+        if (run.status === 'completed') {
+          batchChanged = true;
+          inFlight.current.delete(subtask.id);
+          batchesToPump.add(batch.id);
+          tasksToFinish.push({ batchId: batch.id, subtaskId: subtask.id });
+          const finalText = (run.output || '').trim() || `${subtask.agentName} finished without text output.`;
+          return {
+            ...subtask,
+            status: 'done' as const,
+            blockKind: null,
+            blockedReason: null,
+            lastStep: `Completed via ${run.mode}.`,
+            resultText: finalText,
+          };
+        }
+
+        if (run.status === 'failed' || run.status === 'cancelled') {
+          batchChanged = true;
+          inFlight.current.delete(subtask.id);
+          batchesToPump.add(batch.id);
+          return {
+            ...subtask,
+            status: 'blocked' as const,
+            blockKind: 'error' as const,
+            blockedReason: run.error || `${subtask.agentName} failed to complete this task.`,
+            unblockAction: 'Try again',
+            lastStep: run.status === 'cancelled' ? 'Cancelled.' : 'The run failed.',
+            resultText: run.output || subtask.resultText,
+          };
+        }
+
+        return subtask;
+      });
+
+      if (!batchChanged) return batch;
+      changed = true;
+      return resettleBatch({ ...batch, subtasks: nextSubtasks }, tokenFor);
+    });
+
+    if (changed) {
+      commit(nextBatches);
+      for (const item of tasksToFinish) {
+        void mirrorFinish(item.batchId, item.subtaskId);
+      }
+      for (const batchId of batchesToPump) {
+        void pump(batchId);
+      }
+    }
+  }, [runsByTaskId]);
 
   const commit = (next: PromptBatch[]) => {
     batchesRef.current = next;
@@ -191,7 +280,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     const batch = batchesRef.current.find((item) => item.id === batchId);
     if (!batch) return;
     const ready = batch.subtasks.filter((subtask) => (
-      subtask.mode === 'mcp' &&
+      EXECUTABLE_MODES.has(subtask.mode) &&
       subtask.status === 'queued' &&
       subtask.dependsOn.every((id) => batch.subtasks.find((item) => item.id === id)?.status === 'done') &&
       !inFlight.current.has(subtask.id)
@@ -199,9 +288,38 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     await Promise.all(ready.map((subtask) => runSubtask(batchId, subtask.id)));
   }
 
+  function buildEffectiveInstruction(batchId: string, subtask: LiveSubtask): string {
+    if (subtask.dependsOn.length === 0) return subtask.instruction;
+    const batch = batchesRef.current.find((item) => item.id === batchId);
+    if (!batch) return subtask.instruction;
+    const depSections = subtask.dependsOn
+      .map((depId) => batch.subtasks.find((item) => item.id === depId))
+      .filter((dep): dep is LiveSubtask => Boolean(dep && dep.resultText.trim()))
+      .map((dep) => `Result from earlier step (${dep.agentName} — ${dep.title}):\n${dep.resultText.trim().slice(0, 2000)}`);
+    if (depSections.length === 0) return subtask.instruction;
+    return `${subtask.instruction}\n\n${depSections.join('\n\n')}`;
+  }
+
+  async function pollServerRunUntilSettled(batchId: string, subtaskId: string, runId: string) {
+    const maxPolls = 60;
+    for (let i = 0; i < maxPolls; i += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, i < 5 ? 1000 : 2000));
+      const current = findSubtask(batchId, subtaskId);
+      if (!current || current.status !== 'running' || current.serverRunId !== runId) {
+        return;
+      }
+      const fetched = await fetchTaskRun(runId).catch(() => null);
+      if (!fetched) continue;
+      mirrorRef.current?.onRunStarted?.(fetched);
+      if (fetched.status === 'completed' || fetched.status === 'failed' || fetched.status === 'cancelled') {
+        return;
+      }
+    }
+  }
+
   async function runSubtask(batchId: string, subtaskId: string) {
     const initial = findSubtask(batchId, subtaskId);
-    if (!initial || initial.mode !== 'mcp' || inFlight.current.has(subtaskId)) return;
+    if (!initial || !EXECUTABLE_MODES.has(initial.mode) || inFlight.current.has(subtaskId)) return;
     if (initial.status !== 'queued' && initial.status !== 'monitoring') return;
     const guard = guardMcpSubtaskForRoster(initial, mirrorRef.current?.rosterIds);
     if (!guard.allowed) {
@@ -211,6 +329,107 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
     }
     inFlight.current.add(subtaskId);
     const startedAt = initial.startedAt ?? Date.now();
+    const effectiveInstruction = buildEffectiveInstruction(batchId, initial);
+
+    if (initial.mode === 'api' || initial.mode === 'webhook') {
+      writeSubtask(batchId, {
+        ...initial,
+        status: 'running',
+        startedAt,
+        lastStep:
+          initial.mode === 'webhook'
+            ? `Sending task to ${initial.agentName} webhook...`
+            : `Running on ${initial.agentName}...`,
+        blockKind: null,
+        blockedReason: null,
+      });
+      try {
+        await mirrorStart(batchId, subtaskId);
+        const latest = findSubtask(batchId, subtaskId) || initial;
+        const batch = batchesRef.current.find((item) => item.id === batchId);
+        const activeUid = uidRef.current;
+        const agentRecord = mirrorRef.current?.agents?.find((a) => a.id === latest.agentId);
+        const runTaskId = latest.firestoreTaskId || latest.id;
+        const providerKeys = activeUid ? readProviderKeys(activeUid) : undefined;
+        const apiKey = activeUid
+          ? resolveApiKeyForAgent(activeUid, latest.agentId, agentRecord?.provider)
+          : undefined;
+        const run = await startTaskRun({
+          taskId: runTaskId,
+          taskTitle: latest.title,
+          prompt: effectiveInstruction,
+          priority: batch?.priority || 'medium',
+          matchScore: latest.score,
+          apiKey,
+          providerKeys,
+          agent: agentRecord ?? {
+            id: latest.agentId,
+            name: latest.agentName,
+            tagline: latest.rationale,
+            description: latest.rationale,
+            capabilities: [],
+            endpointUrl: latest.endpointUrl,
+            connectionType: latest.connectionType,
+            maxConcurrentTasks: 4,
+          },
+        });
+        writeSubtask(batchId, {
+          ...(findSubtask(batchId, subtaskId) || latest),
+          serverRunId: run.taskId,
+          lastStep:
+            run.status === 'launched'
+              ? `Opened launch configuration for ${latest.agentName}.`
+              : `Dispatched to ${latest.agentName} (${run.mode})...`,
+        });
+        mirrorRef.current?.onRunStarted?.(run);
+        if (run.status === 'completed') {
+          writeSubtask(batchId, {
+            ...(findSubtask(batchId, subtaskId) || latest),
+            serverRunId: run.taskId,
+            status: 'done',
+            lastStep: `Completed via ${run.mode}.`,
+            resultText: (run.output || '').trim() || `${latest.agentName} finished.`,
+          });
+          inFlight.current.delete(subtaskId);
+          await mirrorFinish(batchId, subtaskId);
+          refreshBatch(batchId);
+          void pump(batchId);
+        } else if (run.status === 'failed' || run.status === 'cancelled') {
+          writeSubtask(batchId, {
+            ...(findSubtask(batchId, subtaskId) || latest),
+            serverRunId: run.taskId,
+            status: 'blocked',
+            blockKind: 'error',
+            blockedReason: run.error || `${latest.agentName} failed to complete this task.`,
+            unblockAction: 'Try again',
+            lastStep: 'The run failed.',
+          });
+          inFlight.current.delete(subtaskId);
+          refreshBatch(batchId);
+          void pump(batchId);
+        } else {
+          // Keep inFlight set until run_update stream or fallback poll settles this run
+          void pollServerRunUntilSettled(batchId, subtaskId, run.taskId);
+        }
+      } catch (error) {
+        const current = findSubtask(batchId, subtaskId);
+        if (current) {
+          writeSubtask(batchId, {
+            ...current,
+            status: 'blocked',
+            blockKind: 'error',
+            blockedReason: error instanceof Error ? error.message : `Failed to run ${initial.agentName}.`,
+            unblockAction: 'Try again',
+            lastStep: 'The run failed.',
+          });
+        }
+        inFlight.current.delete(subtaskId);
+        refreshBatch(batchId);
+        void pump(batchId);
+      }
+      return;
+    }
+
     writeSubtask(batchId, {
       ...initial,
       status: 'running',
@@ -253,7 +472,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
         endpointUrl: latest.endpointUrl,
         token,
         toolName: chosen.name,
-        arguments: buildToolArguments(latest.instruction, latest.kind, latest.inputs, chosen.inputSchema),
+        arguments: buildToolArguments(effectiveInstruction, latest.kind, latest.inputs, chosen.inputSchema),
       });
       if (!called.ok) throw new Error(textField(called.error, 'The tool call failed.'));
       if (called.isError) throw new Error(textField(called.text, 'The tool reported a failure.'));
@@ -388,6 +607,7 @@ export function usePromptRuns(uid: string | null, mirror: MirrorHandlers | null)
 async function postMcp(url: string, body: unknown): Promise<Record<string, unknown>> {
   const response = await fetch(url, {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });

@@ -20,6 +20,8 @@ import {
   fetchTaskRun,
   resolveConnectionType,
 } from '../lib/agentConnectors';
+import { resolveExecutionMode } from '../lib/agentExecution';
+import { readProviderKeys, resolveApiKeyForAgent } from '../lib/agentKeys';
 import { ACCENT_SWATCHES } from '../lib/starterAgents';
 import { AgentRecord, ProviderStatusMap, TaskRecord, TaskRunRecord, TaskStatus } from '../types';
 import { DisclosureButton } from './ui/DisclosureButton';
@@ -28,6 +30,7 @@ import { SegmentedControl } from './ui/SegmentedControl';
 type TaskFilter = 'all' | 'running' | 'queued' | 'completed' | 'failed';
 
 interface TaskRunsViewProps {
+  uid?: string;
   tasks: TaskRecord[];
   agents: AgentRecord[];
   runsByTaskId: Record<string, TaskRunRecord>;
@@ -51,6 +54,7 @@ const PRIORITY_STYLES: Record<string, string> = {
 };
 
 export function TaskRunsView({
+  uid,
   tasks,
   agents,
   runsByTaskId,
@@ -73,13 +77,19 @@ export function TaskRunsView({
   const [runLoadErrorByTaskId, setRunLoadErrorByTaskId] = useState<Record<string, string>>({});
   const [fetchedRunKeyByTaskId, setFetchedRunKeyByTaskId] = useState<Record<string, string>>({});
 
-  const activeProviderNames = useMemo(
-    () =>
-      (Object.entries(providers) as [keyof ProviderStatusMap, boolean][])
-        .filter(([, active]) => active)
-        .map(([name]) => name.toUpperCase()),
-    [providers],
-  );
+  const clientProviderKeys = useMemo(() => (uid ? readProviderKeys(uid) : {}), [uid]);
+  const activeProviderNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const [name, active] of Object.entries(providers) as [keyof ProviderStatusMap, boolean][]) {
+      if (active) names.add(name.toUpperCase());
+    }
+    if (clientProviderKeys.gemini) names.add('GEMINI');
+    if (clientProviderKeys.openai) names.add('OPENAI');
+    if (clientProviderKeys.anthropic) names.add('ANTHROPIC');
+    if (clientProviderKeys.xai) names.add('XAI');
+    if (clientProviderKeys.ollamaUrl) names.add('OLLAMA');
+    return [...names];
+  }, [providers, clientProviderKeys]);
   const hasAutonomousProvider = activeProviderNames.length > 0;
 
   const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
@@ -215,7 +225,20 @@ export function TaskRunsView({
     });
     try {
       let launchedInBrowser = false;
-      if (resolveConnectionType(agent) === 'web_launch' && !hasAutonomousProvider) {
+      const serverKeys = {
+        gemini: providers.gemini ? '__server__' : undefined,
+        openai: providers.openai ? '__server__' : undefined,
+        anthropic: providers.anthropic ? '__server__' : undefined,
+        xai: providers.xai ? '__server__' : undefined,
+        ollamaUrl: providers.ollama ? 'http://127.0.0.1:11434' : undefined,
+      };
+      const agentApiKey = uid ? resolveApiKeyForAgent(uid, agent.id, agent.provider) : undefined;
+      const effectiveMode = resolveExecutionMode(
+        { ...agent, apiKey: agentApiKey },
+        serverKeys,
+        clientProviderKeys,
+      ).mode;
+      if (effectiveMode === 'web_launch') {
         const launchUrl = buildLaunchUrl(agent.endpointUrl, task.description || task.title);
         if (launchUrl) {
           void copyPromptToClipboard(task.description || task.title);

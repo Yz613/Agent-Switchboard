@@ -392,6 +392,7 @@ export async function dispatchToAgentWebhook(params: {
 }): Promise<{ ok: boolean; message: string }> {
   const response = await fetch('/api/dispatch-webhook', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
@@ -417,6 +418,7 @@ export async function inspectMcpServer(
 }> {
   const response = await fetch('/api/mcp/discover', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ endpointUrl: serverUrl, token: authToken || undefined }),
   });
@@ -448,6 +450,7 @@ export async function callMcpTool(params: {
 }): Promise<{ ok: boolean; output: string }> {
   const response = await fetch('/api/mcp/call', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       endpointUrl: params.serverUrl,
@@ -480,6 +483,7 @@ export async function testAgentConnection(params: {
 }): Promise<AgentConnectionTestResult> {
   const response = await fetch('/api/agents/test', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       agent: {
@@ -815,6 +819,7 @@ export async function startTaskRun(params: {
 }): Promise<TaskRunRecord> {
   const response = await fetch('/api/run-task', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       taskId: params.taskId,
@@ -851,6 +856,7 @@ export async function startTaskRun(params: {
 export async function cancelTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
+    credentials: 'include',
   });
   if (!response.ok) return null;
   const data = (await response.json()) as { run?: TaskRunRecord };
@@ -883,7 +889,7 @@ export function subscribeToRunStream(handlers: {
 }
 
 export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGeminiKey: boolean }> {
-  const response = await fetch('/api/runs');
+  const response = await fetch('/api/runs', { credentials: 'include' });
   const data = (await response.json()) as { runs?: TaskRunRecord[]; hasGeminiKey?: boolean };
   if (!response.ok) {
     throw new Error('Failed to fetch task runs.');
@@ -895,7 +901,7 @@ export async function fetchTaskRuns(): Promise<{ runs: TaskRunRecord[]; hasGemin
 }
 
 export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null> {
-  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`);
+  const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}`, { credentials: 'include' });
   if (response.status === 404) {
     return null;
   }
@@ -909,6 +915,7 @@ export async function fetchTaskRun(taskId: string): Promise<TaskRunRecord | null
 export async function completeTaskRun(taskId: string): Promise<TaskRunRecord | null> {
   const response = await fetch(`/api/runs/${encodeURIComponent(taskId)}/complete`, {
     method: 'POST',
+    credentials: 'include',
   });
   if (!response.ok) return null;
   const data = (await response.json()) as { run?: TaskRunRecord };

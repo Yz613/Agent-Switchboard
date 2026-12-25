@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveExecutionMode, type ExecutableAgent } from './agentExecution';
 import {
+  buildMcpToolArgs,
   chooseAutoRoute,
   generateReplyToken,
   isSpendCapableAgent,
@@ -144,6 +145,54 @@ describe('pickMcpToolForPrompt', () => {
   it('falls back to the first tool when nothing overlaps', () => {
     const tool = pickMcpToolForPrompt([{ name: 'a', description: '' }, { name: 'b', description: '' }], 'zzz');
     assert.equal(tool?.name, 'a');
+  });
+
+  it('avoids destructive or unsatisfied-required tools in favor of search tools', () => {
+    const tool = pickMcpToolForPrompt(
+      [
+        {
+          name: 'get_jobs',
+          description: 'Browse latest remote job listings',
+          inputSchema: { properties: { page: { type: 'integer' }, country: { type: 'string' } } },
+        },
+        {
+          name: 'delete_conversation',
+          description: 'Delete a job conversation',
+          inputSchema: { properties: { room_name: { type: 'string' } }, required: ['room_name'] },
+        },
+        {
+          name: 'search_jobs',
+          description: 'Search remote job listings by keyword',
+          inputSchema: { properties: { keyword: { type: 'string' }, page: { type: 'integer' } } },
+        },
+      ],
+      'Find remote react jobs',
+    );
+    assert.equal(tool?.name, 'search_jobs');
+  });
+});
+
+describe('buildMcpToolArgs', () => {
+  it('populates keyword with a concise search term and never writes strings into integer fields', () => {
+    const searchArgs = buildMcpToolArgs(
+      {
+        name: 'search_jobs',
+        description: 'Search remote job listings',
+        inputSchema: { properties: { page: { type: 'integer' }, keyword: { type: 'string' } } },
+      },
+      'Find me remote react jobs',
+    );
+    assert.deepEqual(searchArgs, { keyword: 'react' });
+
+    const pageOnlyArgs = buildMcpToolArgs(
+      {
+        name: 'get_jobs',
+        description: 'Browse jobs',
+        inputSchema: { properties: { page: { type: 'integer' }, worldwide: { type: 'boolean' } } },
+      },
+      'Find remote jobs',
+    );
+    assert.deepEqual(pageOnlyArgs, {});
   });
 });
 

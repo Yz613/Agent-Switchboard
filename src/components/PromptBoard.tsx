@@ -136,7 +136,15 @@ function SubtaskCard({
       </div>
       <p className="mt-1 text-xs text-slate-600">
         {subtask.agentName}
-        {subtask.mode === 'mcp' ? ' · MCP executor' : subtask.mode === 'launch' ? ' · Launch link' : ''}
+        {subtask.mode === 'mcp'
+          ? ' · MCP executor'
+          : subtask.mode === 'api'
+            ? ' · Live AI API'
+            : subtask.mode === 'webhook'
+              ? ' · Live webhook'
+              : subtask.mode === 'launch'
+                ? ' · Launch link'
+                : ''}
       </p>
       <p className="mt-1 text-xs text-slate-500">{subtask.rationale}</p>
       <p className="mt-2 text-xs text-slate-700">

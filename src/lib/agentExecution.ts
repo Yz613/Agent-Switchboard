@@ -39,6 +39,71 @@ export interface ChatTurn {
   content: string;
 }
 
+export const LIVE_CHAT_MODES = new Set<ExecutionMode>([
+  'gemini',
+  'openai',
+  'anthropic',
+  'xai',
+  'ollama',
+  'openai_compatible',
+]);
+
+export function isLiveExecutableMode(mode: ExecutionMode): boolean {
+  return LIVE_CHAT_MODES.has(mode) || mode === 'mcp' || mode === 'webhook';
+}
+
+/**
+ * Merges consecutive turns with the same role and guarantees a valid starting `user` turn.
+ * Anthropic Messages API and Gemini require alternating user/assistant turns.
+ */
+export function normalizeChatTurns(turns: ChatTurn[], fallbackUserPrompt?: string): ChatTurn[] {
+  const merged: ChatTurn[] = [];
+  for (const turn of turns) {
+    const content = turn.content.trim();
+    if (!content) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === turn.role) {
+      if (prev.content !== content && !prev.content.endsWith(content)) {
+        prev.content = `${prev.content}\n\n${content}`;
+      }
+    } else {
+      merged.push({ role: turn.role, content });
+    }
+  }
+
+  if (merged.length === 0 && fallbackUserPrompt?.trim()) {
+    merged.push({ role: 'user', content: fallbackUserPrompt.trim() });
+  }
+
+  if (merged.length > 0 && merged[0].role === 'assistant') {
+    merged.unshift({ role: 'user', content: 'Continue the conversation based on the thread below.' });
+  }
+
+  return merged;
+}
+
+export function describeMissingExecutionConfig(agent: ExecutableAgent): string {
+  const providerLabels: Record<NonNullable<ExecutableAgent['provider']>, string> = {
+    openai: 'OpenAI',
+    anthropic: 'Anthropic',
+    gemini: 'Google Gemini',
+    xai: 'xAI (Grok)',
+    ollama: 'Ollama',
+    openai_compatible: 'OpenAI-compatible',
+  };
+  if (agent.provider) {
+    const label = providerLabels[agent.provider];
+    return `${agent.name} needs ${agent.provider === 'ollama' ? 'an Ollama URL' : `a ${label} API key`} to reply live in Switchboard. Add it in Connections or on ${agent.name}'s settings page.`;
+  }
+  return `${agent.name} has no live API key, MCP server, or webhook configured. Add a provider API key in Connections or configure an MCP/Webhook endpoint.`;
+}
+
+function isCustomApiUrl(url: string | undefined): string | undefined {
+  const trimmed = url?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.startsWith('http://') || trimmed.startsWith('https://') ? trimmed : undefined;
+}
+
 export function resolveExecutionMode(
   agent: ExecutableAgent,
   envKeys: ProviderKeysInput,
@@ -60,11 +125,13 @@ export function resolveExecutionMode(
     return { mode: 'webhook', endpointUrl: agent.endpointUrl.trim(), apiKey: agent.apiKey?.trim() || undefined };
   }
 
+  const customApiEndpoint = agent.connectionType === 'api' ? isCustomApiUrl(agent.endpointUrl) : undefined;
+
   // Explicit API provider configured on the agent
   if (agent.connectionType === 'api' || agent.provider) {
     const provider = agent.provider;
     if (provider === 'openai_compatible') {
-      const ep = agent.endpointUrl?.trim() || 'https://openrouter.ai/api/v1/chat/completions';
+      const ep = isCustomApiUrl(agent.endpointUrl) || 'https://openrouter.ai/api/v1/chat/completions';
       return {
         mode: 'openai_compatible',
         apiKey: agent.apiKey?.trim() || mergedKeys.openai,
@@ -76,6 +143,7 @@ export function resolveExecutionMode(
       return {
         mode: 'openai',
         apiKey: agent.apiKey?.trim() || mergedKeys.openai,
+        endpointUrl: customApiEndpoint,
         model: agent.model?.trim() || 'gpt-4o-mini',
       };
     }
@@ -83,6 +151,7 @@ export function resolveExecutionMode(
       return {
         mode: 'anthropic',
         apiKey: agent.apiKey?.trim() || mergedKeys.anthropic,
+        endpointUrl: customApiEndpoint,
         model: agent.model?.trim() || 'claude-sonnet-4-20250514',
       };
     }
@@ -90,6 +159,7 @@ export function resolveExecutionMode(
       return {
         mode: 'gemini',
         apiKey: agent.apiKey?.trim() || mergedKeys.gemini,
+        endpointUrl: customApiEndpoint,
         model: agent.model?.trim() || 'gemini-2.5-flash',
       };
     }
@@ -97,6 +167,7 @@ export function resolveExecutionMode(
       return {
         mode: 'xai',
         apiKey: agent.apiKey?.trim() || mergedKeys.xai,
+        endpointUrl: customApiEndpoint,
         model: agent.model?.trim() || 'grok-3-mini',
       };
     }
@@ -149,15 +220,6 @@ export function resolveExecutionMode(
 
   return { mode: 'local' };
 }
-
-const LIVE_CHAT_MODES = new Set<ExecutionMode>([
-  'gemini',
-  'openai',
-  'anthropic',
-  'xai',
-  'ollama',
-  'openai_compatible',
-]);
 
 /**
  * Chooses who should answer a Live Hub message that did not name an agent.
@@ -253,7 +315,11 @@ export async function streamLlmResponse(params: {
   signal: AbortSignal;
   onDelta: (delta: string, accumulated: string) => void;
 }): Promise<string> {
-  const { mode, apiKey, endpointUrl, systemInstruction, messages, signal, onDelta } = params;
+  const { mode, apiKey, endpointUrl, systemInstruction, signal, onDelta } = params;
+  const messages = normalizeChatTurns(params.messages);
+  if (messages.length === 0) {
+    throw new Error('Cannot call AI model with an empty prompt.');
+  }
 
   if (mode === 'gemini') {
     if (!apiKey) throw new Error('Gemini API key is not configured.');
@@ -293,10 +359,9 @@ export async function streamLlmResponse(params: {
       mode === 'xai'
         ? 'https://api.x.ai/v1/chat/completions'
         : 'https://api.openai.com/v1/chat/completions';
-    const url =
-      mode === 'openai_compatible' && endpointUrl
-        ? assertFetchableEndpoint(endpointUrl, { allowHttp: true })
-        : defaultUrl;
+    const url = endpointUrl
+      ? assertFetchableEndpoint(endpointUrl, { allowHttp: mode === 'openai_compatible' })
+      : defaultUrl;
     const model =
       params.model ||
       (mode === 'xai' ? 'grok-3-mini' : 'gpt-4o-mini');
@@ -338,7 +403,10 @@ export async function streamLlmResponse(params: {
   if (mode === 'anthropic') {
     if (!apiKey) throw new Error('Anthropic API key is not configured.');
     const model = params.model || 'claude-sonnet-4-20250514';
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+    const url = endpointUrl
+      ? assertFetchableEndpoint(endpointUrl)
+      : 'https://api.anthropic.com/v1/messages';
+    const res = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

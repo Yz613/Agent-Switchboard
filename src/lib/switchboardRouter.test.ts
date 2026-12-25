@@ -1146,3 +1146,53 @@ test('roster guard blocks MCP execution when agentId is absent from rosterIds an
   const connectedGuard = guardMcpSubtaskForRoster(subtask, new Set(['catalog-himalayas']));
   assert.equal(connectedGuard.allowed, true);
 });
+
+test('buildPlan routes directly to live API, webhook, and @mentioned agents and queues them to run', () => {
+  const roster = rosterForRouting([
+    {
+      id: 'claude-api',
+      name: 'Claude',
+      tagline: 'Long-form writing and editorial drafting',
+      description: 'Writes memos, cover letters, and technical docs.',
+      capabilities: ['Writing', 'Drafting', 'Editorial Review'],
+      connectionType: 'api',
+      endpointUrl: '',
+      provider: 'anthropic',
+      hasLiveApi: true,
+      availability: 'available',
+    },
+    {
+      id: 'ops-webhook',
+      name: 'Ops Bot',
+      tagline: 'Incident triage and webhook debugging',
+      description: 'Triages checkout outages and API failures.',
+      capabilities: ['Rapid Triage', 'Debugging', 'Webhooks'],
+      connectionType: 'webhook',
+      endpointUrl: 'https://hooks.example.com/ops',
+      availability: 'available',
+    },
+    {
+      id: 'muse-launch',
+      name: 'Muse',
+      description: ROUTING_GUIDANCE.muse,
+      capabilities: ['Drafting', 'Writing'],
+      connectionType: 'web_launch',
+      endpointUrl: 'https://muse.ai/chat?prompt={{prompt}}',
+      availability: 'available',
+    },
+  ]);
+
+  const writingPlan = buildPlan('Draft a cover letter for a staff engineer role', roster);
+  assert.equal(writingPlan.subtasks[0].assignment.agentId, 'claude-api');
+  assert.equal(writingPlan.subtasks[0].assignment.mode, 'api');
+  assert.equal(createBatch(writingPlan).subtasks[0].status, 'queued');
+
+  const triagePlan = buildPlan('Urgent triage: checkout webhook failures spiked 18%', roster);
+  assert.equal(triagePlan.subtasks[0].assignment.agentId, 'ops-webhook');
+  assert.equal(triagePlan.subtasks[0].assignment.mode, 'webhook');
+  assert.equal(createBatch(triagePlan).subtasks[0].status, 'queued');
+
+  const explicitPlan = buildPlan('@Ops Bot summarize the deployment status', roster);
+  assert.equal(explicitPlan.subtasks[0].assignment.agentId, 'ops-webhook');
+  assert.equal(explicitPlan.subtasks[0].assignment.mode, 'webhook');
+});

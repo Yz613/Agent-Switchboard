@@ -67,6 +67,7 @@ export interface LiveSubtask {
   approval: LiveApproval | null;
   monitor: LiveMonitor | null;
   firestoreTaskId?: string;
+  serverRunId?: string;
 }
 
 export interface PromptBatch {
@@ -168,7 +169,7 @@ export function settleSubtask(subtask: LiveSubtask, all: LiveSubtask[], hasToken
         : 'Paused before it spends money, sends a message, or contacts someone.',
     };
   }
-  if (subtask.authRequired && !hasToken) {
+  if (subtask.mode === 'mcp' && subtask.authRequired && !hasToken) {
     return {
       ...subtask,
       status: 'blocked',

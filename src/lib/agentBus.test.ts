@@ -4,8 +4,10 @@ import { extractMentionedAgents } from './agentBus';
 import {
   assertFetchableEndpoint,
   buildAgentSystemPrompt,
+  describeMissingExecutionConfig,
   extractWebhookReplyText,
   findMentionedPeers,
+  normalizeChatTurns,
   pickDefaultBusAgent,
   resolveExecutionMode,
   type ExecutableAgent,
@@ -119,6 +121,46 @@ describe('resolveExecutionMode', () => {
     const resolved = resolveExecutionMode(gptAgent, { openai: 'sk-test' });
     assert.equal(resolved.mode, 'openai');
     assert.equal(resolved.apiKey, 'sk-test');
+  });
+
+  it('preserves custom API endpoint URLs on direct API agents', () => {
+    const customOpenAi: ExecutableAgent = {
+      id: 'custom-oa',
+      name: 'Proxy GPT',
+      connectionType: 'api',
+      provider: 'openai',
+      endpointUrl: 'https://proxy.example.com/v1/chat/completions',
+      model: 'gpt-4o',
+    };
+    const resolved = resolveExecutionMode(customOpenAi, { openai: 'sk-test' });
+    assert.equal(resolved.mode, 'openai');
+    assert.equal(resolved.endpointUrl, 'https://proxy.example.com/v1/chat/completions');
+    assert.equal(resolved.model, 'gpt-4o');
+  });
+});
+
+describe('normalizeChatTurns & describeMissingExecutionConfig', () => {
+  it('merges consecutive same-role turns, drops duplicates, and ensures a leading user turn', () => {
+    const turns = normalizeChatTurns([
+      { role: 'assistant', content: 'Earlier thought' },
+      { role: 'user', content: '[You]: Draft a memo' },
+      { role: 'user', content: '[Forge]: Here is context' },
+      { role: 'user', content: '[Forge]: Here is context' },
+    ]);
+    assert.equal(turns.length, 3);
+    assert.equal(turns[0].role, 'user');
+    assert.equal(turns[1].role, 'assistant');
+    assert.equal(turns[2].role, 'user');
+    assert.match(turns[2].content, /Draft a memo/);
+    assert.match(turns[2].content, /Here is context/);
+    assert.equal(turns[2].content.match(/Here is context/g)?.length, 1);
+  });
+
+  it('names the specific missing provider key', () => {
+    assert.match(
+      describeMissingExecutionConfig({ id: 'g', name: 'Grokbot', provider: 'xai' }),
+      /xAI \(Grok\) API key/,
+    );
   });
 });
 

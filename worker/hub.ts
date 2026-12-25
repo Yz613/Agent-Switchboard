@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   findMentionedPeers,
+  isLiveExecutableMode,
   resolveExecutionMode,
   type ChatTurn,
   type ExecutableAgent,
@@ -66,7 +67,7 @@ function nowIso(): string {
 export class SwitchboardHub extends DurableObject<Env> {
   private sql: SqlStorage;
   private typing = new Map<string, AgentTypingState>();
-  private channelControllers = new Map<string, AbortController>();
+  private channelControllers = new Map<string, Set<AbortController>>();
   private runControllers = new Map<string, AbortController>();
   private lastClientKeys: ProviderKeysInput | undefined;
 
@@ -474,8 +475,17 @@ export class SwitchboardHub extends DurableObject<Env> {
     const channelAction = /^\/api\/bus\/channels\/([^/]+)\/(stop|clear)$/.exec(pathname);
     if (channelAction && method === 'POST') {
       const channelId = decodeURIComponent(channelAction[1]);
-      this.channelControllers.get(channelId)?.abort();
-      this.channelControllers.delete(channelId);
+      const controllers = this.channelControllers.get(channelId);
+      if (controllers) {
+        for (const ctrl of controllers) ctrl.abort();
+        this.channelControllers.delete(channelId);
+      }
+      for (const [key, state] of this.typing.entries()) {
+        if (state.channelId === channelId) {
+          this.typing.delete(key);
+          this.broadcast('bus', 'agent_typing', { ...state, status: 'idle', updatedAt: nowIso() });
+        }
+      }
       if (channelAction[2] === 'clear') {
         const ids = this.sql
           .exec<{ id: string }>('SELECT id FROM messages WHERE channel_id = ?', channelId)
@@ -538,23 +548,10 @@ export class SwitchboardHub extends DurableObject<Env> {
     };
     const channelId = String(body.channelId || 'general').trim().slice(0, 64);
     const content = String(body.content || '').trim().slice(0, 8000);
-    const allAgents = Array.isArray(body.agents) ? body.agents.slice(0, 60) : [];
+    const providedAgents = Array.isArray(body.agents) ? body.agents.slice(0, 60) : [];
+    const allAgents = providedAgents.length > 0 ? providedAgents : this.workspaceAgents();
     if (!content) return jsonResponse({ ok: false, error: 'Message content is required.' }, 400);
-    this.lastClientKeys = body.providerKeys;
-
-    const userMessage: BusMessage = {
-      id: makeId('msg'),
-      channelId,
-      senderType: 'user',
-      senderId: 'user',
-      senderName: String(body.senderName || 'You').slice(0, 60),
-      replyToId: body.replyToId,
-      content,
-      status: 'complete',
-      createdAt: nowIso(),
-      updatedAt: nowIso(),
-    };
-    this.upsertMessage(userMessage);
+    if (body.providerKeys) this.lastClientKeys = body.providerKeys;
 
     let targets: BusAgent[] = [];
     if (Array.isArray(body.targetAgentIds) && body.targetAgentIds.length > 0) {
@@ -565,14 +562,39 @@ export class SwitchboardHub extends DurableObject<Env> {
       targets = findMentionedPeers(content, allAgents);
     }
 
+    let autoRouteNote: string | null = null;
     if (targets.length === 0) {
       const availability: Record<string, AgentRoutingInput['availability']> = {};
       for (const a of allAgents) {
         if (a.availability === 'busy' || a.availability === 'offline') availability[a.id] = a.availability;
       }
       const route = chooseAutoRoute(content, allAgents, getEnvKeys(this.env), body.providerKeys, availability);
-      this.postSystemNote(channelId, route.note, userMessage.id);
+      autoRouteNote = route.note;
       if (route.kind === 'routed') targets = [route.agent as BusAgent];
+    }
+
+    const userMessage: BusMessage = {
+      id: makeId('msg'),
+      channelId,
+      senderType: 'user',
+      senderId: 'user',
+      senderName: String(body.senderName || 'You').slice(0, 60),
+      targetAgentId: targets.length === 1 ? targets[0].id : undefined,
+      targetAgentName:
+        targets.length === 1
+          ? targets[0].name
+          : targets.length > 1
+            ? targets.map((t) => t.name).join(', ')
+            : undefined,
+      replyToId: body.replyToId,
+      content,
+      status: 'complete',
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    this.upsertMessage(userMessage);
+    if (autoRouteNote) {
+      this.postSystemNote(channelId, autoRouteNote, userMessage.id);
     }
 
     if (targets.length > 0) {
@@ -605,12 +627,13 @@ export class SwitchboardHub extends DurableObject<Env> {
     };
     const channelId = String(body.channelId || 'general').trim().slice(0, 64);
     const sourceMsg = body.sourceMessageId ? this.getMessage(body.sourceMessageId) : undefined;
-    const allAgents = Array.isArray(body.agents) ? body.agents.slice(0, 60) : [];
+    const providedAgents = Array.isArray(body.agents) ? body.agents.slice(0, 60) : [];
+    const allAgents = providedAgents.length > 0 ? providedAgents : this.workspaceAgents();
     const target = allAgents.find((a) => a.id === body.targetAgentId);
     if (!sourceMsg || !target) {
       return jsonResponse({ ok: false, error: 'Source message and target agent are required.' }, 400);
     }
-    this.lastClientKeys = body.providerKeys;
+    if (body.providerKeys) this.lastClientKeys = body.providerKeys;
     const prompt = body.note?.trim()
       ? `${body.note.trim()}\n\nForwarded from ${sourceMsg.senderName}:\n${sourceMsg.content}`
       : `Forwarded from ${sourceMsg.senderName}:\n\n${sourceMsg.content}`;
@@ -655,16 +678,22 @@ export class SwitchboardHub extends DurableObject<Env> {
     clientKeys?: ProviderKeysInput;
     replyToId?: string;
   }) {
-    this.channelControllers.get(params.channelId)?.abort();
     const controller = new AbortController();
-    this.channelControllers.set(params.channelId, controller);
+    let set = this.channelControllers.get(params.channelId);
+    if (!set) {
+      set = new Set();
+      this.channelControllers.set(params.channelId, set);
+    }
+    set.add(controller);
     const work = this.runBusLoop({ ...params, signal: controller.signal })
       .catch((err) => {
         console.error(JSON.stringify({ message: 'bus loop failed', error: String(err) }));
       })
       .finally(() => {
-        if (this.channelControllers.get(params.channelId) === controller) {
-          this.channelControllers.delete(params.channelId);
+        const active = this.channelControllers.get(params.channelId);
+        if (active) {
+          active.delete(controller);
+          if (active.size === 0) this.channelControllers.delete(params.channelId);
         }
       });
     this.ctx.waitUntil(work);
@@ -736,12 +765,17 @@ export class SwitchboardHub extends DurableObject<Env> {
         updatedAt: startedAt,
       });
 
-      const recent = this.listMessages(params.channelId, 15).filter(
+      const recent = this.listMessages(params.channelId, 16).filter(
         (m) => m.id !== msgId && m.senderType !== 'system' && m.content.trim().length > 0,
       );
-      const channelHistory: ChatTurn[] = recent.slice(-14).map((m) => ({
+      // Avoid duplicating the triggering user message since executeAgent appends step.prompt.
+      const historyMessages =
+        step.replyToId && recent.length > 0 && recent[recent.length - 1].id === step.replyToId
+          ? recent.slice(0, -1)
+          : recent;
+      const channelHistory: ChatTurn[] = historyMessages.slice(-14).map((m) => ({
         role: m.senderType === 'agent' && m.senderId === step.agent.id ? 'assistant' : 'user',
-        content: `[${m.senderName}]: ${m.content}`,
+        content: m.senderType === 'agent' && m.senderId === step.agent.id ? m.content : `[${m.senderName}]: ${m.content}`,
       }));
 
       try {
@@ -751,6 +785,7 @@ export class SwitchboardHub extends DurableObject<Env> {
           prompt: step.prompt,
           history: channelHistory,
           peers: params.allAgents,
+          collaborateMode: params.collaborate,
           envKeys,
           clientKeys: params.clientKeys,
           signal: params.signal,
@@ -784,19 +819,32 @@ export class SwitchboardHub extends DurableObject<Env> {
 
         pendingMsg.content = result.output;
         pendingMsg.status = 'complete';
+
+        const handoffPeers =
+          !params.collaborate &&
+          handoffsUsed < params.maxHandoffs &&
+          !params.signal.aborted &&
+          !/\[DONE\]/i.test(result.output)
+            ? findMentionedPeers(result.output, params.allAgents, step.agent.id).filter((peer) =>
+                isLiveExecutableMode(resolveExecutionMode(peer, envKeys, params.clientKeys).mode),
+              )
+            : [];
+
+        if (handoffPeers.length > 0) {
+          pendingMsg.targetAgentId = handoffPeers[0].id;
+          pendingMsg.targetAgentName = handoffPeers.map((p) => p.name).join(', ');
+        }
         this.upsertMessage({ ...pendingMsg });
 
-        if (!params.collaborate && handoffsUsed < params.maxHandoffs && !params.signal.aborted) {
-          for (const peer of findMentionedPeers(result.output, params.allAgents, step.agent.id)) {
-            if (handoffsUsed >= params.maxHandoffs) break;
-            handoffsUsed += 1;
-            queue.push({
-              agent: peer,
-              fromName: step.agent.name,
-              prompt: `${step.agent.name} handed off to you:\n\n${result.output}`,
-              replyToId: msgId,
-            });
-          }
+        for (const peer of handoffPeers) {
+          if (handoffsUsed >= params.maxHandoffs) break;
+          handoffsUsed += 1;
+          queue.push({
+            agent: peer,
+            fromName: step.agent.name,
+            prompt: `${step.agent.name} handed off to you:\n\n${result.output}`,
+            replyToId: msgId,
+          });
         }
       } catch (err) {
         pendingMsg.status = 'error';
@@ -887,8 +935,9 @@ export class SwitchboardHub extends DurableObject<Env> {
 
     if (msg.status === 'complete') {
       const roster = this.workspaceAgents();
-      const mentioned = findMentionedPeers(msg.content, roster, agentId).filter(
-        (peer) => resolveExecutionMode(peer, getEnvKeys(this.env), this.lastClientKeys).mode !== 'web_launch',
+      const envKeys = getEnvKeys(this.env);
+      const mentioned = findMentionedPeers(msg.content, roster, agentId).filter((peer) =>
+        isLiveExecutableMode(resolveExecutionMode(peer, envKeys, this.lastClientKeys).mode),
       );
       if (mentioned.length > 0) {
         this.startBusLoop({
@@ -936,6 +985,7 @@ export class SwitchboardHub extends DurableObject<Env> {
       mcpToken: body.mcpToken || body.agent.mcpToken,
     };
     const envKeys = getEnvKeys(this.env);
+    if (body.providerKeys) this.lastClientKeys = body.providerKeys;
     const resolved = resolveExecutionMode(agent, envKeys, body.providerKeys);
     const startedAt = nowIso();
     const run: TaskRunRecord = {
@@ -950,7 +1000,10 @@ export class SwitchboardHub extends DurableObject<Env> {
       status: resolved.mode === 'web_launch' ? 'launched' : 'running',
       mode: resolved.mode,
       startedAt,
-      output: '',
+      output:
+        resolved.mode === 'web_launch'
+          ? `Prepared web launch for ${agent.name} (${agent.endpointUrl || 'launch URL'}). Add an API key in Connections to stream live replies from ${agent.name} inside Switchboard.`
+          : '',
       logs: [{ at: startedAt, message: `Dispatched to ${agent.name} via ${resolved.mode}.` }],
     };
     this.clearPending(taskId);
@@ -962,6 +1015,7 @@ export class SwitchboardHub extends DurableObject<Env> {
       this.runControllers.set(taskId, controller);
       const work = (async () => {
         const t0 = Date.now();
+        let lastBroadcastAt = 0;
         try {
           let acc = '';
           const res = await executeAgent({
@@ -975,7 +1029,11 @@ export class SwitchboardHub extends DurableObject<Env> {
             onToken: (delta) => {
               acc += delta;
               run.output = acc;
-              this.broadcast('runs', 'run_update', { run });
+              const now = Date.now();
+              if (now - lastBroadcastAt >= 100) {
+                lastBroadcastAt = now;
+                this.broadcast('runs', 'run_update', { run });
+              }
             },
             webhook: {
               taskId,

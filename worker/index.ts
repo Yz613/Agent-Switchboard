@@ -33,12 +33,12 @@ import {
 import { planPromptWithGeminiHelium } from '../src/lib/routingEngine';
 import type { TaskPriority } from '../src/types';
 import {
+  describeMissingExecutionConfig,
   resolveExecutionMode,
   streamLlmResponse,
   type ExecutableAgent,
   type ProviderKeysInput,
 } from '../src/lib/agentExecution';
-import { routeLocally, type AgentRoutingInput, type OverrideHint } from '../src/lib/hubLogic';
 import { HUB_HEADER_ID, HUB_HEADER_ORIGIN, HUB_HEADER_OWNER, type SwitchboardHub } from './hub';
 import {
   assertPublicHttpsUrl,
@@ -47,6 +47,7 @@ import {
   getEnvKeys,
   getProviders,
   jsonResponse,
+  redactWorkerSecret,
   type Env,
 } from './shared';
 
@@ -472,32 +473,70 @@ export default {
     }
 
     if (pathname === '/api/mcp/discover' && request.method === 'POST') {
-      const body = (await request.json().catch(() => ({}))) as { endpointUrl?: string; token?: string };
-      const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl.trim() : '';
+      const body = (await request.json().catch(() => ({}))) as {
+        endpointUrl?: string;
+        serverUrl?: string;
+        token?: string;
+        authToken?: string;
+      };
+      const endpointUrl =
+        typeof body.endpointUrl === 'string'
+          ? body.endpointUrl.trim()
+          : typeof body.serverUrl === 'string'
+            ? body.serverUrl.trim()
+            : '';
+      const token =
+        typeof body.token === 'string'
+          ? body.token
+          : typeof body.authToken === 'string'
+            ? body.authToken
+            : undefined;
       if (!endpointUrl) return jsonResponse({ ok: false, error: 'endpointUrl is required.' }, 400);
       try {
-        return jsonResponse(await discoverMcp(endpointUrl, body.token));
+        return jsonResponse(await discoverMcp(endpointUrl, token));
       } catch (err) {
-        return jsonResponse({ ok: false, error: err instanceof Error ? err.message : 'MCP discovery failed.' }, 502);
+        const msg = err instanceof Error ? err.message : 'MCP discovery failed.';
+        return jsonResponse({ ok: false, error: redactWorkerSecret(msg, token) }, 502);
       }
     }
 
     if (pathname === '/api/mcp/call' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as {
         endpointUrl?: string;
+        serverUrl?: string;
         toolName?: string;
         arguments?: Record<string, unknown>;
+        toolArgs?: Record<string, unknown>;
         token?: string;
+        authToken?: string;
       };
-      const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl.trim() : '';
+      const endpointUrl =
+        typeof body.endpointUrl === 'string'
+          ? body.endpointUrl.trim()
+          : typeof body.serverUrl === 'string'
+            ? body.serverUrl.trim()
+            : '';
       const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : '';
+      const token =
+        typeof body.token === 'string'
+          ? body.token
+          : typeof body.authToken === 'string'
+            ? body.authToken
+            : undefined;
+      const toolArguments =
+        body.arguments && typeof body.arguments === 'object'
+          ? body.arguments
+          : body.toolArgs && typeof body.toolArgs === 'object'
+            ? body.toolArgs
+            : {};
       if (!endpointUrl || !toolName) {
         return jsonResponse({ ok: false, error: 'endpointUrl and toolName are required.' }, 400);
       }
       try {
-        return jsonResponse(await callMcp(endpointUrl, toolName, body.arguments ?? {}, body.token));
+        return jsonResponse(await callMcp(endpointUrl, toolName, toolArguments, token));
       } catch (err) {
-        return jsonResponse({ ok: false, error: err instanceof Error ? err.message : 'MCP call failed.' }, 502);
+        const msg = err instanceof Error ? err.message : 'MCP call failed.';
+        return jsonResponse({ ok: false, error: redactWorkerSecret(msg, token) }, 502);
       }
     }
 
@@ -577,8 +616,8 @@ export default {
             latencyMs: Date.now() - started,
             message:
               resolved.mode === 'web_launch'
-                ? `${mergedAgent.name} only opens its website. Add an API key or a webhook/MCP endpoint so it can reply in Switchboard.`
-                : 'No API key, MCP server, or webhook configured for this agent yet.',
+                ? `${mergedAgent.name} currently opens its website. ${describeMissingExecutionConfig(mergedAgent)}`
+                : describeMissingExecutionConfig(mergedAgent),
           },
           400,
         );

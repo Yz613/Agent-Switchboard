@@ -1,14 +1,18 @@
 import { useMemo, useState } from 'react';
 import { AlertCircle, AlertTriangle, ArrowRight, ExternalLink, X } from 'lucide-react';
 import type { ConnectorPreset } from '../lib/agentConnectors';
+import { LIVE_CHAT_MODES, resolveExecutionMode } from '../lib/agentExecution';
+import { readProviderKeys, resolveApiKeyForAgent } from '../lib/agentKeys';
 import { filterPlanToCoveredSubtasks } from '../lib/promptRuns';
 import { InlineFeedback } from './InlineFeedback';
 import { EXAMPLE_ROUTING_PROMPTS } from '../lib/starterAgents';
 import { buildPlan, rosterForRouting, type RoutePlan } from '../lib/switchboardRouter';
-import type { AgentRecord, TaskPriority } from '../types';
+import type { AgentRecord, ProviderStatusMap, TaskPriority } from '../types';
 
 interface TaskCommandBarProps {
+  uid?: string;
   agents: AgentRecord[];
+  providers?: ProviderStatusMap;
   activeTaskCountByAgent?: Record<string, number>;
   draftPrompt: string;
   draftPriority: TaskPriority;
@@ -21,7 +25,9 @@ interface TaskCommandBarProps {
 }
 
 export function TaskCommandBar({
+  uid,
   agents,
+  providers,
   activeTaskCountByAgent,
   draftPrompt,
   draftPriority,
@@ -34,20 +40,42 @@ export function TaskCommandBar({
 }: TaskCommandBarProps) {
   const [pendingReview, setPendingReview] = useState<{ prompt: string; priority: TaskPriority } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const roster = useMemo(
-    () => rosterForRouting(agents.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      description: agent.description,
-      capabilities: agent.capabilities,
-      connectionType: agent.connectionType,
-      endpointUrl: agent.endpointUrl,
-      availability: agent.availability,
-      maxConcurrentTasks: agent.maxConcurrentTasks,
-      activeTaskCount: activeTaskCountByAgent?.[agent.id] ?? 0,
-    }))),
-    [agents, activeTaskCountByAgent],
-  );
+  const roster = useMemo(() => {
+    const clientKeys = uid ? readProviderKeys(uid) : {};
+    const serverKeys = {
+      gemini: providers?.gemini ? '__server__' : undefined,
+      openai: providers?.openai ? '__server__' : undefined,
+      anthropic: providers?.anthropic ? '__server__' : undefined,
+      xai: providers?.xai ? '__server__' : undefined,
+      ollamaUrl: providers?.ollama ? 'http://127.0.0.1:11434' : undefined,
+    };
+    return rosterForRouting(
+      agents.map((agent) => {
+        const agentApiKey = uid ? resolveApiKeyForAgent(uid, agent.id, agent.provider) : undefined;
+        const resolved = resolveExecutionMode(
+          { ...agent, apiKey: agentApiKey },
+          serverKeys,
+          clientKeys,
+        );
+        return {
+          id: agent.id,
+          name: agent.name,
+          tagline: agent.tagline,
+          description: agent.description,
+          capabilities: agent.capabilities,
+          connectionType: agent.connectionType,
+          endpointUrl: agent.endpointUrl,
+          availability: agent.availability,
+          maxConcurrentTasks: agent.maxConcurrentTasks,
+          activeTaskCount: activeTaskCountByAgent?.[agent.id] ?? 0,
+          provider: agent.provider,
+          model: agent.model,
+          systemPrompt: agent.systemPrompt,
+          hasLiveApi: LIVE_CHAT_MODES.has(resolved.mode),
+        };
+      }),
+    );
+  }, [uid, agents, providers, activeTaskCountByAgent]);
 
   const plan = useMemo(
     () => (pendingReview ? buildPlan(pendingReview.prompt, roster, pendingReview.priority) : null),
@@ -352,6 +380,20 @@ function ConnectionBadge({ mode, name }: { mode: RoutePlan['subtasks'][number]['
     return (
       <span className="text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded-full px-2.5 py-0.5">
         {name} · MCP
+      </span>
+    );
+  }
+  if (mode === 'api') {
+    return (
+      <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-full px-2.5 py-0.5">
+        {name} · Live API
+      </span>
+    );
+  }
+  if (mode === 'webhook') {
+    return (
+      <span className="text-[11px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-full px-2.5 py-0.5">
+        {name} · Webhook
       </span>
     );
   }
